@@ -34,6 +34,18 @@ data class MonsterTemplate(
 )
 
 /**
+ * `<mapscriptoption clearbonusNN="value x count"/>` 的一项：通关时爆出的金币礼包。
+ *
+ * @property lucci 单枚金币面额（`ItemAttr.bin` 里 `action=99` 的 Lucci 系列 `param0`：10/20/50/100/200/500，
+ *                 与 `LucciBronze/Silver/Gold/PocketBronze/PocketSilver/PocketGold` 一一对应）
+ * @property count 该面额的金币枚数
+ */
+data class ClearBonusCoin(
+    val lucci: Int,
+    val count: Int,
+)
+
+/**
  * 单张怪物关卡地图的脚本元数据，从 `.bin` 尾部的 `<mapscriptoption>` 与 `<StageClearScript>` 解析。
  */
 data class MonsterStageSpec(
@@ -42,7 +54,15 @@ data class MonsterStageSpec(
     val gameEndWaitMs: Long = DEFAULT_MONSTER_END_WAIT_MS,
     /** 按紧凑 [MonsterTemplate.id] 索引的全部模板（初始怪位于 `0 until initialCount`）。 */
     val monsters: Map<Int, MonsterTemplate>,
+    /**
+     * `<mapscriptoption clearbonusNN="value x count"/>` 解析出的清关金币礼包（面额降序）。
+     *
+     * 客户端**完全不认识** `clearbonus`（`CA.exe` 解析 `mapscriptoption` 时只读 `bgm`/`bgmextNN`），
+     * 所以这批金币只能由服务端在最终关通关时自己挑格子下发（见 `MonsterBattleController.dropClearBonusLucci`）。
+     */
+    val clearBonus: List<ClearBonusCoin> = emptyList(),
 ) {
+
     /** 开局即存在于棋盘上的初始怪数量（客户端分配网络对象 ID `0 until initialCount`）。 */
     val initialCount: Int = monsters.values.count { it.initial }
 
@@ -79,6 +99,9 @@ data class MonsterStageSpec(
         private val LIFE_ANGER_RE = Regex("""anger\s*=\s*(\d+)""", RegexOption.IGNORE_CASE)
         private val SELF_DIE_RE = Regex("""Type\s*=\s*["']selfdie["']""", RegexOption.IGNORE_CASE)
         private val SELF_DAMAGE_RE = Regex("""selfDamage\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+
+        /** `clearbonusNN="value x count"`（实测全部为 `100x1`/`10x40` 这种形式，间隔可用空格）。 */
+        private val CLEAR_BONUS_RE = Regex("""(\d+)\s*[xX]\s*(\d+)""")
 
         /** 三关一组的怪物主题命名规则（如 `MonPen01..30`、`Monster01..39`、`MonSeal01..33`、`MonTurtle01..27`、`MonRobot01..27`、`MonGolem01..27`）。 */
         private val MONSTER_SERIES_RE = Regex("""^(MonPen|Monster|MonSeal|MonTurtle|MonRobot|MonGolem)(\d{2})$""")
@@ -125,10 +148,18 @@ data class MonsterStageSpec(
 
             var playTimeMs = DEFAULT_MONSTER_PLAY_TIME_MS
             var gameEndWaitMs = DEFAULT_MONSTER_END_WAIT_MS
+            var clearBonus = emptyList<ClearBonusCoin>()
             MAP_OPTION_RE.find(xml)?.let { match ->
                 val opts = parseAttributes(match.groupValues[1])
                 opts["playtime"]?.toLongOrNull()?.takeIf { it > 0L }?.let { playTimeMs = it }
                 opts["gameendwaittime"]?.toLongOrNull()?.takeIf { it > 0L }?.let { gameEndWaitMs = it }
+                clearBonus = (1..8).mapNotNull { idx ->
+                    val raw = opts["clearbonus" + idx.toString().padStart(2, '0')] ?: return@mapNotNull null
+                    val m = CLEAR_BONUS_RE.find(raw.trim()) ?: return@mapNotNull null
+                    val lucci = m.groupValues[1].toIntOrNull() ?: return@mapNotNull null
+                    val count = m.groupValues[2].toIntOrNull() ?: return@mapNotNull null
+                    if (lucci <= 0 || count <= 0) null else ClearBonusCoin(lucci, count)
+                }.sortedByDescending { it.lucci }
             }
 
             data class RawMonster(
@@ -202,6 +233,7 @@ data class MonsterStageSpec(
                 playTimeMs = playTimeMs,
                 gameEndWaitMs = gameEndWaitMs,
                 monsters = monsters,
+                clearBonus = clearBonus,
             )
         }
 

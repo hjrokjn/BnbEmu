@@ -10,6 +10,7 @@ import bnbemu.handler.battle.BombKickThrowReq
 import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.handler.battle.MonsterAttackReq
 import bnbemu.handler.battle.MonsterBoardLoadedReq
+import bnbemu.handler.battle.MonsterClearBonusReq
 import bnbemu.handler.battle.MonsterCreateReq
 import bnbemu.handler.battle.MonsterDamageReq
 import bnbemu.handler.battle.MonsterDestroyReq
@@ -1020,6 +1021,259 @@ class MonsterBattleTest {
         val first169Idx = pkts.indexOfFirst { opcodeOf(it) == 169 }
         val last179Idx = pkts.indexOfLast { opcodeOf(it) == 179 }
         assertTrue(last179Idx < first169Idx, "All S179 despawns must precede transition settlement and S169 mode=2")
+    }
+
+    private data class DecodedClearBonusDrop(val seq: Int, val lucci: Int, val row: Int, val col: Int)
+
+    private data class DecodedClearBonusPacket(
+        val sourceX: Int,
+        val sourceY: Int,
+        val groups: List<Pair<Int, Int>>,
+        val drops: List<DecodedClearBonusDrop>,
+    )
+
+    private fun decodeOp153(pkt: bnbemu.netty.PKT): DecodedClearBonusPacket {
+        val buf = encode(pkt)
+        try {
+            val sx = buf.Decode2
+            val sy = buf.Decode2
+            val groupCount = buf.Decode1
+            val groups = mutableListOf<Pair<Int, Int>>()
+            val drops = mutableListOf<DecodedClearBonusDrop>()
+            repeat(groupCount) {
+                val count = buf.Decode1
+                val lucciValue = buf.Decode2
+                groups += lucciValue to count
+                repeat(count) {
+                    val seq = buf.Decode2
+                    val col = buf.Decode1 // S→C op 153 线序：先 col 后 row
+                    val row = buf.Decode1
+                    drops += DecodedClearBonusDrop(seq, lucciValue, row, col)
+                }
+            }
+            assertEquals(0, buf.readableBytes(), "op 153 不得有多余尾部字节")
+            return DecodedClearBonusPacket(sx, sy, groups, drops)
+        } finally {
+            buf.release()
+        }
+    }
+
+    private fun collectWalkableCells(): List<Pair<Int, Int>> {
+        val board = room.battle!!.sim.board
+        val out = mutableListOf<Pair<Int, Int>>()
+        for (row in 0 until board.height) {
+            for (col in 0 until board.width) {
+                if (board.isWalkable(row, col) &&
+                    board.itemSeqAt(row, col) < 0 &&
+                    board.obstacleTypeAt(row, col) < 0 &&
+                    board.movableBoxSeqAt(row, col) < 0 &&
+                    !room.battle!!.sim.hasActiveBombAt(row, col)
+                ) {
+                    out += row to col
+                }
+            }
+        }
+        return out
+    }
+
+    private fun encodeOp113(bossX: Int, bossY: Int, cells: List<Pair<Int, Int>>): ByteBuf = encodeReq {
+        Encode2(bossX)
+        Encode2(bossY)
+        Encode2(cells.size)
+        for ((row, col) in cells) {
+            Encode1(col) // C→S op 113 线序：先 col 后 row
+            Encode1(row)
+        }
+    }
+
+    @Test
+    fun `final stage clear runs S152-C113-S153 handshake and bursts clearbonus coins in one packet`() {
+        val ctrl = startMonsterBoard("MonPen03")
+        val stage = ctrl.currentStage
+        // <mapscriptoption clearbonus01="200x3" clearbonus02="100x4" clearbonus03="20x10" clearbonus04="10x20"/>
+        assertEquals(
+            listOf(200 to 3, 100 to 4, 20 to 10, 10 to 20),
+            stage.clearBonus.map { it.lucci to it.count },
+            "clearBonus 必须按面额降序解析自 mapscriptoption",
+        )
+        assertEquals(1400, stage.clearBonus.sumOf { it.lucci * it.count })
+
+        // 玩家脚下坐标与客户端上报的 Boss 中心刻意不同，验证优先采用 C113 中的 Boss 中心像素
+        room.battle!!.sim.syncExternalPose(0, 40 * 5 + 20, 40 * 6 + 39, 0)
+
+        val boss = stage.monsters.values.single { it.boss }
+        ctrl.onDamage(boss.id, boss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(boss.id, 0)
+
+        val onFinishPkts = drain()
+        val idx151 = onFinishPkts.indexOfFirst { opcodeOf(it) == 151 }
+        val idx152 = onFinishPkts.indexOfFirst { opcodeOf(it) == 152 }
+        assertTrue(idx151 >= 0 && idx152 > idx151, "必须先发 S151 event 4 让客户端记录 Boss 坐标，再发 S152 采样请求")
+        val qBody = encode(onFinishPkts[idx152])
+        try {
+            assertEquals(0, qBody.readableBytes(), "S→C op 152 必须为空载荷")
+        } finally {
+            qBody.release()
+        }
+        assertTrue(onFinishPkts.none { opcodeOf(it) == 153 || opcodeOf(it) == 295 })
+        ch.outboundMessages().clear()
+
+        // 优先使用非对称的 (row != col) 空格，确保 col/row 线序一旦颠倒立刻失败
+        val walkable = collectWalkableCells().sortedByDescending { (r, c) -> if (r != c) 1 else 0 }
+        assertTrue(walkable.size >= 37, "MonPen03 应至少有 37 个可落金币空格")
+        val reported = listOf(walkable.first()) + walkable // 故意混入重复格验证去重
+
+        // 未被查询的外来连接不得抢答 C113
+        val outsider = ClientSocket()
+        ctrl.onClearBonusQueryReply(outsider, 111, 222, reported)
+        assertTrue(drain().isEmpty(), "非查询目标连接的 C113 必须被忽略")
+
+        handleBuf(encodeOp113(bossX = 315, bossY = 198, cells = reported), MonsterClearBonusReq)
+
+        val replyPkts = drain()
+        ch.outboundMessages().clear()
+        assertTrue(replyPkts.none { opcodeOf(it) == 295 }, "清关金币不再走多包 op 295")
+        val p153 = replyPkts.filter { opcodeOf(it) == 153 }
+        assertEquals(1, p153.size, "全部 4 档金币必须合并为单包 S→C op 153 同帧爆出")
+
+        val decoded = decodeOp153(p153.single())
+        assertEquals(315, decoded.sourceX, "起点 X 必须取 C113 上报的 Boss 中心像素")
+        assertEquals(198, decoded.sourceY, "起点 Y 必须取 C113 上报的 Boss 中心像素")
+        assertEquals(listOf(200 to 3, 100 to 4, 20 to 10, 10 to 20), decoded.groups)
+        assertEquals(37, decoded.drops.size, "3+4+10+20 枚金币必须全部下发")
+        assertEquals(37, decoded.drops.map { it.seq }.distinct().size, "每枚金币必须有独立动态序号")
+        assertTrue(decoded.drops.all { it.seq in BattleSession.DYNAMIC_ITEM_SEQ_FIRST..999 }, "op 153 要求 itemSeq < 1000")
+        assertEquals(walkable.take(37), decoded.drops.map { it.row to it.col }, "落点应按客户端去重洗牌序且 col/row 线序正确")
+
+        // 服务端权威棋盘必须与下发落点及 ItemAttr 下标完全一致
+        val expectedType = mapOf(10 to 38, 20 to 39, 100 to 41, 200 to 42)
+        val board = room.battle!!.sim.board
+        for (d in decoded.drops) {
+            assertEquals(d.seq, board.itemSeqAt(d.row, d.col))
+            assertEquals(expectedType.getValue(d.lucci), board.itemTypeAt(d.row, d.col))
+            assertTrue(board.isWalkable(d.row, d.col), "金币只能落在可走地板上")
+        }
+
+        // 重复 C113 / onFinish / onDestroy 不得二次爆金币
+        handleBuf(encodeOp113(bossX = 315, bossY = 198, cells = reported), MonsterClearBonusReq)
+        ctrl.onFinish(boss.id, 0)
+        ctrl.onDestroy(boss.id, 1)
+        assertTrue(drain().none { opcodeOf(it) == 152 || opcodeOf(it) == 153 }, "清关金币一盘只发一次")
+
+        // 结算（op150）里 missionClear 仍为 1
+        val winPkts = collectUntilOp(150)
+        val winBody = encode(winPkts.single { opcodeOf(it) == 150 })
+        try {
+            assertEquals(1, winBody.Decode1, "Final boss clear sets missionClear=1")
+        } finally {
+            winBody.release()
+        }
+    }
+
+    @Test
+    fun `clearbonus C113 default sentinel origin falls back to finisher position`() {
+        val ctrl = startMonsterBoard("MonPen03")
+        room.battle!!.sim.syncExternalPose(0, 220, 279, 0)
+        val boss = ctrl.currentStage.monsters.values.single { it.boss }
+        ctrl.onDamage(boss.id, boss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(boss.id, 0)
+        ch.outboundMessages().clear()
+
+        val walkable = collectWalkableCells()
+        handleBuf(encodeOp113(bossX = 1, bossY = 1, cells = walkable), MonsterClearBonusReq)
+
+        val decoded = decodeOp153(drain().single { opcodeOf(it) == 153 })
+        assertEquals(220, decoded.sourceX, "(1, 1) 哨兵起点应退回终结玩家 px X")
+        assertEquals(279, decoded.sourceY, "(1, 1) 哨兵起点应退回终结玩家 px Y")
+        assertEquals(walkable.take(37), decoded.drops.map { it.row to it.col })
+    }
+
+    @Test
+    fun `clearbonus C113 with only invalid cells falls back to server free cells and map center`() {
+        val ctrl = startMonsterBoard("MonPen03")
+        val boss = ctrl.currentStage.monsters.values.single { it.boss }
+        ctrl.onDamage(boss.id, boss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(boss.id, 0)
+        ch.outboundMessages().clear()
+
+        handleBuf(encodeOp113(bossX = 1, bossY = 1, cells = listOf(99 to 99)), MonsterClearBonusReq)
+
+        val decoded = decodeOp153(drain().single { opcodeOf(it) == 153 })
+        assertEquals(15 * 40 / 2, decoded.sourceX, "未同步玩家像素时应直接退回棋盘中心 X")
+        assertEquals(13 * 40 / 2, decoded.sourceY, "未同步玩家像素时应直接退回棋盘中心 Y")
+        assertEquals(37, decoded.drops.size, "C113 上报格全部被过滤后应退回服务端空地列表")
+    }
+
+    @Test
+    fun `clearbonus falls back to server op153 when C113 times out`() {
+        val ctrl = startMonsterBoard("MonPen03")
+        room.battle!!.sim.syncExternalPose(0, 220, 279, 0)
+        val boss = ctrl.currentStage.monsters.values.single { it.boss }
+        ctrl.onDamage(boss.id, boss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(boss.id, 0)
+        assertEquals(1, drain().count { opcodeOf(it) == 152 })
+        ch.outboundMessages().clear()
+
+        ch.advanceTimeBy(MonsterBattleController.CLEAR_BONUS_QUERY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        ch.runScheduledPendingTasks()
+
+        val decoded = decodeOp153(drain().single { opcodeOf(it) == 153 })
+        assertEquals(220, decoded.sourceX)
+        assertEquals(279, decoded.sourceY)
+        assertEquals(37, decoded.drops.size)
+        assertEquals(37, decoded.drops.map { it.row to it.col }.distinct().size)
+    }
+
+    @Test
+    fun `clearbonus flushes server op153 before settlement when onDestroy arrives before C113`() {
+        val ctrl = startMonsterBoard("MonPen03")
+        val boss = ctrl.currentStage.monsters.values.single { it.boss }
+        ctrl.onDamage(boss.id, boss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(boss.id, 0)
+        assertEquals(1, drain().count { opcodeOf(it) == 152 })
+        ch.outboundMessages().clear()
+
+        ctrl.onDestroy(boss.id, 1)
+        val pkts = collectUntilOp(150)
+        val idx153 = pkts.indexOfFirst { opcodeOf(it) == 153 }
+        val idx150 = pkts.indexOfFirst { opcodeOf(it) == 150 }
+        assertTrue(idx153 >= 0 && idx153 < idx150, "未收到 C113 即进入终盘结算时，必须在 op 150 前兜底发出一包 op 153")
+        assertEquals(37, decodeOp153(pkts[idx153]).drops.size)
+    }
+
+    @Test
+    fun `terminal board decoration boss is not a clear objective so it must not burst coins early`() {
+        // MonGolem24 是终盘（24 % 3 == 0）且带 clearbonus，但盘上有 2 个 boss，
+        // 其中 `NoInfluenceGameEnd="1"` 的那个不算通关目标：撞破它不得提前爆清关金币。
+        val ctrl = startMonsterBoard("MonGolem24")
+        val objectives = ctrl.currentStage.objectives
+        val decorationBoss = requireNotNull(
+            ctrl.currentStage.monsters.values.firstOrNull { it.boss && it.id !in objectives }
+        ) { "MonGolem24 必须有一个 NoInfluenceGameEnd 的陪衬 Boss（否则本用例失去意义）" }
+
+        ctrl.onDamage(decorationBoss.id, decorationBoss.hp, 0)
+        ch.outboundMessages().clear()
+        ctrl.onFinish(decorationBoss.id, 0)
+        assertTrue(drain().none { opcodeOf(it) == 152 || opcodeOf(it) == 153 || opcodeOf(it) == 295 }, "非通关目标的 Boss 被撞破不得爆清关金币")
+    }
+
+    @Test
+    fun `intermediate stage clear drops no clear bonus coins`() {
+        val ctrl = startMonsterBoard("MonPen01")
+        assertTrue(ctrl.currentStage.clearBonus.isEmpty(), "MonPen01 的 mapscriptoption 没有 clearbonus")
+        for (m in ctrl.currentStage.monsters.values.filter { it.initial }) {
+            if (m.type.equals("iceMon", true)) {
+                handleBuf(encodeReq { Encode2(m.id); Encode2(4); Encode4(40); Encode4(40) }, MonsterStateReq)
+            }
+            ctrl.onDamage(m.id, m.hp, 0)
+            ctrl.onDestroy(m.id, 1)
+        }
+        assertTrue(drain().none { opcodeOf(it) == 152 || opcodeOf(it) == 153 || opcodeOf(it) == 295 }, "中间关换盘前不得爆清关金币")
     }
 
     @Test

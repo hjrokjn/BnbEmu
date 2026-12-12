@@ -59,6 +59,7 @@ DestroyGhostReq: 152
 #LapFinishedReq: 154
 BomberEventReportReq: 154
 # ----- monster / stage clear (mode 14) -----
+MonsterClearBonusReq: 113
 MonsterDamageReq: 114
 MonsterFinishReq: 115
 MonsterStateReq: 116

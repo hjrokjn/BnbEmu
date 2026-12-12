@@ -102,6 +102,69 @@ fun MonsterDropItem(itemSeq: Int, itemType: Int, row: Int, col: Int) = PKT {
 }
 
 /**
+ * `S→C op 153` (`S2C_Op153_SpawnMatchedEventItems`, `0x00552998`) 中的单枚清关金币落点。
+ *
+ * ⚠️ 客户端 `0x00552998` (L287543–287548) 严格校验 `itemSeq < 1000`，且线序为**先 col 后 row**
+ * （与 `S→C op 295 DynamicItemDrop` 的先 row 后 col 相反）。
+ */
+data class ClearBonusDropCell(
+    val itemSeq: Int,
+    val col: Int,
+    val row: Int,
+)
+
+/** `S→C op 153` 按金币面额（`ItemAttr.param0`，如 `500/200/100/50/20/10`）分组的落点列表。 */
+data class ClearBonusDropGroup(
+    val lucciValue: Int,
+    val drops: List<ClearBonusDropCell>,
+)
+
+/**
+ * S→C op 152 (`CStageClearComponent::OnPacket` `0x0057C398` → `sub_57B389` `0x0057B389`)：
+ * 怪物最终关清关金币采样请求（无载荷）。
+ *
+ * 收到后客户端立即回发 `C→S op 113`（`E2 bossX, E2 bossY, E2 count, count×{E1 col, E1 row}`），
+ * 上报其在 `S→C op 151 event 4` 中捕获的 Boss 中心像素与 `sub_5364F3` 筛空洗牌后的可落格列表（最多 195 格）。
+ */
+fun MonsterClearBonusQuery() = PKT {}
+
+/**
+ * S→C op 153 (`0x00552998`, L287469)：怪物模式原生清关金币整批爆出包。
+ *
+ * 线格式：`E2(sourceX) E2(sourceY) E1(groupCount) + groupCount×{E1(count) E2(lucciValue) + count×{E2(itemSeq) E1(col) E1(row)}}`。
+ * 客户端按 `lucciValue` 在 `CItemResourceMan+468860` 的 6 档 Lucci 列表
+ *（`LucciPocketGold / LucciPocketSilver / LucciPocketBronze / LucciGold / LucciSilver / LucciBronze`）
+ * 中匹配 `param0`，对每枚满足 `itemSeq < 1000 && !sub_56133D(map, row, col, 1, 0)` 的条目调用
+ * `CGameMap_SpawnGroundItem(map, sourceX, sourceY, row, col, itemSeq, itemIdx, 10)`，
+ * 在同一帧触发 10 帧延迟 + 15 帧线性 0%→100% 缩放抛物线飞出动画。
+ */
+fun MonsterClearBonusDrop(
+    sourceX: Int,
+    sourceY: Int,
+    groups: List<ClearBonusDropGroup>,
+) = PKT {
+    require(groups.size in 1..255) { "MonsterClearBonusDrop groupCount must be 1..255, got ${groups.size}" }
+    Encode2(sourceX)
+    Encode2(sourceY)
+    Encode1(groups.size)
+    for (group in groups) {
+        require(group.drops.size in 1..255) {
+            "MonsterClearBonusDrop group(${group.lucciValue}) count must be 1..255, got ${group.drops.size}"
+        }
+        Encode1(group.drops.size)
+        Encode2(group.lucciValue)
+        for (drop in group.drops) {
+            require(drop.itemSeq in 0 until 1000) {
+                "MonsterClearBonusDrop itemSeq must be < 1000, got ${drop.itemSeq}"
+            }
+            Encode2(drop.itemSeq)
+            Encode1(drop.col)
+            Encode1(drop.row)
+        }
+    }
+}
+
+/**
  * S→C op 268 (`sub_548817` L278560)：机器人 Boss 原生激光特效，客户端自理碰撞与生命周期。
  */
 fun MonsterLaser(

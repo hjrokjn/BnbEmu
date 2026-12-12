@@ -17,6 +17,32 @@ private fun activeMonsterController(c: ClientSocket): MonsterBattleController? {
 }
 
 /**
+ * C→S op 113 (`sub_57B389` L325460)：客户端对 `S→C op 152` 的清关金币起点与空地回报。
+ * 载荷：`E2(bossX) E2(bossY) E2(count) + count×{E1(col) E1(row)}`（注意线序为先 col 后 row）。
+ */
+val MonsterClearBonusReq = PKTHandler { c ->
+    if (readableBytes() < 6) {
+        skipBytes(readableBytes())
+        return@PKTHandler
+    }
+    val bossX = Decode2
+    val bossY = Decode2
+    val count = Decode2
+    if (count > MAX_CLEAR_BONUS_REPORT_CELLS || readableBytes() != count * 2) {
+        skipBytes(readableBytes())
+        return@PKTHandler
+    }
+    val cells = List(count) {
+        val col = Decode1
+        val row = Decode1
+        row to col
+    }
+    activeMonsterController(c)?.onClearBonusQueryReply(c, bossX, bossY, cells)
+}
+
+private const val MAX_CLEAR_BONUS_REPORT_CELLS = 1024
+
+/**
  * C→S op 114 (`sub_586166` L335792)：怪物受到伤害（普通/Boss 扣血、冰怪碰破、脚本自伤 `playerSlot=65535`）。
  * 载荷：`E2(objId) E2(damage) E2(playerSlot)`（6B）。
  */

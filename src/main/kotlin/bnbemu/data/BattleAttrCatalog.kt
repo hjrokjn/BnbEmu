@@ -142,6 +142,27 @@ object BattleAttrCatalog {
 
     fun itemSpec(itemType: Int): BattleItemSpec? = itemSpecs.getOrNull(itemType)
 
+    /**
+     * 「金币面额 → `ItemAttr` 下标」映射，供地图 `<mapscriptoption clearbonusNN="value x count"/>`
+     * 的清关金币使用（`value` 就是 `action=99` 那条 Lucci 记录的 `param0`）。
+     *
+     * 只取 `action=99` 的 Lucci 系列（`LucciBronze=38@10 / Silver=39@20 / Gold=40@50 /
+     * PocketBronze=41@100 / PocketSilver=42@200 / PocketGold=43@500`）；`action=97` 的
+     * `TreasureXxx` 是宝箱内胆，面额相同但不是同一族，不能替换。同一面额取**首个**命中，
+     * 与客户端 `CItemResourceMan_RollMonsterLucci` 的权重表下标一致。
+     */
+    private val lucciItemTypeByValue: Map<Int, Int> by lazy {
+        val out = LinkedHashMap<Int, Int>()
+        for (spec in itemSpecs) {
+            if (spec.category != BattleItemCategory.LUCCI || spec.action != 99 || spec.param0 <= 0) continue
+            out.putIfAbsent(spec.param0, spec.itemType)
+        }
+        out
+    }
+
+    /** 金币面额 → `ItemAttr` 下标；-1 = 本版 `ItemAttr.bin` 无该面额。 */
+    fun lucciItemTypeForValue(value: Int): Int = lucciItemTypeByValue[value] ?: -1
+
     fun itemCategory(itemType: Int): BattleItemCategory =
         itemSpec(itemType)?.category ?: BattleItemCategory.OTHER
 

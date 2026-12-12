@@ -1,5 +1,6 @@
 package bnbemu.server
 
+import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapRef
 import bnbemu.data.MonsterStageSpec
@@ -10,11 +11,15 @@ import bnbemu.netty.PKT
 import bnbemu.packet.battle.BOMB_SHAPE_BEAM
 import bnbemu.packet.battle.BOMB_SHAPE_HOLLOW_RECT
 import bnbemu.packet.battle.BOMB_SHAPE_NORMAL
+import bnbemu.packet.battle.ClearBonusDropCell
+import bnbemu.packet.battle.ClearBonusDropGroup
 import bnbemu.packet.battle.GameStart
 import bnbemu.packet.battle.GameStartPeer
 import bnbemu.packet.battle.InitGameResult
 import bnbemu.packet.battle.MONSTER_BOMB_SLOT
 import bnbemu.packet.battle.MonsterBossLocked
+import bnbemu.packet.battle.MonsterClearBonusDrop
+import bnbemu.packet.battle.MonsterClearBonusQuery
 import bnbemu.packet.battle.MonsterControl
 import bnbemu.packet.battle.MonsterCreate
 import bnbemu.packet.battle.MonsterDespawn
@@ -29,8 +34,10 @@ import bnbemu.packet.battle.SetBombStateBatch
 import bnbemu.packet.battle.SetBomberEvent
 import bnbemu.packet.battle.WINNER_TEAM_HUMAN
 import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
+import bnbemu.server.sim.SimConfig
 import org.tinylog.kotlin.Logger
 import java.nio.ByteBuffer
+import java.util.concurrent.ScheduledFuture
 import kotlin.random.Random
 
 /**
@@ -92,6 +99,16 @@ class MonsterBattleController(
     private var robotMergeAnnounced = false
     private var robotTransformed = false
     private val kickRequests = mutableMapOf<Int, Pair<ByteArray, Long>>()
+
+    private class PendingClearBonus(
+        val client: ClientSocket,
+        val fallbackSlot: Int,
+        val timeout: ScheduledFuture<*>?,
+    )
+
+    /** 最终关清关金币是否已发放（每盘只发一次，防止重复 `C113` / 超时 / `checkStageClear` 重复触发）。 */
+    private var clearBonusDropped = false
+    private var pendingClearBonus: PendingClearBonus? = null
 
     init {
         stageObjectives.addAll(initialStage.objectives)
@@ -265,7 +282,53 @@ class MonsterBattleController(
         defeatedObjects.add(objectId)
         Logger.info("[Monster] Boss 终结 id=$objectId slot=$playerSlot")
         battle.broadcast(MonsterStageEvent(objectId, 4))
+        // 终盘 Boss 被撞破的这一刻就爆金币：等 C137（死亡动画结束）再发只剩 ~1s 拾取窗口，
+        // 而 `S151 event 4` 之后客户端还要播一段死亡消失动画。非终盘关不爆（换盘会整盘重载）。
+        // 必须再确认这个 boss 就在通关目标里：`MonGolem24`/`Aqua07`/`Aqua09` 这类盘有
+        // `boss="true"` 但带 `NoInfluenceGameEnd="1"` 的"陪衬 Boss"，撞破它不等于通关。
+        if (isTerminalBoard() && objectId in stageObjectives) {
+            // 先广播 S151 event 4 让客户端 CStageClearComponent (`sub_57AA35`) 捕获 Boss 中心像素，
+            // 再单播 S152 请求 C113 回报真实 Boss 坐标与实时空地。
+            requestClearBonusLucci(playerSlot)
+        }
     }
+
+    /**
+     * C→S op 113 (`sub_57B389` L325460)：房主客户端对 `S→C op 152` 的回报，携带死亡 Boss 中心像素坐标
+     * 与经过 `sub_5345B3` 筛空洗牌的候补格（已由 handler 从线序 `(col, row)` 转为 `(row, col)`）。
+     */
+    fun onClearBonusQueryReply(
+        client: ClientSocket,
+        bossX: Int,
+        bossY: Int,
+        reportedCells: List<Pair<Int, Int>>,
+    ) {
+        battle.assertInEventLoop()
+        if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending) return
+        val pending = pendingClearBonus ?: return
+        if (clearBonusDropped || client !== pending.client || !battle.isActiveClient(client)) return
+
+        val (mapW, mapH) = mapDimensions()
+        val origin = bossX to bossY
+        // CStageClearComponent 构造默认值为 (1, 1)；未命中 Boss 记录分支或越界时退回服务端起点兜底。
+        val originOverride = origin.takeIf { (x, y) ->
+            x in 0..(mapW * SimConfig.CELL_PX) &&
+                y in 0..(mapH * SimConfig.CELL_PX) &&
+                origin != (1 to 1) &&
+                origin != (0 to 0)
+        }
+        val cells = reportedCells.distinct()
+            .filter { (row, col) -> isFreeDropCell(row, col) }
+            .ifEmpty { null }
+        dropClearBonusLucci(
+            sourceSlot = pending.fallbackSlot,
+            sourceOverride = originOverride,
+            candidateCells = cells,
+        )
+    }
+
+    /** 当前盘是否为该主题三关组的第 3 小关（通关即整场结束，`clearbonus` 只在这种盘生效）。 */
+    private fun isTerminalBoard(): Boolean = MapCatalog.nextMonsterBoard(currentStage.mapName) == null
 
     /** C→S op 169 (`MonsterHitReq`, `sub_586107`)：水柱命中怪物通知（静默消费）。 */
     fun onHit(objectId: Int, attackerSlot: Int) {
@@ -784,6 +847,8 @@ class MonsterBattleController(
 
         if (nextBoardRef == null) {
             Logger.info("[Monster] 最终关通关: ${stageSnapshot.mapName}")
+            val fallbackSlot = pendingClearBonus?.fallbackSlot ?: winnerSlot
+            dropClearBonusLucci(sourceSlot = fallbackSlot, sourceOverride = null, candidateCells = null)
             battle.finishMonsterVictory(winnerSlot, detail = "怪物关卡全部通关(${stageSnapshot.mapName})")
             return
         }
@@ -851,6 +916,134 @@ class MonsterBattleController(
         }
     }
 
+    private fun clearPendingClearBonus() {
+        pendingClearBonus?.timeout?.cancel(false)
+        pendingClearBonus = null
+    }
+
+    /**
+     * 最终关通关时向房主单播原生 `S→C op 152`（`MonsterClearBonusQuery`），采样死亡 Boss 的真实中心像素与
+     * 客户端实时空地列表；若无房主、`300ms` 超时或 `checkStageClear` 终盘分支先到达，则直接以服务端兜底坐标/空地
+     * 广播单包 `S→C op 153`。
+     */
+    private fun requestClearBonusLucci(fallbackSlot: Int) {
+        if (clearBonusDropped || pendingClearBonus != null) return
+        if (currentStage.clearBonus.isEmpty()) {
+            clearBonusDropped = true
+            return
+        }
+        val target = battle.sendToHost(MonsterClearBonusQuery())
+        if (target == null) {
+            dropClearBonusLucci(sourceSlot = fallbackSlot, sourceOverride = null, candidateCells = null)
+            return
+        }
+        val timeout = battle.scheduleManagedTask(CLEAR_BONUS_QUERY_TIMEOUT_MS) {
+            if (battle.isDestroyed || battle.gameOverSent || transitionPending || boardLoadPending) return@scheduleManagedTask
+            val pending = pendingClearBonus ?: return@scheduleManagedTask
+            if (clearBonusDropped) return@scheduleManagedTask
+            Logger.debug("[Monster] 等待 C113 清关金币坐标超时 (${CLEAR_BONUS_QUERY_TIMEOUT_MS}ms)，改用服务端坐标/空地兜底")
+            dropClearBonusLucci(sourceSlot = pending.fallbackSlot, sourceOverride = null, candidateCells = null)
+        }
+        pendingClearBonus = PendingClearBonus(target, fallbackSlot, timeout)
+    }
+
+    /**
+     * 最终关通关时通过原生 **S→C op 153 `MonsterClearBonusDrop`**（`0x00552998` L287469）
+     * 把 `clearbonusNN="value x count"` 的全部档位合并为单包整片爆出。
+     *
+     * 棋盘最多 195 格且 `clearbonus01..08` 最多 8 组，动态道具序号由 [BattleSession.allocateDynamicItemSeq]
+     * 固定在 `600..999` 分配，均满足 `op 153` 字段上界（构造器内仍以 `require` 守卫）。
+     *
+     * @param sourceSlot     当 [sourceOverride] 为空时用于推算起飞像素的槽位
+     * @param sourceOverride 房主经 `C→S op 113` 上报并校验过的 Boss 中心像素 `(x, y)`；null 时走 [dropSourcePx]
+     * @param candidateCells 房主经 `C→S op 113` 上报并去重筛空后的 `(row, col)`；null 时走服务端 [freeDropCells]
+     */
+    private fun dropClearBonusLucci(
+        sourceSlot: Int,
+        sourceOverride: Pair<Int, Int>?,
+        candidateCells: List<Pair<Int, Int>>?,
+    ) {
+        if (clearBonusDropped) return
+        clearBonusDropped = true
+        clearPendingClearBonus()
+
+        val bonus = currentStage.clearBonus
+        if (bonus.isEmpty()) return
+        val cells = candidateCells ?: freeDropCells()
+        if (cells.isEmpty()) return
+
+        val now = battle.nowMs()
+        val (rawX, rawY) = sourceOverride ?: dropSourcePx(sourceSlot)
+        val sourceX = rawX.coerceIn(0, 0xFFFF)
+        val sourceY = rawY.coerceIn(0, 0xFFFF)
+        val groups = mutableListOf<ClearBonusDropGroup>()
+        var total = 0
+        var actualLucci = 0
+        var cursor = 0
+        for (entry in bonus) {
+            val itemType = BattleAttrCatalog.lucciItemTypeForValue(entry.lucci)
+            if (itemType < 0) {
+                Logger.warn("[Monster] 清关金币面额 ${entry.lucci} 在本版 ItemAttr 里找不到对应金币道具，跳过")
+                continue
+            }
+            val dropsForValue = mutableListOf<ClearBonusDropCell>()
+            while (dropsForValue.size < entry.count && cursor < cells.size) {
+                val (row, col) = cells[cursor++]
+                val seq = battle.allocateDynamicItemSeq()
+                if (!battle.sim.board.addGroundItem(itemSeq = seq, row = row, col = col, itemType = itemType, nowMs = now)) {
+                    continue
+                }
+                dropsForValue += ClearBonusDropCell(itemSeq = seq, col = col, row = row)
+                total++
+                actualLucci += entry.lucci
+            }
+            if (dropsForValue.isNotEmpty()) {
+                groups += ClearBonusDropGroup(lucciValue = entry.lucci, drops = dropsForValue)
+            }
+        }
+
+        if (groups.isEmpty()) return
+        battle.broadcast(MonsterClearBonusDrop(sourceX = sourceX, sourceY = sourceY, groups = groups))
+        val originTag = if (sourceOverride != null) "clientBoss" else "fallbackSlot=$sourceSlot"
+        Logger.info(
+            "[Monster] 清关金币爆出 $total 枚 (合计 $actualLucci lucci, 形式=op153 单包抛物线, 起点=($sourceX,$sourceY) [$originTag])"
+        )
+    }
+
+    /** 清关金币兜底抛物线起点像素：优先取终结玩家当前坐标，未同步时退回棋盘中心。 */
+    private fun dropSourcePx(slotId: Int): Pair<Int, Int> {
+        val slot = battle.sim.slot(slotId)
+        if (slot != null && (slot.posX != 0 || slot.posY != 0)) {
+            return slot.posX to slot.posY
+        }
+        val (width, height) = mapDimensions()
+        return (width * SimConfig.CELL_PX / 2) to (height * SimConfig.CELL_PX / 2)
+    }
+
+    private fun isFreeDropCell(row: Int, col: Int): Boolean {
+        val board = battle.sim.board
+        return board.inBounds(row, col) &&
+            board.isWalkable(row, col) &&
+            board.itemSeqAt(row, col) < 0 &&
+            board.obstacleTypeAt(row, col) < 0 &&
+            board.movableBoxSeqAt(row, col) < 0 &&
+            !battle.sim.hasActiveBombAt(row, col)
+    }
+
+    /** 可安全落金币的格子（对齐客户端 `sub_56133D(map,row,col,1,0)`：地板且格上没有任何东西）。 */
+    private fun freeDropCells(): List<Pair<Int, Int>> {
+        val (width, height) = mapDimensions()
+        val free = ArrayList<Pair<Int, Int>>(width * height)
+        for (row in 0 until height) {
+            for (col in 0 until width) {
+                if (isFreeDropCell(row, col)) {
+                    free += row to col
+                }
+            }
+        }
+        return free.shuffled(Random(battle.randomSeed))
+    }
+
     private fun resetForNextBoard(nextMapId: Int, nextStage: MonsterStageSpec, nextRandomSeed: Int) {
         currentMapId = nextMapId
         currentStage = nextStage
@@ -876,6 +1069,8 @@ class MonsterBattleController(
         robotMergeAnnounced = false
         robotTransformed = false
         kickRequests.clear()
+        clearBonusDropped = false
+        clearPendingClearBonus()
         battle.reloadBoardForStageTransition(nextMapId, nextRandomSeed)
     }
 
@@ -891,6 +1086,9 @@ class MonsterBattleController(
 
         /** 海星踢壳相同载荷去重窗口 (ms)。 */
         const val KICK_DEDUPE_WINDOW_MS = 80L
+
+        /** 发出 `S→C op 152` 后等待房主回 `C→S op 113` 的兜底超时 (ms)。 */
+        const val CLEAR_BONUS_QUERY_TIMEOUT_MS = 300L
 
         /** Boss 空心矩形水波（C117 kind=2）短引信时长 (ms)。 */
         const val RECTANGLE_FUSE_MS = 350L

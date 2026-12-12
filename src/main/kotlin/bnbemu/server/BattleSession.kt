@@ -2266,6 +2266,14 @@ class BattleSession(
     internal fun isHostClient(client: ClientSocket): Boolean =
         hostClientProvider() === client
 
+    /** 向当前权威房主连接单播一条局内包；对局已销毁或无房主时返回 null。 */
+    internal fun sendToHost(packet: PKT): ClientSocket? {
+        if (isDestroyed) return null
+        val host = hostClientProvider() ?: return null
+        host.send(packet)
+        return host
+    }
+
     /** 合并按槽位结算收益并组装 S→C op 150 GameResult（终局结算与怪物模式中间关共用）。 */
     internal fun buildGameResultPacket(
         outcome: MatchOutcome,
@@ -2474,7 +2482,7 @@ class BattleSession(
         /**
          * 客户端 `CItemMan`（`sub_65DB41` / `sub_65DF5E`）动态道具序号保留区间（含端点）。
          * 总容量 1000 槽（`0..999`），`0..599` 给开局地图/箱子道具，`600..999` 供局内动态掉落
-         * （`S→C op 183 MonsterDropItem`、`S→C op 295 DynamicItemDrop`）。
+         * （`S→C op 153 MonsterClearBonusDrop`、`S→C op 183 MonsterDropItem`、`S→C op 295 DynamicItemDrop`）。
          */
         const val DYNAMIC_ITEM_SEQ_FIRST = 600
         const val DYNAMIC_ITEM_SEQ_LAST = 999

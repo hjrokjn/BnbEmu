@@ -82,6 +82,8 @@ MonsterStageEvent: 151
 MonsterHealth: 151
 MonsterBossLocked: 151
 MonsterSpeed: 151
+MonsterClearBonusQuery: 152
+MonsterClearBonusDrop: 153
 MonsterCreate: 177
 MonsterControl: 178
 MonsterDespawn: 179

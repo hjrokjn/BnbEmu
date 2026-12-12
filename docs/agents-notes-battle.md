@@ -403,6 +403,54 @@
      编解码 / op 132 正负样本 / airdrop_items.json 解析与 ItemAttr 下标解析（含坏数据 fail-fast）/
      开局 op 175 取值 / op 172 条目与落地登记 / 序号跳过占用 / 非法格与非法道具丢弃 / 外来连接不得投放）。
 
+- **怪物模式清关金币（`<mapscriptoption clearbonusNN="value x count" />` → 原生 `S→C op 152 → C→S op 113 → S→C op 153`）**：
+  最终关（三关组第 3 小关，`MapCatalog.nextMonsterBoard` 返回 null 的那张盘）Boss 被撞破时，
+  官方服会从 Boss 中心把一整批金币同时抛向空地。**面额与数量只可能由服务端提供**，证据链：
+  1. 客户端解析 `mapscriptoption` 只读 `bgm` / `bgmextNN`（`CA.exe` `0x0057E5FC` 附近，函数里再没有
+     任何 `playtime` / `clearbonus` 读取点），所以 `clearbonus` 是**纯服务端配置**；
+  2. 客户端主动上报掉落的只有小怪单枚路径：`CGONpcBasicMon_TryDropLucci`（`0x005868D7`，要求
+     `+136==0` 本地控权 + `+512==1` 即 `lucci="one"`）、`sub_56EAAA`、`sub_56F09E`、
+     `CGOWriggleMon_DropGoldCoin`（`0x005B19DB`）——全部只发一次 `C2S_Op141_MonsterDropItemReq`；
+     Boss 的 `<InitInfo lucci="many"/>` 没有 `C141` 循环；
+  3. 官方清关金币实际走**三步握手协议**：
+     - **`S→C op 151 event 4` 捕获 Boss 中心像素**：`CStageClearComponent` vtable+120（`sub_57AA35` L325046–325060）
+       在 `sub_6B6F35(dword_9DE03C, v11[4], 2) != 0` 且属性 13（`CGONpcAttackMon` L334095 的 Boss 标志）非 0 时，
+       调属性 3（`sub_4756B3`：`sub_475589` 中心 X / `sub_4755C8` 中心 Y）存入 `this+180 / this+184`（构造默认值 `(1, 1)`）；
+     - **`S→C op 152` `MonsterClearBonusQuery`（0B 无载荷）**：经 `S2C_GamePacket_Dispatch` `LABEL_108`
+       重置游标后落入 `CStageClearComponent::OnPacket`（`0x0057C398` → `sub_57B389` `0x0057B389`），
+       客户端立即回发 **`C→S op 113` `MonsterClearBonusReq`**（全二进制唯一发包点）：
+       `E2(bossX) E2(bossY) E2(count) + count×{E1(col) E1(row)}`（最多 195 格，经 `sub_5364F3` / `sub_5345B3` 筛空并用 `sub_535070` 洗牌，**先 col 后 row**）；
+     - **`S→C op 153` `MonsterClearBonusDrop`（`0x00552998` L287469，IDA 旧误标 `S2C_Op153_SpawnMatchedEventItems`）**：
+       `E2(sourceX) E2(sourceY) E1(groupCount) + groupCount×{E1(count) E2(lucciValue) + count×{E2(itemSeq) E1(col) E1(row)}}`。
+       ⚠️ 线序为**先 col 后 row**（与 `op 295` 相反），且客户端严格校验 `itemSeq < 1000`。
+       客户端按 `lucciValue` 在 `CItemResourceMan+468860` 的 6 档 Lucci 表（`0x00986F48..0x00986F5C`：
+       `LucciPocketGold / LucciPocketSilver / LucciPocketBronze / LucciGold / LucciSilver / LucciBronze`）
+       里匹配 `param0`（+184），对满足 `!sub_56133D(map, row, col, 1, 0)` 的条目调用
+       `CGameMap_SpawnGroundItem(map, sourceX, sourceY, row, col, itemSeq, itemIdx, 10)`。
+  4. **缩放抛物线渲染结论**：`CA.exe` 全部抛物线掉物包（`op 153` / `op 295` / `op 279` / `op 173`）共用同一入口
+     `CGameMap_SpawnGroundItem(..., 10)` → `CGOItem_Init`（`delay=10` 帧，有起点时 `duration=15` 帧，无起点 `(-1,-1)` 时 `duration=5` 帧）
+     → `CGOItem::Render`（`0x004716D3`）：`delay` 归 0 时播音效 `69`，随后 `state == -1` 期间按 `t = 0..14` 做二次缓出位移
+     `pos = dest + (t-15)^2*(src-dest)/225`、线性缩放 `drawW = origW*t/15, drawH = origH*t/15`（`sub_75E170` 从 0×0 放大到 100%）
+     及抛物线抬升 `y += ((t-7)^2*70/225)*4 - 40`。客户端不存在独立于 `CGOItem::Render` 的额外"整片缩放金币"opcode。
+     相比 `op 295`，`op 152 → C113 → op 153` 的优势是原生单包下发全部面额（同帧启动倒计时，不拆 4~5 包）、
+     使用客户端真实 Boss 中心坐标、复用客户端实时 `sub_5345B3` 空地列表，并直接按面额寻址。
+  面额到服务端权威棋盘道具下标：`ItemAttr.bin` 里 `action=99` 的 Lucci 系列 `param0` 就是面额
+  （`38 LucciBronze=10 / 39 Silver=20 / 40 Gold=50 / 41 PocketBronze=100 / 42 PocketSilver=200 /
+  43 PocketGold=500`；`action=97` 的 `TreasureXxx` 面额相同但属另一族，不能替换），
+  见 `data/BattleAttrCatalog.lucciItemTypeForValue`。
+  实测 212 张怪物图里 87 张带 `clearbonus`（每张 4~5 档，如 `MonPen03` 的
+  `200x3 / 100x4 / 20x10 / 10x20` = 37 枚 1400 lucci），且**恰好落在三关组的第 3 小关**上，
+  与"通关即整场结束"的语义吻合。
+  实现：`packet/battle/MonsterPackets.kt`（`MonsterClearBonusQuery` op 152 / `MonsterClearBonusDrop` op 153）、
+  `handler/battle/MonsterHandlers.kt`（`MonsterClearBonusReq` op 113）、`data/MonsterStageSpec.kt`（解析 `clearBonus`）、
+  `server/MonsterBattleController.kt`（`onFinish` 终盘 Boss 被撞破且 `objectId in stageObjectives` 时在 `S151 event 4`
+  之后单播 `S152` 给房主；收到同一连接的 `C113` 后若 Boss 坐标非 `(1,1)/(0,0)` 且在图内即直接采用，落点按客户端序去重并
+  经 `isFreeDropCell` 二次校验后整房广播单包 `S153`；若无房主、`300ms` 超时或 `checkStageClear` 终盘分支先到达，则立即以
+  服务端 `dropSourcePx` + `freeDropCells()` 兜底刷出；`clearBonusDropped` 保证一盘一次），回归测试见 `MonsterBattleTest`。
+  ⚠️ 中间关（第 1/2 小关）不爆：`S169 mode=2` 换盘会整盘重载，金币白丢。
+  ⚠️ 结算 `op 150` 的 LUCCI 列仍取 `BattleConfig.winLucci`，与捡到的金币无关（客户端拾取只走
+  C→S op 110 → S→C op 143，服务端不累计金币面额）；要对齐"捡多少结算多少"需另做一套按槽累计。
+
 - 局内包第 1 栏 E2「context 槽号」= **客户端 CGameContext 在 CGameStage 里的下标（0/1/2）**，不是房间号：
   客户端在构造时写死（`sub_536B05` 的第 2 参 → `+254080`，`sub_532BC3` 读它），
   按玩法选槽（普通 0 / 特殊 stage 1 / 怪物 mode==14 2），**没有任何报文能改**。
