@@ -26,6 +26,7 @@ import bnbemu.server.bot.BotBattleRunner
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.server.bot.BotMoveDirection
+import bnbemu.server.sim.SimConfig
 import bnbemu.service.PlayerService
 import io.netty.buffer.ByteBuf
 import io.netty.buffer.Unpooled
@@ -326,14 +327,22 @@ class BotWorldInteractionTest {
         }
         assertTrue(battleA.slotState(0)!!.isTrapped)
 
+        // 进泡前 480ms (16 帧) 碰触保护锁内不得被队友触碰救起
         runnerA.tick(nowMs = 1_030L, dtMs = 30L)
-        assertFalse(battleA.slotState(0)!!.isTrapped, "同队 Bot 靠近应救起受困真人")
+        assertTrue(battleA.slotState(0)!!.isTrapped, "进泡 30ms 仍在 480ms 碰触锁内，同队 Bot 不应瞬救")
+
+        // 满 480ms 后同队 Bot 靠近救起受困真人，且 op 146 state=3 尾字节 grantInvuln 必须为 0
+        runnerA.tick(nowMs = 1_480L, dtMs = 30L)
+        assertFalse(battleA.slotState(0)!!.isTrapped, "同队 Bot 靠近应在 480ms 保护锁结束后救起受困真人")
         val savePkt = drainPackets().firstOrNull { it.first == 146 }
         assertNotNull(savePkt, "救起真人应广播 S→C op 146 state=3")
         val saveBuf = savePkt!!.second
         val savePacked = saveBuf.Decode1
         assertEquals(0, savePacked and 0x0F)
         assertEquals(BOMBER_STATE_SAVED, (savePacked ushr 4) and 0x0F)
+        saveBuf.Decode2
+        saveBuf.Decode2
+        assertEquals(0, saveBuf.Decode1, "队友触碰救援 op 146 state=3 尾字节 grantInvuln 必须为 0（非 saverSlot）")
 
         // 场景 B：敌方 Bot 碰触受困真人 -> 破泡击杀 (op 159 + op 146 state=5)
         Room.leave()
@@ -361,8 +370,10 @@ class BotWorldInteractionTest {
             encodeReq { Encode2(0); Encode2(2) }.handle(cs)
         }
         runnerB.tick(nowMs = 1_030L, dtMs = 30L)
+        assertTrue(battleB.slotState(0)!!.isTrapped, "进泡 30ms 仍在 480ms 碰触锁内，敌方 Bot 不应瞬杀")
 
-        assertEquals(SlotMatchState.DEAD, battleB.slotState(0)!!.matchState, "敌方 Bot 碰触受困真人应击杀")
+        runnerB.tick(nowMs = 1_480L, dtMs = 30L)
+        assertEquals(SlotMatchState.DEAD, battleB.slotState(0)!!.matchState, "敌方 Bot 碰触受困真人应在 480ms 后击杀")
         val killOps = drainPackets().map { it.first }
         assertTrue(159 in killOps && 146 in killOps)
     }
@@ -441,10 +452,18 @@ class BotWorldInteractionTest {
             }.handle(cs)
         }
         assertFalse(battle.slotState(allySlot)!!.isTrapped)
+        assertEquals(
+            SimConfig.DEFAULT_RESCUE_INVULN_MS,
+            battle.sim.observationView(allySlot).slotInvulnRemainingMs(allySlot),
+            "情侣针救起后目标应获得 990ms (33 帧) 脱困无敌",
+        )
         val couplePkt = drainPackets().first { it.first == 146 }.second
         val couplePacked = couplePkt.Decode1
         assertEquals(allySlot, couplePacked and 0x0F)
         assertEquals(BOMBER_STATE_SAVED, (couplePacked ushr 4) and 0x0F)
+        couplePkt.Decode2
+        couplePkt.Decode2
+        assertEquals(1, couplePkt.Decode1, "情侣针 op 146 state=3 尾字节 grantInvuln 必须为 1（即使施放者是 slot 0）")
     }
 
     @Test

@@ -20,8 +20,10 @@ import bnbemu.netty.PKT
 //                → vt[0xCC]=0x464289（造气泡并接管该 bomber）→ 0x54A901 刷 UI 观察者
 //                ⚠️ x,y 就是气泡所在地，**必须传目标当前坐标**；传 0,0 会把角色瞬移到左上角
 //                ⚠️ 它**只做视觉/位置**，不设 `+0x2AB8`，所以撞上去仍走"推挤"分支（0x10/0x20）
-//   3  0x54DF1E  **脱困（实机验证）**: vt[0x64](x,y) → Decode1(saver) → vt[0xD0](saver,0)
-//                → 0x54D2B8(slot, 4) 在格子上放特效。同样必须传坐标，且要补那 1 字节 saver
+//   3  0x54DF1E  **脱困（实机验证）**: vt[0x64](x,y) → Decode1(grantInvuln) → vt[0xD0](grantInvuln,0)
+//                → 0x54D2B8(slot, 4) 在格子上放特效。同样必须传坐标；尾字节是 `CGOBomber_RescueFromBubble`
+//                (`0x4605ED`) 的 `a2`（非 0 时置 `bomber+0x5B4 = 33` 帧 = 990ms 脱困无敌闪烁），**不是 saverSlot**。
+//                （队友触碰救援 0x54E4EC 传 0；自救针 0x54E449 / 0x45F935 与情侣针 case 11 传 1。）
 //   4  0x54DF68  设坐标 + 0x54D2B8 + 生成幽灵/特效
 //   5  0x54E0B8  ★ E1(n) + n×(E1 slot, E2 x, E2 y)：多槽位结算/死亡名单（详见下）
 //   6  0x54E149  0x45BD64 + 0x4640D9: 复活/重生
@@ -66,33 +68,39 @@ import bnbemu.netty.PKT
 //   E1((state << 4) | slotId)
 //   E2(x)
 //   E2(y)
-// 追加: state 3 需要 1 字节 saverSlot；state 5 则是 E1(count) + count × [E1 slot, E2 x, E2 y]。
+// 追加: state 3 需要 1 字节 grantInvuln（0/1，非 saverSlot）；state 5 则是 E1(count) + count × [E1 slot, E2 x, E2 y]。
 
 const val BOMBER_STATE_DISMOUNT = 1    // 受击下马：需要目标当前坐标 (x, y)，触发 sub_460A4A 脱骑与 50 帧无敌
 const val BOMBER_STATE_TRAPPED = 2       // 困住（气泡视觉）：需要目标当前坐标 (x, y)
-const val BOMBER_STATE_SAVED = 3         // 被救脱困：需要坐标 + 1 字节 saver
+const val BOMBER_STATE_SAVED = 3         // 被救脱困：需要坐标 + 1 字节 grantInvuln（0=无无敌/碰触救援，1=33帧990ms无敌闪烁）
 const val BOMBER_STATE_DEATH_DROP = 4    // 死亡掉装备（EN 原生 op 146 state=4：爆吃过的道具 + 摘除 + 音效 0x2A）
 const val BOMBER_STATE_DEATH_LIST = 5    // 死亡名单（官方服务端真正用的那条）
 const val BOMBER_STATE_REVIVE = 6        // 复活/重生
 const val BOMBER_STATE_SPRING = 8        // 弹簧鞋跳跃：x,y + dstRow + dstCol + ((jumpCount<<4)|dir) -> sub_45D572
 const val BOMBER_STATE_SHIELD = 9        // 开护盾：`+0x2AB8 = +0x2064`，音效 0x86
 const val BOMBER_STATE_SHIELD_END = 10   // 收护盾：`+0x2AB8 = min(..., +0x2070)`，音效 0x87（不是死亡音）
-const val BOMBER_STATE_FREE = 12         // 脱困但不改坐标（角色不会瞬移）
+const val BOMBER_STATE_FREE = 12         // 脱困但不改坐标（角色不会瞬移，a2=0）
 const val BOMBER_STATE_REVIVE_CARD = 13  // 复活卡特效（对别人使用）
 
 /** DEATH_COORD 哨兵：客户端用它表示"没有坐标可设" */
 const val BOMBER_DEATH_COORD = 9999
 
 /**
- * @param x/y       只有 state 2/3/4/8 用到，必须是目标 bomber 的当前像素坐标。
- *                  传 0 会让客户端把角色瞬移到 (0,0) —— 这就是"发了 trap 之后人物消失"的原因。
- * @param saverSlot 只有 state 3 用到（被谁救的），必须 >= 0 时才追加该字节。
+ * @param x/y         只有 state 2/3/4/8 用到，必须是目标 bomber 的当前像素坐标。
+ *                    传 0 会让客户端把角色瞬移到 (0,0) —— 这就是"发了 trap 之后人物消失"的原因。
+ * @param grantInvuln 只有 state 3（`0x54DF1E -> CGOBomber_RescueFromBubble`）读取的 1 字节标志：
+ *                    `true` 写 `1`（触发 `bomber+0x5B4 = 33` 帧 = `990ms` 无敌闪烁，用于自救针/情侣针），
+ *                    `false` 写 `0`（不触发无敌，用于队友触碰救援）。当 `state == BOMBER_STATE_SAVED`
+ *                    且传 `null` 时兜底补 `0`，避免客户端少读 1 字节。
  */
-fun SetBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, saverSlot: Int = -1) = PKT {
+fun SetBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, grantInvuln: Boolean? = null) = PKT {
     Encode1(((state and 0x0F) shl 4) or (slotId and 0x0F))
     Encode2(x)
     Encode2(y)
-    if (saverSlot >= 0) Encode1(saverSlot and 0x0F)
+    when {
+        grantInvuln != null -> Encode1(if (grantInvuln) 1 else 0)
+        state == BOMBER_STATE_SAVED -> Encode1(0)
+    }
 }
 
 /**

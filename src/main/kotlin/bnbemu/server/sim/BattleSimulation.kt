@@ -154,8 +154,10 @@ class BattleSimulation(
             s.bomberId = spec.bomberId
             s.isAlive = true
             s.isTrapped = false
+            s.trappedAtMs = 0L
             s.trappedUntilMs = 0L
             s.dismountInvulnUntilMs = 0L
+            s.rescueInvulnUntilMs = 0L
             s.rideAnimLockUntilMs = 0L
             s.clearShield()
             s.clearSpringJump()
@@ -687,6 +689,11 @@ class BattleSimulation(
                 handleTrappedActor(slot, sink)
                 continue
             }
+            if (slot.isRescueInvulnActive(nowMs)) {
+                // 对齐 CA.exe CGameStage_CheckFlameHitBomber (0x54C8B3) -> sub_46040D (vt[0x94])：
+                // 道具脱困无敌（bomber+0x5B4 > 0）在火焰与护盾判定之前直接跳过，不触发受困也不消耗护盾。
+                continue
+            }
             if (board.isHitboxOnFlame(slot.posX, slot.posY, nowMs)) {
                 if (slot.isShieldActive(nowMs)) {
                     // 对齐 CA.exe CGameStage_CheckFlameHitBomber (0x54C8B3) -> sub_45E998：
@@ -1147,6 +1154,7 @@ class BattleSimulation(
         for (target in slots) {
             if (target.slotId == actor.slotId || !target.hasSeat || !target.isAlive || !target.isTrapped) continue
             if (target.posX == 0 && target.posY == 0) continue
+            if (target.isBubbleTouchLocked(nowMs, config.bubbleTouchLockMs)) continue
             if (abs(target.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
                 abs(target.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
             ) {
@@ -1160,18 +1168,20 @@ class BattleSimulation(
     }
 
     private fun handleTrappedActor(actor: SimSlotState, sink: BattleEventSink?) {
-        for (other in slots) {
-            if (other.slotId == actor.slotId || !other.hasSeat || !other.isAlive || other.isTrapped) continue
-            if (other.posX == 0 && other.posY == 0) continue
-            if (abs(other.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
-                abs(other.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
-            ) {
-                if (other.teamId == actor.teamId) {
-                    rescueActor(actor.slotId, saverSlotId = other.slotId, x = actor.posX, y = actor.posY, sink = sink)
-                } else {
-                    killActor(actor.slotId, killerSlotId = other.slotId, sink = sink)
+        if (!actor.isBubbleTouchLocked(nowMs, config.bubbleTouchLockMs)) {
+            for (other in slots) {
+                if (other.slotId == actor.slotId || !other.hasSeat || !other.isAlive || other.isTrapped) continue
+                if (other.posX == 0 && other.posY == 0) continue
+                if (abs(other.posX - actor.posX) <= SimConfig.TOUCH_RADIUS_PX &&
+                    abs(other.posY - actor.posY) <= SimConfig.TOUCH_RADIUS_PX
+                ) {
+                    if (other.teamId == actor.teamId) {
+                        rescueActor(actor.slotId, saverSlotId = other.slotId, x = actor.posX, y = actor.posY, sink = sink)
+                    } else {
+                        killActor(actor.slotId, killerSlotId = other.slotId, sink = sink)
+                    }
+                    return
                 }
-                return
             }
         }
         if (actor.trappedUntilMs in 1..nowMs) {
@@ -1252,6 +1262,7 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return
         s.bomberId = bomberId
         s.dismountInvulnUntilMs = 0L
+        s.rescueInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -1287,11 +1298,18 @@ class BattleSimulation(
         s.shieldUntilMs = nowMs + rem.coerceAtMost(s.shieldFlashMs)
     }
 
+    /** 同步外部槽位（真人客户端）自救针脱困后的 33 帧（990ms）无敌窗，供 Bot 观测对齐。 */
+    fun activateExternalRescueInvuln(slotId: Int) {
+        val s = slots.getOrNull(slotId) ?: return
+        if (!s.hasSeat || !s.isAlive) return
+        s.rescueInvulnUntilMs = if (config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
+    }
+
     // ========================================================================
     // 主动道具执行：针 (Needle)、盾牌 (Shield)、弹簧鞋 (Spring)、飞镖 (Dart)
     // ========================================================================
 
-    /** 受困角色使用自救针脱困（消耗 1 次口袋计数，清受困态并回调 [BattleEventSink.onActorUsedNeedle]）。 */
+    /** 受困角色使用自救针脱困（消耗 1 次口袋计数，清受困态、赋予 33 帧 990ms 脱困无敌并回调 [BattleEventSink.onActorUsedNeedle]）。 */
     fun tryUseNeedle(slotId: Int, sink: BattleEventSink? = null): Boolean {
         if (phase == SimPhase.FINISHED) return false
         val s = slots.getOrNull(slotId) ?: return false
@@ -1299,7 +1317,9 @@ class BattleSimulation(
         if (s.stats.activeItemKind != ActiveItemKind.NEEDLE) return false
         if (!s.stats.consumeActiveItem(1)) return false
         s.isTrapped = false
+        s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
+        s.rescueInvulnUntilMs = if (config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
         s.action = s.lastMoveDir.idleActionFor(riding = false)
         resetPushState(s)
         sink?.onActorUsedNeedle(slotId, s.posX, s.posY)
@@ -1873,9 +1893,11 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return false
         if (!s.hasSeat || !s.isAlive || s.isTrapped) return false
         s.isTrapped = true
+        s.trappedAtMs = nowMs
         s.trappedUntilMs = nowMs + config.trappedTimeoutMs
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
+        s.rescueInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -1891,13 +1913,16 @@ class BattleSimulation(
         saverSlotId: Int = -1,
         x: Int = -1,
         y: Int = -1,
+        grantInvuln: Boolean = false,
         sink: BattleEventSink? = null,
     ): Boolean {
         if (phase == SimPhase.FINISHED) return false
         val s = slots.getOrNull(slotId) ?: return false
         if (!s.hasSeat || !s.isAlive || !s.isTrapped) return false
         s.isTrapped = false
+        s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
+        s.rescueInvulnUntilMs = if (grantInvuln && config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
         val rx = if (x >= 0) x else s.posX
         val ry = if (y >= 0) y else s.posY
         sink?.onActorRescued(slotId, saverSlotId, rx, ry)
@@ -1914,10 +1939,12 @@ class BattleSimulation(
         if (!s.hasSeat || !s.isAlive) return false
         s.isAlive = false
         s.isTrapped = false
+        s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
         s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
+        s.rescueInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -2060,10 +2087,12 @@ class BattleSimulation(
         if (!s.hasSeat || s.isAlive) return false
         s.isAlive = true
         s.isTrapped = false
+        s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
         s.stats.vehicleItemType = -1
         s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
+        s.rescueInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -2252,8 +2281,9 @@ class BattleSimulation(
         override fun slotInvulnRemainingMs(slotId: Int): Long {
             val s = slots.getOrNull(slotId) ?: return 0L
             val dismountRem = (s.dismountInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
+            val rescueRem = (s.rescueInvulnUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
             val shieldRem = (s.shieldUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
-            return max(dismountRem, shieldRem)
+            return max(max(dismountRem, rescueRem), shieldRem)
         }
 
         override fun slotRideAnimLockRemainingMs(slotId: Int): Long {

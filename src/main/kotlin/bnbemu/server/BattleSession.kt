@@ -200,7 +200,9 @@ class BattleSlotState internal constructor(
                     simSlot.hasSeat = false
                     simSlot.isAlive = false
                     simSlot.isTrapped = false
+                    simSlot.trappedAtMs = 0L
                     simSlot.trappedUntilMs = 0L
+                    simSlot.rescueInvulnUntilMs = 0L
                 }
                 SlotMatchState.ALIVE -> {
                     simSlot.hasSeat = true
@@ -209,7 +211,9 @@ class BattleSlotState internal constructor(
                 SlotMatchState.DEAD -> {
                     simSlot.isAlive = false
                     simSlot.isTrapped = false
+                    simSlot.trappedAtMs = 0L
                     simSlot.trappedUntilMs = 0L
+                    simSlot.rescueInvulnUntilMs = 0L
                 }
             }
         }
@@ -562,6 +566,8 @@ class BattleSession(
             it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
             it.isTrapped = false
             it.trappedUntilMs = 0L
+            sim.slots[it.slotId].trappedAtMs = 0L
+            sim.slots[it.slotId].rescueInvulnUntilMs = 0L
             it.hasUdpPose = false
         }
         phase = Phase.RUNNING
@@ -1456,7 +1462,7 @@ class BattleSession(
      *
      * 已知 state（全部反汇编 + 实机验证）：
      *   · 2  = **困住**（气泡），必须带目标当前坐标，见 [trapBomber]
-     *   · 3  = 被救脱困（需要坐标 + saver），见 [freeBomber]
+     *   · 3  = 被救脱困（需要坐标 + grantInvuln 标志，非 saverSlot），见 [freeBomber]
      *   · 5  = **死亡名单**（官方服务端的同一条消息，见 [broadcastDeathList]）
      *   · 9  = 护盾/暂时无敌；10 = 护盾被打破（音效 0x87）
      *   · 12 = 脱困但不改坐标（角色留在原地）
@@ -1464,12 +1470,15 @@ class BattleSession(
      *
      * 调试入口：聊天框 `st <state> <slot> [x y]`（仅 debugMode）。**没有自动调用点**。
      */
-    fun setBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, saverSlot: Int = -1) {
+    fun setBomberState(slotId: Int, state: Int, x: Int = 0, y: Int = 0, grantInvuln: Boolean? = null) {
         assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return
         if (!slotStates[slotId].hasSeat) return
-        broadcast(SetBomberState(slotId, state, x, y, saverSlot))
-        Logger.debug("[BattleSession] SetBomberState slot=$slotId state=$state x=$x y=$y" + if (saverSlot >= 0) " saver=$saverSlot" else "")
+        broadcast(SetBomberState(slotId, state, x, y, grantInvuln))
+        Logger.debug(
+            "[BattleSession] SetBomberState slot=$slotId state=$state x=$x y=$y" +
+                if (grantInvuln != null) " grantInvuln=$grantInvuln" else ""
+        )
     }
 
     /**
@@ -1520,12 +1529,19 @@ class BattleSession(
 
     /**
      * 让某个槽位从泡泡里出来。两种 state：
-     *   · 12（默认）= 脱困但不改坐标 —— 实测角色留在原地，最安全；
-     *   · 3（传了 saverSlot）= "被某人救下"，会在格子上放特效，但**必须带坐标**，否则瞬移。
+     *   · 12（默认）= 脱困但不改坐标 —— 实测角色留在原地，最安全（`a2 = 0`）；
+     *   · 3（传了 `saverSlot >= 0` 且有坐标）= 脱困并设位置与格子特效（CA.exe `0x54DF1E`），
+     *     尾字节写入 [grantInvuln]（`true -> 1` 触发 33 帧 `990ms` 无敌闪烁，`false -> 0` 无无敌），不写 `saverSlot`。
      *
      * @return 是否真的发出了包
      */
-    fun freeBomber(slotId: Int, saverSlot: Int = -1, x: Int = -1, y: Int = -1): Boolean {
+    fun freeBomber(
+        slotId: Int,
+        saverSlot: Int = -1,
+        x: Int = -1,
+        y: Int = -1,
+        grantInvuln: Boolean = false,
+    ): Boolean {
         assertInEventLoop()
         if (isDestroyed || slotId !in slotStates.indices) return false
         val slot = slotStates[slotId]
@@ -1544,8 +1560,8 @@ class BattleSession(
             broadcast(SetBomberState(slotId, BOMBER_STATE_FREE))
             return true
         }
-        broadcast(SetBomberState(slotId, BOMBER_STATE_SAVED, x, y, saverSlot))
-        Logger.debug("[BattleSession] SetBomberState slot=$slotId state=${BOMBER_STATE_SAVED}(被救) x=$x y=$y saver=$saverSlot")
+        broadcast(SetBomberState(slotId, BOMBER_STATE_SAVED, x, y, grantInvuln = grantInvuln))
+        Logger.debug("[BattleSession] SetBomberState slot=$slotId state=${BOMBER_STATE_SAVED}(被救) x=$x y=$y saver=$saverSlot grantInvuln=$grantInvuln")
         return true
     }
 
@@ -1858,6 +1874,8 @@ class BattleSession(
         if (!state.hasSeat || !state.isAlive) return
         sim.setRiding(slotId, riding = false)
         state.isTrapped = true
+        sim.slots[slotId].trappedAtMs = sim.nowMs
+        sim.slots[slotId].rescueInvulnUntilMs = 0L
         state.trappedUntilMs = nowMs + sim.config.trappedTimeoutMs
     }
 
@@ -1879,6 +1897,7 @@ class BattleSession(
         if (isDestroyed) return
         val state = slotStates.getOrNull(slotId) ?: return
         state.isTrapped = false
+        sim.slots[slotId].trappedAtMs = 0L
         state.trappedUntilMs = 0L
     }
 
@@ -1965,14 +1984,16 @@ class BattleSession(
         sim.breakExternalShield(slotId)
     }
 
-    /** 真人使用自救针脱困（C→S op 112 `action = 0x00` 且道具为自救针）：清受困态并广播 S→C op 146 state=12。 */
+    /** 真人使用自救针脱困（C→S op 112 `action = 0x00` 且道具为自救针）：清受困态、同步 990ms 无敌窗并广播 S→C op 146 state=12。 */
     fun onHumanSelfNeedle(slotId: Int) {
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
         val state = slotStates.getOrNull(slotId) ?: return
         if (!state.hasSeat || !state.isAlive || !state.isTrapped) return
         state.isTrapped = false
+        sim.slots[slotId].trappedAtMs = 0L
         state.trappedUntilMs = 0L
+        sim.activateExternalRescueInvuln(slotId)
         freeBomber(slotId)
     }
 
@@ -2068,12 +2089,12 @@ class BattleSession(
         return trapBomber(slotId, x, y)
     }
 
-    /** 友方碰触救起受困服务端 Bot 并广播 S→C op 146 state=3。 */
-    fun rescueBotSlot(slotId: Int, saverSlot: Int, x: Int, y: Int): Boolean {
+    /** 友方碰触或情侣针（op 112 0xB0）救起受困服务端 Bot 并广播 S→C op 146 state=3。 */
+    fun rescueBotSlot(slotId: Int, saverSlot: Int, x: Int, y: Int, grantInvuln: Boolean = false): Boolean {
         assertInEventLoop()
         if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return false
-        if (!sim.rescueActor(slotId, saverSlotId = saverSlot, x = x, y = y, sink = null)) return false
-        return freeBomber(slotId, saverSlot = saverSlot, x = x, y = y)
+        if (!sim.rescueActor(slotId, saverSlotId = saverSlot, x = x, y = y, grantInvuln = grantInvuln, sink = null)) return false
+        return freeBomber(slotId, saverSlot = saverSlot, x = x, y = y, grantInvuln = grantInvuln)
     }
 
     // ========================================================================
@@ -2386,6 +2407,8 @@ class BattleSession(
             it.matchState = if (it.hasSeat) SlotMatchState.ALIVE else SlotMatchState.OUT_OF_MATCH
             it.isTrapped = false
             it.trappedUntilMs = 0L
+            sim.slots[it.slotId].trappedAtMs = 0L
+            sim.slots[it.slotId].rescueInvulnUntilMs = 0L
         }
         phase = Phase.RUNNING
         val now = nowMs()

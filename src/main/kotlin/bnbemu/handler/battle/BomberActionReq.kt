@@ -128,7 +128,7 @@ val BomberActionReq = PKTHandler { c ->
             val itemSeq = Decode2
             val battle = Room.current?.battle
             if (battle != null) {
-                battle.rescueBotSlot(targetSlot, saverSlot = slotId, x = posX, y = posY)
+                battle.rescueBotSlot(targetSlot, saverSlot = slotId, x = posX, y = posY, grantInvuln = true)
             }
             if (debugMode) Logger.debug("[op112] slot=$slotId action=0xB0 couple-needle target=$targetSlot itemSeq=$itemSeq")
         }

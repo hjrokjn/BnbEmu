@@ -185,12 +185,15 @@ class BattleSimulationTest {
         )
         val metrics = SimMetricsSink()
 
-        // 1) 困住 slot 0，队友 slot 1 向左走碰触救起
+        // 1) 困住 slot 0，队友 slot 1 向左走贴近；480ms 碰触保护锁内不提前救起，满锁后救起
         assertTrue(sim.trapActor(0, sink = metrics))
         assertTrue(sim.slots[0].isTrapped)
         sim.setIntent(1, BotMoveDirection.LEFT, placeBomb = false)
         repeat(5) { sim.step(33L, metrics) }
-        assertFalse(sim.slots[0].isTrapped, "同队靠近应救起受困队友")
+        assertTrue(sim.slots[0].isTrapped, "进泡 165ms 仍在 480ms 碰触保护锁内")
+        sim.clearIntents()
+        repeat(11) { sim.step(33L, metrics) }
+        assertFalse(sim.slots[0].isTrapped, "同队靠近并在满 480ms 锁后应救起受困队友")
         assertEquals(1, metrics.rescues[1])
 
         // 2) 困住敌人 slot 2 且无人施救 -> 1000ms 超时自动阵亡并判定 team 0 胜
@@ -1034,5 +1037,102 @@ class BattleSimulationTest {
         multiSim.step(30L, metrics)
         assertTrue(multiSim.slots[0].isTrapped, "两格 (1,0)+(1,1) 各 160 px² 累加 320 px² 应受困")
         assertEquals(1, metrics.trapsInflicted[1], "列优先扫描应将归因记给 (1,1) 的放泡方 slot 1")
+    }
+
+    @Test
+    fun `bubble touch lock spans 480ms while only needle and couple needle grant 990ms rescue invuln`() {
+        // 1) 队友重叠站位：进泡前 480ms (16 帧) 禁止碰触救援，满 480ms 救起后不赋予无敌（留在火焰内会再次进泡）
+        val allySim = BattleSimulation(
+            width = 5,
+            height = 5,
+            config = SimConfig(flameWindowMs = 600L, bubbleTouchLockMs = 480L, rescueInvulnMs = 990L),
+        )
+        allySim.reset(
+            initialTiles = openGrid(5, 5),
+            slotSpecs = listOf(
+                // 爆炸中心 (2,1) power=1 会烧到 (1,1) (y∈[40,80)) 但不烧 (0,1)
+                // slot 0 在 (40,54)：脚框 y∈[39,54) 压入 (1,1) 14px = 448 px² >= 320
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 40, spawnPosY = 54),
+                // slot 1 同队在 (40,39)：脚框 y∈[24,39) 在火外，dy=15 <= 32
+                SimSlotSpec(slotId = 1, teamId = 0, spawnPosX = 40, spawnPosY = 39),
+                SimSlotSpec(slotId = 2, teamId = 1, isSimulated = false, spawnPosX = 160, spawnPosY = 199),
+            ),
+            startNowMs = 1_000L,
+        )
+        val allyMetrics = SimMetricsSink()
+        allySim.explodeAt(centerRow = 2, centerCol = 1, power = 1, nowMs = 1_000L, ownerSlotId = 2, applyChain = false)
+        allySim.step(30L, allyMetrics) // t=1030 进泡
+        assertTrue(allySim.slots[0].isTrapped)
+        assertEquals(0, allyMetrics.rescues[1], "进泡同拍不得被重叠队友瞬救")
+
+        // 推进到 t=1480（受困 450ms < 480ms）：仍处于碰触保护锁内
+        repeat(15) { allySim.step(30L, allyMetrics) }
+        assertEquals(1_480L, allySim.nowMs)
+        assertTrue(allySim.slots[0].isTrapped, "受困 450ms 仍在 480ms 碰触锁内")
+        assertEquals(0, allyMetrics.rescues[1])
+
+        // 推进到 t=1510（受困 480ms == bubbleTouchLockMs）：获救但无无敌，不赋予 rescueInvulnUntilMs
+        allySim.step(30L, allyMetrics)
+        assertEquals(1_510L, allySim.nowMs)
+        assertFalse(allySim.slots[0].isTrapped, "受困满 480ms 应被队友救起")
+        assertEquals(1, allyMetrics.rescues[1])
+        assertEquals(0L, allySim.observationView(0).slotInvulnRemainingMs(0), "队友触碰救援不得赋予 990ms 无敌")
+
+        // 下一拍 t=1540 火焰仍未熄灭（1000+600=1600），因无无敌会再次受困，并重新进入 480ms 保护锁
+        allySim.step(30L, allyMetrics)
+        assertTrue(allySim.slots[0].isTrapped, "触碰救起后仍留在残余火焰中应再次进泡")
+        assertEquals(1, allyMetrics.rescues[1], "二次进泡后应重新受 480ms 锁保护，不再同拍连环瞬救")
+
+        // 2) 敌方碰触补刀同样遵守 480ms 锁
+        val enemySim = BattleSimulation(width = 5, height = 5, config = SimConfig(bubbleTouchLockMs = 480L))
+        enemySim.reset(
+            initialTiles = openGrid(5, 5),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 40, spawnPosY = 79),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 48, spawnPosY = 79),
+            ),
+            startNowMs = 2_000L,
+        )
+        assertTrue(enemySim.trapActor(0, x = 40, y = 79, attackerSlotId = 1))
+        repeat(15) { enemySim.step(30L) }
+        assertTrue(enemySim.slots[0].isAlive && enemySim.slots[0].isTrapped, "敌方在 480ms 锁内不得碰触补刀")
+        enemySim.step(30L)
+        assertFalse(enemySim.slots[0].isAlive, "满 480ms 后敌方应成功补刀")
+
+        // 3) 自救针不受 480ms 锁限制，且赋予 990ms (33 帧) 脱困无敌（期间留火不进泡，过期后恢复受击）
+        val needleItem = BattleAttrCatalog.findItemType("Item/ItemNiddle")
+        val needleSim = BattleSimulation(
+            width = 5,
+            height = 5,
+            config = SimConfig(flameWindowMs = 1_200L, bubbleTouchLockMs = 480L, rescueInvulnMs = 990L),
+        )
+        needleSim.reset(
+            initialTiles = openGrid(5, 5),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 160, spawnPosY = 199),
+            ),
+            startNowMs = 3_000L,
+        )
+        needleSim.applyItemToSlot(0, needleItem)
+        needleSim.explodeAt(centerRow = 2, centerCol = 2, power = 1, nowMs = 3_000L, ownerSlotId = 1, applyChain = false)
+        assertTrue(needleSim.trapActor(0, x = 80, y = 119, attackerSlotId = 1))
+        assertTrue(needleSim.tryUseNeedle(0), "自救针应可无视 480ms 碰触锁立即脱困")
+        assertEquals(990L, needleSim.observationView(0).slotInvulnRemainingMs(0))
+
+        // 960ms 仍在无敌期内：站在火焰上不受困
+        repeat(32) { needleSim.step(30L) }
+        assertEquals(3_960L, needleSim.nowMs)
+        assertFalse(needleSim.slots[0].isTrapped, "自救针 990ms 无敌期内站在火中不得再次进泡")
+        assertEquals(30L, needleSim.observationView(0).slotInvulnRemainingMs(0))
+
+        // 满 990ms（t=3990）无敌到期：火焰仍在（3000+1200=4200），立刻重新受困
+        needleSim.step(30L)
+        assertEquals(3_990L, needleSim.nowMs)
+        assertTrue(needleSim.slots[0].isTrapped, "自救针 990ms 无敌到期后站在火中应恢复受击")
+
+        // 4) 情侣针 rescueActor(grantInvuln = true) 同样赋予 990ms 无敌
+        assertTrue(needleSim.rescueActor(0, saverSlotId = 0, x = 80, y = 119, grantInvuln = true))
+        assertEquals(990L, needleSim.observationView(0).slotInvulnRemainingMs(0))
     }
 }

@@ -26,6 +26,18 @@ data class SimConfig(
      * `counter >= 200` 爆泡死亡（`sub_54E4EC`，叠加 `"Bomb/Bubble"` 起手动画帧约 6.5~7.0s）。
      */
     val trappedTimeoutMs: Long = DEFAULT_TRAPPED_TIMEOUT_MS,
+    /**
+     * 角色刚被水泡困住后的碰触保护锁时长（ms）。
+     * 对齐 CA.exe `CGameStage_CheckBomberBubbleAndTouch`（`0x54E4EC`）：`CGOBomber_GetBubbleCounter < 16` 帧 × 30ms = 480ms，
+     * 期间屏蔽队友触碰救援与敌方触碰补刀（自救针与情侣针不受此锁限制）。
+     */
+    val bubbleTouchLockMs: Long = DEFAULT_BUBBLE_TOUCH_LOCK_MS,
+    /**
+     * 道具脱困（自救针 / 情侣针）后的短暂无敌闪烁时长（ms）。
+     * 对齐 CA.exe `CGOBomber_RescueFromBubble`（`0x4605ED`）：`a2 != 0` 时写 `bomber+0x5B4 = 33` 帧 × 30ms = 990ms；
+     * 队友触碰救援（`0x54E4EC`）传入 `a2 = 0`，不触发此无敌。
+     */
+    val rescueInvulnMs: Long = DEFAULT_RESCUE_INVULN_MS,
     /** 骑乘上马动画硬直时长（ms，对齐 CA.exe `sub_460990` `m_nShipRideCount = 15` 帧 × 30ms；期间角色禁止移动/放泡，客户端亦拦截 UDP Move）。 */
     val mountLockMs: Long = DEFAULT_MOUNT_LOCK_MS,
     /** 骑乘受击下马后的短暂无敌时长（ms，对齐 CA.exe `m_nShipRideCount = -50` 帧 × 30ms）。 */
@@ -65,6 +77,8 @@ data class SimConfig(
         const val DEFAULT_TICK_MS = CLIENT_TICK_MS
         const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
+        const val DEFAULT_BUBBLE_TOUCH_LOCK_MS = 16L * CLIENT_TICK_MS
+        const val DEFAULT_RESCUE_INVULN_MS = 33L * CLIENT_TICK_MS
         const val DEFAULT_MOUNT_LOCK_MS = 450L
         const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L
         const val DEFAULT_DART_COOLDOWN_MS = 250L
@@ -347,8 +361,12 @@ class SimSlotState(val slotId: Int) {
     var bomberId: Int = 0
     var isAlive: Boolean = false
     var isTrapped: Boolean = false
+    /** 最近一次进入水泡受困态的仿真时钟时刻（ms，用于 [SimConfig.bubbleTouchLockMs] 前 16 帧碰触保护锁）。 */
+    var trappedAtMs: Long = 0L
     var trappedUntilMs: Long = 0L
     var dismountInvulnUntilMs: Long = 0L
+    /** 道具脱困（自救针 / 情侣针）后的无敌闪烁截止时刻（ms，对齐 CA.exe `bomber+0x5B4 = 33` 帧 = 990ms）。 */
+    var rescueInvulnUntilMs: Long = 0L
     /** 上马 (`+15` 帧) / 下马 (`-50` 帧) 动画硬直截止时刻（ms，期间禁止移动、放泡及发 UDP Move）。 */
     var rideAnimLockUntilMs: Long = 0L
     /** 护盾生效截止时刻（ms；`nowMs < shieldUntilMs` 时免疫火焰与触碰伤害）。 */
@@ -388,6 +406,11 @@ class SimSlotState(val slotId: Int) {
         get() = stats.vehicleItemType
 
     fun isRideAnimLocked(nowMs: Long): Boolean = nowMs < rideAnimLockUntilMs
+
+    fun isRescueInvulnActive(nowMs: Long): Boolean = nowMs < rescueInvulnUntilMs
+
+    fun isBubbleTouchLocked(nowMs: Long, lockMs: Long): Boolean =
+        isTrapped && lockMs > 0L && nowMs >= trappedAtMs && nowMs - trappedAtMs < lockMs
 
     fun isShieldActive(nowMs: Long): Boolean = nowMs < shieldUntilMs
 
@@ -470,8 +493,10 @@ class SimSlotState(val slotId: Int) {
         bomberId = 0
         isAlive = false
         isTrapped = false
+        trappedAtMs = 0L
         trappedUntilMs = 0L
         dismountInvulnUntilMs = 0L
+        rescueInvulnUntilMs = 0L
         rideAnimLockUntilMs = 0L
         clearShield()
         clearSpringJump()
