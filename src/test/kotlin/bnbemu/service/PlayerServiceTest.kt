@@ -179,6 +179,14 @@ class PlayerServiceTest {
         assertEquals(710418, profile.equips[220])
         assertTrue(profile.items.none { it.itemId == 710418 })
 
+        val noopRes = PlayerService.applyEquipChange(
+            profile.userId,
+            listOf(EquipChangeEntry(equipSlot = 220, itemId = 710418)),
+        )
+        assertFalse(noopRes.equipChanged)
+        assertFalse(noopRes.bagChanged)
+        assertEquals(710418, profile.equips[220])
+
         val unequipRes = PlayerService.applyEquipChange(
             profile.userId,
             listOf(EquipChangeEntry(equipSlot = EquipSlot.BAG, itemId = 710418)),

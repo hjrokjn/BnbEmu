@@ -295,6 +295,7 @@ object PlayerService {
                         if (inv[i].equipSlot == change.equipSlot && inv[i].itemId != change.itemId) {
                             inv[i] = inv[i].copy(equipSlot = null)
                             bagChanged = true
+                            equipChanged = true
                         }
                     }
                     val targetIdx = inv.indexOfFirst {
@@ -302,15 +303,18 @@ object PlayerService {
                     }
                     if (targetIdx != -1) {
                         val existing = inv[targetIdx]
-                        if (!existing.isEquipped) {
-                            removedFromBag += change.itemId
-                            bagChanged = true
+                        if (existing.itemId != change.itemId || existing.equipSlot != change.equipSlot) {
+                            if (!existing.isEquipped) {
+                                removedFromBag += change.itemId
+                                bagChanged = true
+                            }
+                            inv[targetIdx] = existing.copy(itemId = change.itemId, equipSlot = change.equipSlot)
+                            equipChanged = true
                         }
-                        inv[targetIdx] = existing.copy(itemId = change.itemId, equipSlot = change.equipSlot)
                     } else {
                         inv += UserItemEntry(itemId = change.itemId, equipSlot = change.equipSlot)
+                        equipChanged = true
                     }
-                    equipChanged = true
                 }
             }
 

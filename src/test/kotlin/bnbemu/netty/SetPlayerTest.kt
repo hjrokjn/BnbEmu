@@ -602,6 +602,19 @@ class SetPlayerTest {
         assertEquals(6, decodeEnterEffectId(body(captureSetPlayer(slotId = 0, level = 1, isStart = false, equips = mapOf(216 to 2233)))))
         // 开局态 (isStart=true) 不含 enterEffectId, 长度仍为 77B
         assertEquals(77, body(captureSetPlayer(slotId = 0, level = 1, isStart = true, equips = mapOf(216 to 2233))).size)
+        // 房内刷新态 (isStart=false, withEnterEffect=false): 也不含 enterEffectId (77B, flag16=0)
+        val refreshBytes = body(
+            SetPlayer(
+                slotId = 0,
+                level = 1,
+                session = CaptureFixtures.CAPTURE_SESSION_TOKEN,
+                isStart = false,
+                withEnterEffect = false,
+                equips = mapOf(216 to 2233),
+            )
+        )
+        assertEquals(77, refreshBytes.size)
+        assertEquals(0, (refreshBytes[5].toInt() and 0xFF) xor 0x5A)
     }
 
     @Test

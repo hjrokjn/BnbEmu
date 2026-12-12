@@ -211,12 +211,22 @@ class BackgroundEquipTest {
             val pkt1 = ch.readOutbound<PKT>()
             assertNotNull(pkt1, "房间内穿上装备必须广播 SetPlayer (op 100)")
             assertEquals(100, OpcodeManager.getSendOp(pkt1!!::class.java), "广播包 opcode 必须为 100")
+            val body1 = Unpooled.buffer().also { pkt1.encode(SendPacketBase(it)) }
+            val flag16OnEquip = (body1.getUnsignedByte(5).toInt()) xor 0x5A
+            assertEquals(0, flag16OnEquip, "房内换装刷新 SetPlayer 必须置 flag16=0，避免重播入场动画与 joined 提示")
+
+            // 1b. 重复上报未发生变化的已穿戴装备 (如首次关闭 MyPageDialog) 不应广播 SetPlayer
+            sendChangeEquip(cs, changeEquipPayload(3, listOf(backgroundSlot to backgroundItemId)))
+            assertNull(ch.readOutbound<PKT>(), "装备未变化时不应重复广播 SetPlayer (op 100)")
 
             // 2. 在房间内脱掉背景 (真实客户端发 0xFF + itemId)
             sendChangeEquip(cs, changeEquipPayload(5, listOf(0xFF to backgroundItemId)))
             val pkt2 = ch.readOutbound<PKT>()
             assertNotNull(pkt2, "房间内脱掉装备必须广播 SetPlayer (op 100)")
             assertEquals(100, OpcodeManager.getSendOp(pkt2!!::class.java), "广播包 opcode 必须为 100")
+            val body2 = Unpooled.buffer().also { pkt2.encode(SendPacketBase(it)) }
+            val flag16OnUnequip = (body2.getUnsignedByte(5).toInt()) xor 0x5A
+            assertEquals(0, flag16OnUnequip, "房内卸下刷新 SetPlayer 必须置 flag16=0")
             assertNull(user.equips[backgroundSlot], "装备槽中的背景必须已被脱下")
         } finally {
             Room.leave()

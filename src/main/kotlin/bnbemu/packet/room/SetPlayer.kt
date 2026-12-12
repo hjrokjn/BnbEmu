@@ -231,6 +231,12 @@ fun SetPlayer(
     equips: Map<Int, Int> = player?.equips.orEmpty(),
     namePlateStyle: Int = AppearanceRules.namePlateStyle(equips),
     enterEffectId: Int = AppearanceRules.fanfareStyle(equips),
+    /**
+     * 是否携带进房通知与入场特效 (`flag16 = 1` + `enterEffectId`, 78B)。
+     * 开局 (`isStart = true`) 及房间内换装刷新应置 `false` (`flag16 = 0`, 77B),
+     * 避免客户端 `sub_4F59BE` 重打印 `has joined.` 或 `sub_4D70D5` 重播 Fanfare 入场动画。
+     */
+    withEnterEffect: Boolean = !isStart,
 ) = PKT {
     val acc = slotAccessoriesOf(equips)
     if (!acc.isEmpty) {
@@ -243,15 +249,15 @@ fun SetPlayer(
     // 1. CSetPlayerPacket
     Encode1(slotId)
     Encode4(userId)
-    if (isStart) {
-        Encode1(0) // flag16 = 0 (无 enterEffectId, 77B)
+    if (withEnterEffect) {
+        Encode1(1) // flag16 = 1 (带 enterEffectId 并播入场提示/特效, 78B)
     } else {
-        Encode1(1) // flag16 = 1 (带 enterEffectId, 78B)
+        Encode1(0) // flag16 = 0 (无 enterEffectId, 77B)
     }
     Encode1(0)     // flag20
     Encode1(0)     // flag36
     Encode1(0)     // dummy
-    if (!isStart) {
+    if (withEnterEffect) {
         Encode1(enterEffectId) // enterEffectId (category 4 FANFARE.skinId; 255=未装备)
     }
     EncodeSlotMeta(state = slotState, bomber = slotBomber, color = slotColor)
