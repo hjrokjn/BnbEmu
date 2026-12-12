@@ -51,6 +51,6 @@ val EnterSessionReq = PKTHandler { c ->
             "players=$playerCount bombers=$bombers allyBots=${preset.allyBotCount} enemyBots=${preset.enemyBotCount}"
     )
 
-    sendRoomEntryChain(c, room)
+    sendRoomEntryChain(c, room, true)
     c.stage = ClientStage.Room.value
 }

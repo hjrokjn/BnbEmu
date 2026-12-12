@@ -1,5 +1,6 @@
 package bnbemu.netty
 
+import bnbemu.data.MapCatalog
 import bnbemu.domain.PlayerProfile
 import bnbemu.handler.StageInitReq
 import bnbemu.handler.StageStateSyncReq
@@ -11,8 +12,11 @@ import bnbemu.handler.shop.EnterShopReq
 import bnbemu.handler.user.ChangeEquipReq
 import bnbemu.handler.user.UserInfoReq
 import bnbemu.packet.ClientStage
+import bnbemu.server.PresetBotRoom
 import bnbemu.server.Room
 import bnbemu.service.PlayerService
+import bnbemu.utils.RoomConfig
+import bnbemu.utils.ServerConfig
 import io.netty.buffer.Unpooled
 import io.netty.channel.embedded.EmbeddedChannel
 import org.junit.jupiter.api.AfterEach
@@ -229,5 +233,43 @@ class RoomLifecycleTest {
         } finally {
             ch.finishAndReleaseAll()
         }
+    }
+
+    @Test
+    fun `CreateSessionReq resolves themeId from defaultMapId`() {
+        val prevRoomConfig = ServerConfig.current.room
+        val (ch, cs) = newClient(9706)
+        try {
+            val mapRef = MapCatalog.ref(175)
+            assertNotNull(mapRef)
+            ServerConfig.overrideRoom(prevRoomConfig.copy(defaultMapId = 175))
+
+            with(CreateSessionReq) { Unpooled.wrappedBuffer(createSessionPayload("ThemeRoom")).handle(cs) }
+            val room = Room.current
+            assertNotNull(room)
+            assertEquals(175, room!!.mapId)
+            assertEquals(175, room.activeMapId)
+            assertEquals(mapRef!!.themeId, room.themeId)
+
+            ServerConfig.overrideRoom(prevRoomConfig.copy(defaultMapId = 9999))
+            with(CreateSessionReq) { Unpooled.wrappedBuffer(createSessionPayload("FallbackRoom")).handle(cs) }
+            val fallbackRoom = Room.current
+            assertNotNull(fallbackRoom)
+            assertEquals(9999, fallbackRoom!!.mapId)
+            assertEquals(9999, fallbackRoom.activeMapId)
+            assertEquals(0, fallbackRoom.themeId)
+        } finally {
+            ServerConfig.overrideRoom(prevRoomConfig)
+            ch.finishAndReleaseAll()
+        }
+    }
+
+    @Test
+    fun `PresetBotRoom resolves themeId from mapId by default`() {
+        val defaultPreset = PresetBotRoom(roomId = 50, handle = 1050, name = "Default", teamSize = 1)
+        assertEquals(MapCatalog.ref(RoomConfig.DEFAULT_MAP_ID)?.themeId ?: 0, defaultPreset.themeId)
+
+        val customPreset = PresetBotRoom(roomId = 51, handle = 1051, name = "Custom", teamSize = 2, mapId = 175)
+        assertEquals(MapCatalog.ref(175)!!.themeId, customPreset.themeId)
     }
 }

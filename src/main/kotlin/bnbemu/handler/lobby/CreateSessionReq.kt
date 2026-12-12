@@ -1,5 +1,6 @@
 package bnbemu.handler.lobby
 
+import bnbemu.data.MapCatalog
 import bnbemu.netty.Decode1
 import bnbemu.netty.Decode4
 import bnbemu.netty.DecodeCipherStr
@@ -10,6 +11,7 @@ import bnbemu.server.Room
 import bnbemu.server.RoomMode
 import bnbemu.server.sendRoomEntryChain
 import bnbemu.service.player
+import bnbemu.utils.ServerConfig
 import org.tinylog.kotlin.Logger
 
 val CreateSessionReq = PKTHandler { c ->
@@ -22,6 +24,8 @@ val CreateSessionReq = PKTHandler { c ->
     val ruleId = Decode4
 
     val roomLoop = runCatching { c.ch.eventLoop() }.getOrElse { NettyServer.workerGroup.next() }
+    val initialMapId = ServerConfig.current.room.defaultMapId
+    val initialThemeId = MapCatalog.ref(initialMapId)?.themeId ?: 0
     val room = Room.enter(Room(executor = roomLoop)).apply {
         sessionMode = mode
         this.sessionType = sessionType
@@ -29,8 +33,9 @@ val CreateSessionReq = PKTHandler { c ->
         name = roomName
         this.password = password
         localBombers = bombers
-        themeId = 0
-        mapId = 253
+        themeId = initialThemeId
+        mapId = initialMapId
+        activeMapId = initialMapId
     }
 
     Logger.info(

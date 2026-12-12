@@ -1,5 +1,6 @@
 package bnbemu.server
 
+import bnbemu.data.MapCatalog
 import bnbemu.domain.AppearanceRules
 import bnbemu.domain.DEFAULT_LEVEL
 import bnbemu.domain.MAX_SESSION_SLOTS
@@ -19,6 +20,7 @@ import bnbemu.packet.lobby.SessionList
 import bnbemu.server.bot.BotCatalog
 import bnbemu.service.PlayerService
 import bnbemu.service.player
+import bnbemu.utils.RoomConfig
 import bnbemu.utils.ServerConfig
 
 /**
@@ -76,8 +78,8 @@ data class PresetBotRoom(
     val handle: Int,
     val name: String,
     val teamSize: Int,
-    val mapId: Int = DEFAULT_MAP_ID,
-    val themeId: Int = 0,
+    val mapId: Int = RoomConfig.DEFAULT_MAP_ID,
+    val themeId: Int = MapCatalog.ref(mapId)?.themeId ?: 0,
     val teamAColor: Int = TEAM_A_COLOR,
     val teamBColor: Int = TEAM_B_COLOR,
 ) {
@@ -126,7 +128,6 @@ data class PresetBotRoom(
     }
 
     companion object {
-        const val DEFAULT_MAP_ID = 253
         const val TEAM_A_COLOR = 0
         const val TEAM_B_COLOR = 3
     }

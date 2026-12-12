@@ -37,11 +37,11 @@ fun sendRoomEntryChain(c: ClientSocket, room: Room, init: Boolean = true) {
         // op 113 房名同步: 客户端把字符串直接写进会话对象 +0x1C4 并刷新房间标题。
         // 必须发 room.name 而不是空串 —— 空串会把 op 87/op 83 刚填好的房名清掉（变空白）。
         RoomName(room.name),
-        SetPlayer(slotId = 0, slot = room.slots[0], player = room.slots[0].protocolProfile ?: c.player),
     )
     if (init) {
         c.send(SelectMap(result = 0, themeId = room.themeId, mapId = room.mapId))
     }
+    c.send(SetPlayer(slotId = 0, slot = room.slots[0], player = room.slots[0].protocolProfile ?: c.player))
 
     // 106×8 —— 按服务端权威的 room.slots[].state 回灌「封闭 / 开放」位。
     repeat(MAX_SESSION_SLOTS) { slot ->

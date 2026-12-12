@@ -65,7 +65,13 @@ data class RoomConfig(
     /** 自动入座 Bot 使用的大脑 ID（`dummy` / `basic` / `tactical`）；非法值回落 `dummy`。 */
     val autoBotBrain: String = "tactical",
     val autoBotBomber: Int = CharacterType.PoshEvie.value,
-)
+    /** 创建房间与预置 Bot 房间的默认地图 ID。 */
+    val defaultMapId: Int = DEFAULT_MAP_ID,
+) {
+    companion object {
+        const val DEFAULT_MAP_ID = 311
+    }
+}
 
 @Serializable
 data class AppConfig(
@@ -267,6 +273,7 @@ object ServerConfig {
             autoBotCount = room.autoBotCount.coerceIn(0, 7),
             autoBotBrain = room.autoBotBrain.ifBlank { defaults.room.autoBotBrain },
             autoBotBomber = room.autoBotBomber.coerceIn(0, 32),
+            defaultMapId = if (room.defaultMapId >= 0) room.defaultMapId else defaults.room.defaultMapId,
         ),
     )
 }

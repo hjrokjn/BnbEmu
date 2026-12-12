@@ -23,6 +23,8 @@ room:
   autoBotBrain: tactical
   # Bot 使用的角色，见CharacterType
   autoBotBomber: 10
+  # 创建房间与预置 Bot 房间的默认地图 ID
+  defaultMapId: 311
 
 # 单局战斗与结算参数
 battle:
