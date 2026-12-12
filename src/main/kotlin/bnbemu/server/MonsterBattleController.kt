@@ -838,19 +838,20 @@ class MonsterBattleController(
         }
         battle.scheduleManagedTask(waitMs) {
             if (battle.isDestroyed || !transitionPending) return@scheduleManagedTask
-            resetForNextBoard(nextBoardRef.mapId, nextStageSpec)
+            val nextRandomSeed = Random.nextInt(0x7FFFFFFF)
+            resetForNextBoard(nextBoardRef.mapId, nextStageSpec, nextRandomSeed)
             onBoardChanged(nextBoardRef)
             battle.broadcast(
                 MonsterNextBoard(
                     nativeMapId = nextBoardRef.themeId,
-                    randomSeed = Random.nextInt(0x7FFFFFFF),
+                    randomSeed = nextRandomSeed,
                 )
             )
             Logger.info("[Monster] 已下发 S169 mode=2 MonsterNextBoard map=${nextBoardRef.name} nativeId=${nextBoardRef.themeId}")
         }
     }
 
-    private fun resetForNextBoard(nextMapId: Int, nextStage: MonsterStageSpec) {
+    private fun resetForNextBoard(nextMapId: Int, nextStage: MonsterStageSpec, nextRandomSeed: Int) {
         currentMapId = nextMapId
         currentStage = nextStage
         controlGranted = false
@@ -875,7 +876,7 @@ class MonsterBattleController(
         robotMergeAnnounced = false
         robotTransformed = false
         kickRequests.clear()
-        battle.resetDynamicItemSeq()
+        battle.reloadBoardForStageTransition(nextMapId, nextRandomSeed)
     }
 
     companion object {

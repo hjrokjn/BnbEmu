@@ -3,7 +3,11 @@ package bnbemu.netty
 import bnbemu.data.FxdynMapInfo
 import bnbemu.data.MapCatalog
 import bnbemu.data.MonsterStageSpec
+import bnbemu.data.TileKind
 import bnbemu.domain.PlayerProfile
+import bnbemu.handler.battle.BombHitReq
+import bnbemu.handler.battle.BombKickThrowReq
+import bnbemu.handler.battle.BomberEventReportReq
 import bnbemu.handler.battle.MonsterAttackReq
 import bnbemu.handler.battle.MonsterBoardLoadedReq
 import bnbemu.handler.battle.MonsterCreateReq
@@ -15,6 +19,7 @@ import bnbemu.handler.battle.MonsterHitReq
 import bnbemu.handler.battle.MonsterKickReq
 import bnbemu.handler.battle.MonsterLaserReq
 import bnbemu.handler.battle.MonsterStateReq
+import bnbemu.handler.battle.SetBomberEventReq
 import bnbemu.handler.battle.StageClearAliveReq
 import bnbemu.handler.lobby.CreateSessionReq
 import bnbemu.handler.room.OpenCloseSlotReq
@@ -1053,5 +1058,106 @@ class MonsterBattleTest {
             assertEquals(0, timeoutBody.Decode1, "missionClear = 0 on timeout")
             assertEquals(1, timeoutBody.Decode1, "winnerTeam = 1 on monster timeout")
         } finally { timeoutBody.release() }
+    }
+
+    @Test
+    fun `stage transition reloads sim board terrain and prevents stale wall from blocking chain detonation`() {
+        val mon38Ref = requireNotNull(MapCatalog.refByName("Monster38"))
+        val ctrl = startMonsterBoard("Monster37")
+        val battle = requireNotNull(room.battle)
+
+        assertEquals(TileKind.WALL, battle.sim.board.tileKindAt(10, 12), "Monster37 (10,12) 应为 Tower01 墙体")
+        assertEquals(TileKind.EMPTY, battle.sim.board.tileKindAt(4, 12), "Monster37 (4,12) 应为空地")
+        battle.sim.slot(0)!!.stats.bombPower = 7
+
+        for (id in ctrl.currentStage.objectives.sorted()) {
+            val m = requireNotNull(ctrl.currentStage.monsters[id])
+            if (m.type.equals("iceMon", ignoreCase = true)) {
+                handleBuf(encodeReq { Encode2(m.id); Encode2(4); Encode4(40); Encode4(40) }, MonsterStateReq)
+            }
+            ctrl.onDamage(m.id, m.hp, 0)
+            ctrl.onDestroy(m.id, 1)
+        }
+
+        val afterWait = collectUntilOp(169, minCount = 2)
+        val nextBoardBody = encode(afterWait.last { opcodeOf(it) == 169 })
+        val nextSeed = try {
+            assertEquals(2, nextBoardBody.Decode1)
+            nextBoardBody.Decode4
+        } finally { nextBoardBody.release() }
+
+        assertEquals(mon38Ref.mapId, battle.mapId)
+        assertEquals(mon38Ref.mapId, battle.sim.mapId)
+        assertEquals(nextSeed, battle.randomSeed)
+        assertEquals(TileKind.EMPTY, battle.sim.board.tileKindAt(10, 12), "换盘至 Monster38 后 (10,12) 必须重载为空地")
+        assertEquals(TileKind.BOX, battle.sim.board.tileKindAt(4, 12), "换盘至 Monster38 后 (4,12) 必须重载为 Box01")
+        assertEquals(TileKind.MOVABLE_BOX, battle.sim.board.tileKindAt(2, 12), "换盘至 Monster38 后 (2,12) 必须重载为 StrongBox02")
+        assertEquals(7, battle.sim.slot(0)!!.stats.bombPower, "跨小关换盘不得重置角色已累积的威力属性")
+
+        handleBuf(encodeReq { Encode1(1) }, MonsterBoardLoadedReq)
+        ch.outboundMessages().clear()
+
+        // 复现 Monster38 第 12 列踢泡撞钉连锁：清掉 (9,12) 后放两泡，踢 (9,12)->(11,12) 即爆时必须连锁清除 (8,12)
+        battle.onBoxDestroyed(row = 9, col = 12)
+        handleBuf(encodeReq {
+            Encode2(BATTLE_CONTEXT_MONSTER); Encode1(0); Encode4(390)
+            Encode1(9); Encode1(12); Encode1(0); Encode1(0x07)
+        }, SetBomberEventReq)
+        handleBuf(encodeReq {
+            Encode2(BATTLE_CONTEXT_MONSTER); Encode1(0); Encode4(400)
+            Encode1(8); Encode1(12); Encode1(0); Encode1(0x07)
+        }, SetBomberEventReq)
+        val bombs = battle.activeBombs().sortedBy { it.id }
+        assertEquals(2, bombs.size)
+        val kickedId = bombs[0].id
+
+        handleBuf(encodeReq {
+            Encode1((7 shl 4) or 0); Encode2(kickedId)
+            Encode1(9); Encode1(12); Encode1(11); Encode1(12); Encode2(1000)
+        }, BombKickThrowReq)
+        handleBuf(encodeReq {
+            Encode2(kickedId); Encode1(11); Encode1(12); Encode2(0)
+        }, BombHitReq)
+
+        assertEquals(0, battle.activeBombCount, "(11,12) 撞钉引爆后必须同步连锁清除 (8,12)，不得残留幽灵泡")
+    }
+
+    @Test
+    fun `op154 action1 reconciles residual server bomb by client token only for authorized owner`() {
+        startMonsterBoard("Monster37")
+        val battle = requireNotNull(room.battle)
+
+        handleBuf(encodeReq {
+            Encode2(BATTLE_CONTEXT_MONSTER); Encode1(0); Encode4(400)
+            Encode1(8); Encode1(12); Encode1(0); Encode1(0x07)
+        }, SetBomberEventReq)
+        val bombId = battle.activeBombs().single().id
+        ch.outboundMessages().clear()
+
+        // 非归属连接伪造的 op154 action=1 必须忽略
+        val stranger = ClientSocket()
+        val forged = encodeReq { Encode2(0); Encode2(1); Encode4(400) }
+        try {
+            with(BomberEventReportReq) { forged.handle(stranger) }
+        } finally { forged.release() }
+        assertEquals(1, battle.activeBombCount)
+        assertTrue(drain().isEmpty())
+
+        // 归属连接上报后立即移除残留泡并广播 S→C op138 state=0
+        handleBuf(encodeReq { Encode2(0); Encode2(1); Encode4(400) }, BomberEventReportReq)
+        assertEquals(0, battle.activeBombCount)
+        val op138s = drain().filter { opcodeOf(it) == 138 }
+        assertEquals(1, op138s.size)
+        val body = encode(op138s.single())
+        try {
+            assertEquals(1, body.Decode1)
+            assertEquals(bombId, body.Decode2)
+            assertEquals(0, body.Decode1)
+        } finally { body.release() }
+
+        // 重复上报同一 token 幂等忽略
+        ch.outboundMessages().clear()
+        handleBuf(encodeReq { Encode2(0); Encode2(1); Encode4(400) }, BomberEventReportReq)
+        assertTrue(drain().isEmpty())
     }
 }

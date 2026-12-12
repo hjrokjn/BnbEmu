@@ -908,4 +908,42 @@ class BattleSimulationTest {
         assertEquals(listOf(101 to 0), stateEvents, "命中钉子格的发射泡必须跳过 state=1 直接引爆")
         assertNull(sim.findBombById(101))
     }
+
+    @Test
+    fun `chain detonation clears all stacked bombs occupying the same cell in a single wave`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableChainDetonation = true, enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = openGrid(w = 7, h = 7),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, isSimulated = false)),
+        )
+
+        val exploded = mutableListOf<Int>()
+        val sink = object : BattleEventSink {
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                exploded += bombId
+            }
+        }
+
+        // 同格 (3,3) 叠放 3 颗水泡，最早一颗到期时应在同一波全部引爆，不得遗留第 3 颗
+        sim.registerBomb(bombId = 1038, ownerSlotId = 0, row = 3, col = 3, power = 5, expireAtOverrideMs = 1_000L)
+        sim.registerBomb(bombId = 1040, ownerSlotId = 0, row = 3, col = 3, power = 5, expireAtOverrideMs = 2_000L)
+        sim.registerBomb(bombId = 1042, ownerSlotId = 0, row = 3, col = 3, power = 5, expireAtOverrideMs = 3_000L)
+        sim.advanceBombsAt(1_000L, sink)
+
+        assertEquals(setOf(1038, 1040, 1042), exploded.toSet())
+        assertEquals(0, sim.activeBombCount)
+
+        // explodeAt(applyChain=true) 从远格扫过同格叠泡时同样一次清空
+        exploded.clear()
+        sim.registerBomb(bombId = 2001, ownerSlotId = 0, row = 3, col = 4, power = 4, expireAtOverrideMs = 4_000L)
+        sim.registerBomb(bombId = 2002, ownerSlotId = 0, row = 3, col = 4, power = 4, expireAtOverrideMs = 5_000L)
+        sim.explodeAt(centerRow = 3, centerCol = 1, power = 5, nowMs = 1_500L, ownerSlotId = 0, sink = sink, applyChain = true)
+
+        assertEquals(setOf(2001, 2002), exploded.toSet())
+        assertEquals(0, sim.activeBombCount)
+    }
 }

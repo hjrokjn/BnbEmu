@@ -210,32 +210,14 @@ class BattleSimulation(
         isPracticeMode: Boolean = false,
         startNowMs: Long = 0L,
     ) {
-        if (template != null) {
-            require(template.width == width && template.height == height) {
-                "MapTemplate size (${template.width}x${template.height}) does not match BattleSimulation (${width}x${height})"
-            }
-        }
-        val tiles = if (template != null) {
-            if (cachedTemplate === template) {
-                cachedTemplateTiles!!
-            } else {
-                template.copyInitialTileGrid().also {
-                    cachedTemplate = template
-                    cachedTemplateTiles = it
-                }
-            }
-        } else {
-            cachedEmptyTiles ?: Array(width * height) { InitialCellTile.EMPTY }.also { cachedEmptyTiles = it }
-        }
-        val precomputed = template?.let { tpl ->
-            MapItemGenerator.generate(
-                template = tpl,
-                randomSeed = randomSeed,
-                channelGrade = channelGrade,
-                isPracticeMode = isPracticeMode,
-                activePlayerCount = slotSpecs.size.coerceAtLeast(1),
-            )
-        } ?: PrecomputedMapItems.EMPTY
+        val tiles = resolveTemplateTiles(template)
+        val precomputed = precomputeTemplateItems(
+            template = template,
+            randomSeed = randomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
+            activePlayerCount = slotSpecs.size,
+        )
 
         dropRngState = randomSeed
         reset(
@@ -247,6 +229,66 @@ class BattleSimulation(
             startNowMs = startNowMs,
         )
     }
+
+    /**
+     * 仅重载棋盘静态地形、固定钉子与预计算隐藏道具（用于怪物模式跨小关换盘），
+     * 保留参战槽位及其跨关继承的角色属性。
+     */
+    fun reloadBoardFromMapTemplate(
+        template: MapTemplate?,
+        mapId: Int,
+        randomSeed: Int = 0,
+        channelGrade: Int = 0,
+        isPracticeMode: Boolean = false,
+    ) {
+        val tiles = resolveTemplateTiles(template)
+        val precomputed = precomputeTemplateItems(
+            template = template,
+            randomSeed = randomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
+            activePlayerCount = activeSlotCount(),
+        )
+        this.mapId = mapId
+        dropRngState = randomSeed
+        clearBombs()
+        nextBombId = SimConfig.SERVER_BOMB_ID_FIRST
+        board.reset(tiles, precomputed)
+        invalidateDangerCache()
+    }
+
+    private fun resolveTemplateTiles(template: MapTemplate?): Array<InitialCellTile> {
+        if (template != null) {
+            require(template.width == width && template.height == height) {
+                "MapTemplate size (${template.width}x${template.height}) does not match BattleSimulation (${width}x${height})"
+            }
+            return if (cachedTemplate === template) {
+                cachedTemplateTiles!!
+            } else {
+                template.copyInitialTileGrid().also {
+                    cachedTemplate = template
+                    cachedTemplateTiles = it
+                }
+            }
+        }
+        return cachedEmptyTiles ?: Array(width * height) { InitialCellTile.EMPTY }.also { cachedEmptyTiles = it }
+    }
+
+    private fun precomputeTemplateItems(
+        template: MapTemplate?,
+        randomSeed: Int,
+        channelGrade: Int,
+        isPracticeMode: Boolean,
+        activePlayerCount: Int,
+    ): PrecomputedMapItems = template?.let { tpl ->
+        MapItemGenerator.generate(
+            template = tpl,
+            randomSeed = randomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
+            activePlayerCount = activePlayerCount.coerceAtLeast(1),
+        )
+    } ?: PrecomputedMapItems.EMPTY
 
     /** 对齐虚拟时钟（在线适配层或单元测试需要自定义起点时间时调用）。 */
     fun syncClock(newNowMs: Long, resetElapsed: Boolean = false) {
@@ -459,8 +501,9 @@ class BattleSimulation(
         var tail = initialTail
         for (i in fromOpenIdx until toOpenIdx) {
             val cell = board.waveOpenCellAt(i)
-            val hitIdx = bombIndexAtCell[cell]
-            if (hitIdx >= 0 && tail < chainIds.size) {
+            while (tail < chainIds.size) {
+                val hitIdx = bombIndexAtCell[cell]
+                if (hitIdx < 0) break
                 tail = enqueueBombForDetonation(hitIdx, tail, sink)
             }
         }

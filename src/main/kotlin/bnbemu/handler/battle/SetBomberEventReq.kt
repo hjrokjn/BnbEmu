@@ -90,6 +90,7 @@ val SetBomberEventReq = PKTHandler { c ->
             landingRow = landingGridX,
             landingCol = landingGridY,
             power = power,
+            clientToken = bombToken,
         )
     } else {
         battle.addBomb(
@@ -100,6 +101,7 @@ val SetBomberEventReq = PKTHandler { c ->
             broadcastInitialState = false,
             power = power,
             isRemote = isRemoteBomb,
+            clientToken = bombToken,
         )
     }
 

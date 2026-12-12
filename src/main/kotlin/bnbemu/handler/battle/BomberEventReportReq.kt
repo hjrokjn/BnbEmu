@@ -6,6 +6,7 @@ import bnbemu.netty.Decode2
 import bnbemu.netty.Decode4
 import bnbemu.netty.PKTHandler
 import bnbemu.server.Room
+import bnbemu.server.SlotOccupant
 import org.tinylog.kotlin.Logger
 
 // C→S (op 154 / 0x9A)
@@ -60,7 +61,20 @@ val BomberEventReportReq = PKTHandler { c ->
             }
         }
         1 -> {
+            // CA.exe 0x0046D546 / 0x0053DD08: 本地主泡早爆与同波连锁引爆后上报各己方泡的 bombToken (+316)。
+            // 仅接受该槽位归属连接（或房主代报客户端本地 AI 槽）的上报，防止跨端伪造清泡。
             val token = Decode4
+            val room = Room.current
+            val battle = room?.battle
+            if (battle != null) {
+                val ownerSlot = room.resolveHumanSlot(c, first)
+                val isHostReportingClientAi = first in room.slots.indices &&
+                    room.slots[first].occupant is SlotOccupant.ClientAi &&
+                    battle.isHostClient(c)
+                if (ownerSlot != null || isHostReportingClientAi) {
+                    battle.onClientBombExplodedReport(slotId = ownerSlot ?: first, bombToken = token)
+                }
+            }
         }
         2 -> {
             // 真人受困状态同步，供服务端 Bot 感知（救队友 / 补刀敌人）

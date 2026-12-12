@@ -247,8 +247,8 @@ class BattleSession(
      * 统一取它。有请求包可回显的（op 106 → op 139）原样回显客户端值，与本字段无关。
      */
     val contextSlot: Int = BATTLE_CONTEXT_NORMAL,
-    val mapId: Int = 0,
-    val randomSeed: Int = 0,
+    mapId: Int = 0,
+    randomSeed: Int = 0,
     val channelGrade: Int = 0,
     /**
      * 本局 op 136 下發給客戶端的 CGameClock 基準 (`clockBaseMs`)。
@@ -394,6 +394,12 @@ class BattleSession(
         }
     }
 
+    var mapId: Int = mapId
+        private set
+
+    var randomSeed: Int = randomSeed
+        private set
+
     /** 底层纯确定性仿真内核（与无头模拟共用唯一物理、地形、火焰与道具成长实现）。 */
     val sim: BattleSimulation = BattleSimulation.fromMapTemplate(
         template = MapCatalog.of(mapId),
@@ -469,6 +475,8 @@ class BattleSession(
     private val dartDetonations = HashMap<Int, DartDetonation>()
     private val dartDetonationFutures = HashSet<ScheduledFuture<*>>()
     private val launchedBombActivations = HashMap<Int, ScheduledFuture<*>>()
+    private val bombIdByClientToken = HashMap<Long, Int>()
+    private val clientTokenByBombId = HashMap<Int, Long>()
     private val managedFutures = HashSet<ScheduledFuture<*>>()
     private val auditDestroyedBoxCells = BooleanArray(sim.width * sim.height)
 
@@ -639,6 +647,7 @@ class BattleSession(
                         }
                     }
                     newState == 0 -> {
+                        untrackClientBombToken(bombId)
                         // 发射型水泡在 500ms 落地激活排程到期前若被连锁引爆，客户端仍为 +192=0；
                         // 取消延时排程的同时必须补发 state=1（且先于 state=0 下发），防止 state=0 被静默忽略。
                         if (launchedBombActivations.remove(bombId)?.also { it.cancel(false) } != null &&
@@ -1024,6 +1033,7 @@ class BattleSession(
             }
             return false
         }
+        untrackClientBombToken(bomb.id)
         val hadPendingActivation = launchedBombActivations.remove(bomb.id)?.also { it.cancel(false) } != null
         // 滑行中水泡或尚未激活的发射泡在客户端均处于 +192=0，飞镖命中或贴钉子踢泡发 op 108 时
         // 客户端并未本地引爆，必须先于 state=0 补发 state=1（若客户端已本地早爆置 bomb+8=0，sub_534B18 会安全忽略）。
@@ -1097,6 +1107,64 @@ class BattleSession(
     }
 
     fun dartDetonationState(bombId: Int): DartDetonation? = dartDetonations[bombId]
+
+    /**
+     * 处理 `C→S op 154 action=1`（`CA.exe 0x0046D546 / 0x0053DD08` 客户端本地主泡早爆与连锁爆泡 token 上报）。
+     * 正常同步下目标泡已被 `onBombHit` 或 `onTick` 连锁移除，直接跳过；
+     * 若因地形/时序漂移仍在服务端存活，则打告警日志并同步移除、广播 `S→C op 138`，避免滞留成幽灵泡在 2.8s 到期时误炸新泡。
+     */
+    fun onClientBombExplodedReport(slotId: Int, bombToken: Int, broadcast: Boolean = true): Boolean {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING) return false
+        val key = bombTokenKey(slotId, bombToken)
+        val bombId = bombIdByClientToken.remove(key) ?: return false
+        clientTokenByBombId.remove(bombId)
+        val bomb = sim.removeBombByIdOrCell(bombId, row = -1, col = -1) ?: return false
+        val hadPendingActivation = launchedBombActivations.remove(bomb.id)?.also { it.cancel(false) } != null
+        val needsActivationBeforeDetonation = bomb.isMoving || hadPendingActivation
+        val now = nowMs()
+        Logger.warn(
+            "[BattleAudit][op154:1] +${elapsedAuditMs(now)}ms 客户端已爆但服务端残留水泡，执行同步清理: " +
+                "slot=$slotId token=$bombToken bombId=${bomb.id} grid=(${bomb.gridRow},${bomb.gridCol})"
+        )
+        if (broadcast) {
+            if (needsActivationBeforeDetonation) {
+                broadcast(SetBombState(bomb.id, state = 1))
+            }
+            broadcast(SetBombState(bomb.id, state = 0))
+            explodeBombWithAudit(
+                bomb.id,
+                bomb.ownerSlotId,
+                bomb.gridRow,
+                bomb.gridCol,
+                bomb.power,
+                "op154_action1_sync",
+            )
+        }
+        return true
+    }
+
+    private fun bombTokenKey(slotId: Int, bombToken: Int): Long =
+        ((slotId.toLong() and 0xFFFFL) shl 32) or (bombToken.toLong() and 0xFFFFFFFFL)
+
+    private fun trackClientBombToken(slotId: Int, bombToken: Int, bombId: Int) {
+        val key = bombTokenKey(slotId, bombToken)
+        bombIdByClientToken.put(key, bombId)?.let { prevBombId ->
+            if (prevBombId != bombId) clientTokenByBombId.remove(prevBombId)
+        }
+        clientTokenByBombId.put(bombId, key)?.let { prevKey ->
+            if (prevKey != key && bombIdByClientToken[prevKey] == bombId) {
+                bombIdByClientToken.remove(prevKey)
+            }
+        }
+    }
+
+    private fun untrackClientBombToken(bombId: Int) {
+        val key = clientTokenByBombId.remove(bombId) ?: return
+        if (bombIdByClientToken[key] == bombId) {
+            bombIdByClientToken.remove(key)
+        }
+    }
 
     // 角色死亡上报处理 (C→S op 154 action=5 -> CA.exe 0x0046DB1D CGOGameBomber::OnDie)
     //
@@ -1570,6 +1638,7 @@ class BattleSession(
         landingRow: Int,
         landingCol: Int,
         power: Int = 1,
+        clientToken: Int? = null,
     ): Int {
         assertInEventLoop()
         if (isDestroyed) return -1
@@ -1597,6 +1666,9 @@ class BattleSession(
             Logger.warn("[BattleSession] addLaunchedBomb 失败: 仿真内核水泡池已满 (count=${sim.activeBombCount}) id=$id")
             return -1
         }
+        if (clientToken != null) {
+            trackClientBombToken(slotId, clientToken, id)
+        }
         if (!registered.isMoving) {
             // 真人路径且未命中钉子：等发射动画播完再排程 op 138 state=1 落地激活
             scheduleLaunchedBombActivation(id)
@@ -1617,6 +1689,7 @@ class BattleSession(
         isMoving: Boolean = false,
         fuseMs: Long = config.sim.bombFuseMs,
         landingFuseMs: Long = 2000L,
+        clientToken: Int? = null,
     ): Int {
         assertInEventLoop()
         if (isDestroyed) return -1
@@ -1642,6 +1715,9 @@ class BattleSession(
         if (registered == null) {
             Logger.warn("[BattleSession] addBomb 失败: 仿真内核水泡池已满 (count=${sim.activeBombCount}) id=$id")
             return -1
+        }
+        if (clientToken != null) {
+            trackClientBombToken(slotId, clientToken, id)
         }
         if (broadcastInitialState && !isDestroyed) {
             broadcast(SetBombState(id, state = 1))
@@ -2166,6 +2242,9 @@ class BattleSession(
     internal fun isActiveClient(client: ClientSocket): Boolean =
         clientsProvider().any { it === client }
 
+    internal fun isHostClient(client: ClientSocket): Boolean =
+        hostClientProvider() === client
+
     /** 合并按槽位结算收益并组装 S→C op 150 GameResult（终局结算与怪物模式中间关共用）。 */
     internal fun buildGameResultPacket(
         outcome: MatchOutcome,
@@ -2272,6 +2351,30 @@ class BattleSession(
         clearSimulationState()
     }
 
+    /** 怪物模式跨小关下发 `MonsterNextBoard` 时同步重载棋盘静态地形与隐藏道具表（保留槽位属性加成）。 */
+    internal fun reloadBoardForStageTransition(nextMapId: Int, nextRandomSeed: Int) {
+        assertInEventLoop()
+        if (phase == Phase.DESTROYED) return
+        val template = MapCatalog.of(nextMapId)
+        clearSimulationState()
+        if (template != null && (template.width != sim.width || template.height != sim.height)) {
+            Logger.warn(
+                "[BattleSession] 怪物模式换盘尺寸不匹配: current=${sim.width}x${sim.height} " +
+                    "next=$nextMapId(${template.name}, ${template.width}x${template.height})，跳过地形重载"
+            )
+            return
+        }
+        mapId = nextMapId
+        randomSeed = nextRandomSeed
+        sim.reloadBoardFromMapTemplate(
+            template = template,
+            mapId = nextMapId,
+            randomSeed = nextRandomSeed,
+            channelGrade = channelGrade,
+            isPracticeMode = isPracticeMode,
+        )
+    }
+
     /** 怪物模式客户端回 `C131` 换盘加载完毕后重启仿真循环并重置新一关的时限与玩家存活态。 */
     internal fun resumeAfterStageTransition(newMatchTimeoutMs: Long) {
         assertInEventLoop()
@@ -2337,6 +2440,8 @@ class BattleSession(
         val launchSnapshot = launchedBombActivations.values.toList()
         launchedBombActivations.clear()
         launchSnapshot.forEach { it.cancel(false) }
+        bombIdByClientToken.clear()
+        clientTokenByBombId.clear()
     }
 
     companion object {
