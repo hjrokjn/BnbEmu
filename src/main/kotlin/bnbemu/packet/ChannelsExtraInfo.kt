@@ -20,7 +20,7 @@ fun ChannelsExtraInfo() = PKT {
 //   末條標記恰好是塊尾 3B 餘數, 經 Encode2(0)+Encode1(0) 變成線上 a5 69 5a,
 //   非末條落在 dword 組內變成線上 53 95 96 之類 — 線上形態不同, 明文都是 0
 //   (客戶端 sub_75DAF0 解出的各條目標記全為 0, 舊註記「非末條解碼 ≠0 繼續讀」是誤讀)
-    //   Town / SquareCompat 為特殊大地圖頻道 (bigMap=1), 與普通頻道欄位值不同, 並非被關閉
+    //   Town / SquareCompat 為特殊大地圖頻道 (mapNo=0x78/0x50), 並非被關閉
     // 改頻道名單/上限改 EN_CHANNELS 即可; 改 IP 須與 tools/patch_ip.py 同步
     val blob = ssdEncode(channelsExtraBlock(EN_CHANNELS))
     Encode1Bool(true)
@@ -50,38 +50,49 @@ internal const val CHANNEL_GRADE_NORMAL = 0
 internal const val CHANNEL_GRADE_NOVICE = 1
 internal const val CHANNEL_GRADE_LADDER = 50
 
-// 抓包頻道 (login.pcap sq=46, 5 頻道) — op11 除 Town / SquareCompat 的分級位元組外
-// 與原塊逐位元組一致 (replay_test login 用例把基準的 2 個位元組換算成 0, 基準檔本身不改)
-// Town / SquareCompat 為特殊大地圖頻道 (bigMap=true), 與普通頻道欄位值不同
+// 抓包頻道 (login.pcap sq=46, 5 頻道) — op11 除 Town / SquareCompat 的分級位元組 (1→0)
+// 與各頻道 maxWinRate (原抓包 0/1 → 統一放寬為 100) 外, 其餘欄位與原塊一致
+// Town / SquareCompat 為特殊大地圖頻道 (mapNo=0x78/0x50)
 // op13 ChannelsState 的條目與本表一一對應 (state/enabled 欄位), 改頻道清單兩包同步生效
 internal val EN_CHANNELS = listOf(
-    ChannelEntry("PopTag-Forever", maxCount = 150, state = 88),
-    ChannelEntry("Ranked", maxCount = 150, channelGrade = CHANNEL_GRADE_LADDER, subMapNo = 0x0A, state = 7),
-    ChannelEntry("Baby-Channel", maxCount = 150, state = 7),
-    ChannelEntry("Town", maxCount = 200, mapNo = 0x78, bigMap = true),
-    ChannelEntry("SquareCompat", maxCount = 200, mapNo = 0x50, bigMap = true),
+    ChannelEntry("Normal", maxCount = 150, state = 35),
+    ChannelEntry("Ranked", maxCount = 150, channelGrade = CHANNEL_GRADE_LADDER, maxLadderGrade = 0x0A, state = 7),
+    ChannelEntry("Town", maxCount = 200, mapNo = 0x78),
+    ChannelEntry("SquareCompat", maxCount = 200, mapNo = 0x50),
 )
 
-// 頻道條目 — 欄位由 op11 211B 塊逐位元組解出, 每條目 = 4 + 名長 + 27B, 重編碼與抓包逐位元組一致:
-//   name      頻道名 (大廳 UI 顯示, u32 名長 + 名字)
-//   maxCount  u32 人數上限 (抓包: 普通頻道 150, 大地圖 200)
-//   channelGrade u8 頻道類型/分級 (sub_4A6ADA / CChannelCache+60; 詳見 CHANNEL_GRADE_NORMAL 註釋)
-//                抓包 [0,50,0,1,1] → 模擬器 [0,50,0,0,0] (僅 Town / SquareCompat 1→0)
-//   mapNo     u8 (普通 0x0A / Town 0x78 / Square 0x50; 推測地圖號或房間數, 語義未釘死)
-//   ip        頻道伺服器 IPv4 (u32 BE) — 改動須與 tools/patch_ip.py 同步
-//   subMapNo  u8 (僅 Ranked = 0x0A, 其餘 0; 語義未知)
-//   bigMap    大地圖標記 (Town/Square = 1, 普通頻道 0)
-//   state     op13 ChannelsState 條目的 u16 欄 (語義未釘死; 抓包: PopTag-Forever 88 /
-//             Ranked 7 / Baby-Channel 7 / Town 0 / SquareCompat 0)
-//   enabled   op13 條目的開關旗標
+// 頻道條目 — 欄位由 op11 211B 塊與 CA.exe sub_6B8981 / sub_4DCBB1 逐位元組解出, 每條目 = 4 + 名長 + 27B:
+//   name                 頻道名 (大廳 UI 顯示, u32 名長 + 名字)
+//   maxCount             u32 人數上限 (抓包: 普通頻道 150, 大地圖 200)
+//   channelGrade         u8 頻道類型/分級 (sub_4A6ADA / CChannelCache+60; 詳見 CHANNEL_GRADE_NORMAL 註釋)
+//                        抓包 [0,50,0,1,1] → 模擬器 [0,50,0,0,0] (僅 Town / SquareCompat 1→0)
+//   mapNo                u8 (普通 0x0A / Town 0x78 / Square 0x50; 決定所屬頁籤/大地圖類型)
+//   ip                   頻道伺服器 IPv4 (u32 BE) — 改動須與 tools/patch_ip.py 同步
+//   minLadderGrade       u8 天梯段位下限 (sub_4DC949, LadderLowGradeLimit)
+//   maxLadderGrade       u8 天梯段位上限 (sub_4DC95F, LadderHighGradeLimit; 抓包 Ranked = 0x0A, 其餘 0)
+//   minSeasonLadderGrade u8 賽季天梯段位下限 (sub_4DC975, SeasonLadderKoreaLowGradeLimit)
+//   maxSeasonLadderGrade u8 賽季天梯段位上限 (sub_4DC98B)
+//   minLevel             u16le 最低等級限制 (sub_4DC9A4, UpperLevelOnly; 抓包 1)
+//   maxLevel             u16le 最高等級限制 (sub_4DC9C0, LowerLevelOnly; 抓包 455 = 0x01C7)
+//   minWinRate           u8 最低勝率限制 % (sub_4DC9DC, CannotEnterChannelWinRateLow; 抓包 0)
+//   maxWinRate           u8 最高勝率限制 % (sub_4DC9F5, CannotEnterChannelWinRateHigh;
+//                        原誤作 bigMap 填 0/1 導致有勝場後被拒, 改為 100 放行)
+//   state                op13 ChannelsState 條目的 u16 欄，频道服务器负载 0-100
+//   enabled              op13 條目的開關旗標
 class ChannelEntry(
     val name: String,
     val maxCount: Int,
     val channelGrade: Int = CHANNEL_GRADE_NORMAL,
     val mapNo: Int = 0x0A,
     val ip: String = "127.0.0.1",
-    val subMapNo: Int = 0,
-    val bigMap: Boolean = false,
+    val minLadderGrade: Int = 0,
+    val maxLadderGrade: Int = 0,
+    val minSeasonLadderGrade: Int = 0,
+    val maxSeasonLadderGrade: Int = 0,
+    val minLevel: Int = 1,
+    val maxLevel: Int = 455,
+    val minWinRate: Int = 0,
+    val maxWinRate: Int = 100,
     val state: Int = 0,
     val enabled: Boolean = true,
 ) {
@@ -91,21 +102,19 @@ class ChannelEntry(
         out.u8(channelGrade)
         out.u8(mapNo)
         out.ipv4(ip)
-        // 14B 恆定欄位 (抓包原樣, 語義未釘死; bigMap 位於其中第 10 位元組)
-        out.u8(0x01)
-        out.u8(0x00)
-        out.u8(subMapNo)
-        out.u8(0x00)
-        out.u8(0x00)
-        out.u8(0x01)
-        out.u8(0x00)
-        out.u8(0xC7)
-        out.u8(0x01)
-        out.u8(0x00)
-        out.u8(if (bigMap) 1 else 0)
-        out.u8(0x01)
-        out.u8(0x00)
-        out.u8(0x00)
+        // 14B 屬性/門檻欄位 (sub_6B8981 逐欄讀入 CChannelCache)
+        out.u8(0x01)                 // byte 0: 語義未釘死 (sub_6B784A -> v2+51)
+        out.u8(minLadderGrade)       // byte 1: sub_4DC949
+        out.u8(maxLadderGrade)       // byte 2: sub_4DC95F
+        out.u8(minSeasonLadderGrade) // byte 3: sub_4DC975
+        out.u8(maxSeasonLadderGrade) // byte 4: sub_4DC98B
+        out.u16le(minLevel)          // byte 5..6: sub_4DC9A4
+        out.u16le(maxLevel)          // byte 7..8: sub_4DC9C0
+        out.u8(minWinRate)           // byte 9: sub_4DC9DC
+        out.u8(maxWinRate)           // byte 10: sub_4DC9F5
+        out.u8(0x01)                 // byte 11: 語義未釘死 (v2+42)
+        out.u8(0x00)                 // byte 12: 語義未釘死 (v2+45)
+        out.u8(0x00)                 // byte 13: 與尾 3B 合成 u32le(0) (v2+48)
         // 條目尾 3B 標記: 明文一律 0
         out.u8(0x00); out.u8(0x00); out.u8(0x00)
     }
