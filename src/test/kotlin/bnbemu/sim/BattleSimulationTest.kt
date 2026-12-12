@@ -946,4 +946,93 @@ class BattleSimulationTest {
         assertEquals(setOf(2001, 2002), exploded.toSet())
         assertEquals(0, sim.activeBombCount)
     }
+
+    @Test
+    fun `flame hitbox area matches CA client 32x15 two-thirds threshold and multi-cell sum`() {
+        fun areaFor(posX: Int, posY: Int, vararg burning: Pair<Int, Int>): Int {
+            val set = burning.toSet()
+            return SimConfig.flameOverlapArea(posX, posY, rows = 4, cols = 4) { r, c -> (r to c) in set }
+        }
+
+        // 单侧水平边界（烧 (0,1): x in [40,80)）
+        assertEquals(315, areaFor(25, 39, 0 to 1))
+        assertEquals(330, areaFor(26, 39, 0 to 1))
+        assertEquals(315, areaFor(55, 39, 0 to 1))
+        assertEquals(330, areaFor(54, 39, 0 to 1))
+        assertEquals(1, SimConfig.pixelToGridCol(25, 4))
+        assertEquals(1, SimConfig.pixelToGridCol(55, 4))
+
+        // 单侧垂直边界（烧 (1,0): y in [40,80)）
+        assertEquals(288, areaFor(0, 49, 1 to 0))
+        assertEquals(320, areaFor(0, 50, 1 to 0))
+        assertEquals(0, SimConfig.pixelToGridRow(50, 4)) // 假安全带：gridRow 仍在 0，但脚底重叠 32×10=320 受击
+        assertEquals(288, areaFor(0, 86, 1 to 0))
+        assertEquals(320, areaFor(0, 85, 1 to 0))
+        assertEquals(1, SimConfig.pixelToGridRow(86, 4)) // 上沿半身：gridRow 仍在 1，但脚底仅重叠 32×9=288 安全
+
+        // 多格半开交集累加：单格均不足 320，相加 >= 320 仍受击
+        assertEquals(160, areaFor(20, 50, 1 to 0))
+        assertEquals(320, areaFor(20, 50, 1 to 0, 1 to 1))
+        assertEquals(320, areaFor(16, 47, 0 to 1, 1 to 0, 1 to 1))
+        assertEquals(330, areaFor(30, 43, 0 to 1, 1 to 0))
+    }
+
+    @Test
+    fun `BattleSimulation flame phase traps strictly by 32x15 hitbox and attributes column-major owner`() {
+        fun wallBoxExcept(w: Int, h: Int, openCells: Set<Pair<Int, Int>>): Array<InitialCellTile> =
+            Array(w * h) { idx ->
+                val rc = (idx / w) to (idx % w)
+                if (rc in openCells) InitialCellTile.EMPTY else InitialCellTile(TileKind.WALL)
+            }
+
+        // 1) 水平半身：单烧 (0,1)，(25,39) 安全、(26,39) 受困（两者 gridCol 均为 1；分场测试避免双方相邻直接碰杀）
+        for ((posX, expectTrapped) in listOf(25 to false, 26 to true)) {
+            val horizSim = BattleSimulation(width = 4, height = 4, config = SimConfig(flameWindowMs = 600L))
+            horizSim.reset(
+                initialTiles = wallBoxExcept(4, 4, setOf(0 to 1)),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = posX, spawnPosY = 39),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 120, spawnPosY = 159),
+                ),
+            )
+            horizSim.explodeAt(centerRow = 0, centerCol = 1, power = 1, ownerSlotId = 1, applyChain = false)
+            horizSim.step(30L)
+            assertEquals(expectTrapped, horizSim.slots[0].isTrapped, "($posX,39) 受困结果不符")
+        }
+
+        // 2) 垂直假安全带与单格半身：仅烧 (1,0)，分场验证避免相邻碰杀
+        for ((pos, expectTrapped) in listOf((0 to 49) to false, (0 to 50) to true, (20 to 50) to false)) {
+            val vertSim = BattleSimulation(width = 4, height = 4, config = SimConfig(flameWindowMs = 600L))
+            vertSim.reset(
+                initialTiles = wallBoxExcept(4, 4, setOf(1 to 0)),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = pos.first, spawnPosY = pos.second),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 120, spawnPosY = 159),
+                ),
+            )
+            vertSim.explodeAt(centerRow = 1, centerCol = 0, power = 1, ownerSlotId = 1, applyChain = false)
+            vertSim.step(30L)
+            assertEquals(expectTrapped, vertSim.slots[0].isTrapped, "仅烧 (1,0) 时 $pos 受困结果不符")
+        }
+
+        val multiSim = BattleSimulation(width = 4, height = 4, config = SimConfig(flameWindowMs = 600L))
+        multiSim.reset(
+            initialTiles = wallBoxExcept(4, 4, setOf(2 to 0, 1 to 0, 1 to 1, 1 to 2)),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 20, spawnPosY = 50),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = 120, spawnPosY = 159),
+            ),
+        )
+        val metrics = SimMetricsSink()
+        multiSim.explodeAt(centerRow = 2, centerCol = 0, power = 1, ownerSlotId = 0, applyChain = false)
+        multiSim.explodeAt(centerRow = 1, centerCol = 2, power = 1, ownerSlotId = 1, applyChain = false)
+        assertEquals(0, multiSim.board.flameOwnerAt(1, 0, multiSim.nowMs))
+        assertEquals(1, multiSim.board.flameOwnerAt(1, 1, multiSim.nowMs))
+        assertFalse(multiSim.board.isCellOnFlame(0, 0, multiSim.nowMs))
+        assertFalse(multiSim.board.isCellOnFlame(0, 1, multiSim.nowMs))
+        assertEquals(1, multiSim.board.flameHitOwnerAt(20, 50, multiSim.nowMs))
+        multiSim.step(30L, metrics)
+        assertTrue(multiSim.slots[0].isTrapped, "两格 (1,0)+(1,1) 各 160 px² 累加 320 px² 应受困")
+        assertEquals(1, metrics.trapsInflicted[1], "列优先扫描应将归因记给 (1,1) 的放泡方 slot 1")
+    }
 }

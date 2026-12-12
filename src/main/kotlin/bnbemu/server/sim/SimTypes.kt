@@ -83,6 +83,21 @@ data class SimConfig(
         const val MIN_POS_Y = CELL_PX - 1
 
         /**
+         * 角色受火脚底包围盒偏移与尺寸（对齐 CA.exe `sub_45BD2E`：`(posX + 4, posY - 15, 32, 15)`）。
+         * 判定采用半开矩形交集累加（`sub_75B630` + `CGameContext_CheckBomberInFlame` `0x5335E5`），
+         * 默认水柱命中阈值为 `2/3`（`CGameStage_CheckFlameHitBomber` `0x54C8B3`：`a4 = 0.66666669` → `320 px²`）。
+         */
+        const val FLAME_HITBOX_OFFSET_X = 4
+        const val FLAME_HITBOX_OFFSET_Y = -15
+        const val FLAME_HITBOX_WIDTH = 32
+        const val FLAME_HITBOX_HEIGHT = 15
+        const val FLAME_HITBOX_AREA = FLAME_HITBOX_WIDTH * FLAME_HITBOX_HEIGHT
+        const val FLAME_HIT_MIN_AREA = (FLAME_HITBOX_AREA * 2) / 3
+        /** 单侧紧邻火格时不被命中的最大单轴重叠像素（`21 * 15 = 315 < 320`，`32 * 9 = 288 < 320`）。 */
+        const val FLAME_HIT_SAFE_HORIZ_OVERLAP_PX = (FLAME_HIT_MIN_AREA - 1) / FLAME_HITBOX_HEIGHT
+        const val FLAME_HIT_SAFE_VERT_OVERLAP_PX = (FLAME_HIT_MIN_AREA - 1) / FLAME_HITBOX_WIDTH
+
+        /**
          * 服务端单调递增水泡 ID 区间（`1000..0x5FFF`，含端点）：
          * 全量玩家（op 106）与 Bot 放泡统一在此分配，与 `600..999` 炮台泡、`0x6000..0x7FFF` 怪物泡彻底隔离。
          */
@@ -94,6 +109,53 @@ data class SimConfig(
 
         fun pixelToGridRow(posY: Int, rows: Int = DEFAULT_BOARD_ROWS): Int =
             ((posY - (CELL_PX / 2 - 1)) / CELL_PX).coerceIn(0, rows - 1)
+
+        /**
+         * 计算 `(posX, posY)` 处脚底 `32×15` 包围盒与满足 [isCellFlaming] 的所有棋盘格相交面积之和（px²，半开区间）。
+         * 遍历顺序与 CA.exe `CGameContext_CheckBomberInFlame`（`0x5335E5`）一致。
+         */
+        inline fun flameOverlapArea(
+            posX: Int,
+            posY: Int,
+            rows: Int,
+            cols: Int,
+            isCellFlaming: (row: Int, col: Int) -> Boolean,
+        ): Int {
+            val left = posX + FLAME_HITBOX_OFFSET_X
+            val top = posY + FLAME_HITBOX_OFFSET_Y
+            val right = left + FLAME_HITBOX_WIDTH
+            val bottom = top + FLAME_HITBOX_HEIGHT
+            val minCol = Math.floorDiv(left, CELL_PX).coerceAtLeast(0)
+            val maxCol = Math.floorDiv(right - 1, CELL_PX).coerceAtMost(cols - 1)
+            val minRow = Math.floorDiv(top, CELL_PX).coerceAtLeast(0)
+            val maxRow = Math.floorDiv(bottom - 1, CELL_PX).coerceAtMost(rows - 1)
+            if (minCol > maxCol || minRow > maxRow) return 0
+            var area = 0
+            for (c in minCol..maxCol) {
+                val cellLeft = c * CELL_PX
+                val overlapW = minOf(right, cellLeft + CELL_PX) - maxOf(left, cellLeft)
+                if (overlapW <= 0) continue
+                for (r in minRow..maxRow) {
+                    if (!isCellFlaming(r, c)) continue
+                    val cellTop = r * CELL_PX
+                    val overlapH = minOf(bottom, cellTop + CELL_PX) - maxOf(top, cellTop)
+                    if (overlapH > 0) {
+                        area += overlapW * overlapH
+                    }
+                }
+            }
+            return area
+        }
+
+        /** 判断 `(posX, posY)` 是否满足 CA.exe 水柱受击条件（覆盖格燃烧总面积 `>= minArea`，默认 `320 px²`）。 */
+        inline fun isHitboxInFlame(
+            posX: Int,
+            posY: Int,
+            rows: Int,
+            cols: Int,
+            minArea: Int = FLAME_HIT_MIN_AREA,
+            isCellFlaming: (row: Int, col: Int) -> Boolean,
+        ): Boolean = flameOverlapArea(posX, posY, rows, cols, isCellFlaming) >= minArea
 
         /** 地图模板缺失时的兜底格对齐像素坐标（对应 CA.exe `(40 * col, 40 * row + 39)`）。 */
         fun defaultSpawnPixel(slotId: Int): Pair<Int, Int> {

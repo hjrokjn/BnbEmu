@@ -519,6 +519,44 @@ class SimBoard(
         return if (nowMs <= flameExpireAt[idx]) flameOwnerAt[idx].toInt() else -1
     }
 
+    /** 对齐 CA.exe `CGameStage_CheckFlameHitBomber`（`0x54C8B3`）：判定 `(posX, posY)` 脚底 `32×15` 框受火总面积是否达阈值。 */
+    fun isHitboxOnFlame(
+        posX: Int,
+        posY: Int,
+        nowMs: Long,
+        minArea: Int = SimConfig.FLAME_HIT_MIN_AREA,
+    ): Boolean = SimConfig.isHitboxInFlame(posX, posY, height, width, minArea) { r, c ->
+        nowMs <= flameExpireAt[cellIndex(r, c)]
+    }
+
+    /** 按 CA.exe `CGameContext_CheckBomberInFlame`（`0x5335E5`）列优先顺序返回命中脚底框的火焰归属槽位（无则 `-1`）。 */
+    fun flameHitOwnerAt(posX: Int, posY: Int, nowMs: Long): Int {
+        val left = posX + SimConfig.FLAME_HITBOX_OFFSET_X
+        val top = posY + SimConfig.FLAME_HITBOX_OFFSET_Y
+        val right = left + SimConfig.FLAME_HITBOX_WIDTH
+        val bottom = top + SimConfig.FLAME_HITBOX_HEIGHT
+        val minCol = Math.floorDiv(left, SimConfig.CELL_PX).coerceAtLeast(0)
+        val maxCol = Math.floorDiv(right - 1, SimConfig.CELL_PX).coerceAtMost(width - 1)
+        val minRow = Math.floorDiv(top, SimConfig.CELL_PX).coerceAtLeast(0)
+        val maxRow = Math.floorDiv(bottom - 1, SimConfig.CELL_PX).coerceAtMost(height - 1)
+        if (minCol > maxCol || minRow > maxRow) return -1
+        var owner = -1
+        for (c in minCol..maxCol) {
+            val cellLeft = c * SimConfig.CELL_PX
+            if (minOf(right, cellLeft + SimConfig.CELL_PX) <= maxOf(left, cellLeft)) continue
+            for (r in minRow..maxRow) {
+                val cellTop = r * SimConfig.CELL_PX
+                if (minOf(bottom, cellTop + SimConfig.CELL_PX) <= maxOf(top, cellTop)) continue
+                val idx = cellIndex(r, c)
+                if (nowMs <= flameExpireAt[idx]) {
+                    val cellOwner = flameOwnerAt[idx].toInt()
+                    if (cellOwner >= 0) owner = cellOwner
+                }
+            }
+        }
+        return owner
+    }
+
     /**
      * 零分配计算整张棋盘的逐格危险时间图，结果直接写入 [dangerBuf]：
      * - `-1` ([DANGER_SAFE])：安全；

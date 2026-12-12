@@ -85,8 +85,8 @@ internal class BotActiveItemPlanner {
         if (minEnemyManh <= 2 || (remTrappedMs in 1L..NEEDLE_PANIC_MS)) {
             return true
         }
-        // 若脚下火焰仍在燃烧，等火焰熄灭再脱泡，避免同帧二次进泡白交针
-        if (obs.flameRemainingMsAt(sr, sc) > 0) {
+        // 若脚底 32×15 包围盒仍处于受火面积阈值内，等火焰熄灭再脱泡，避免同帧二次进泡白交针
+        if (obs.selfIsPoseOnFlame) {
             return false
         }
         // 周围安全且紧邻队友 1 格内可救、且时间充裕时暂缓省针

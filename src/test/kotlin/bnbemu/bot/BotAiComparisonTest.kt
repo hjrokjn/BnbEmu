@@ -5,6 +5,7 @@ import bnbemu.data.MapCatalog
 import bnbemu.data.TileKind
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
+import bnbemu.server.bot.BotPixelGoal
 import bnbemu.server.bot.BotSpaceTimeGrid
 import bnbemu.server.bot.DummyBotBrain
 import bnbemu.server.bot.BasicBotBrain
@@ -727,5 +728,126 @@ class BotAiComparisonTest {
             wallTimeMs = batch.wallTimeMs,
             ticksPerSec = batch.ticksPerSec,
         )
+    }
+
+    @Test
+    fun `BotPixelGoal tracks target rectangle, ticks to reach, and discrete 1D landing parity`() {
+        val goal = BotPixelGoal()
+        goal.setTouchTarget(targetX = 135, targetY = 159, rows = 7, cols = 7, radiusPx = 32, marginPx = 2)
+        assertTrue(goal.active)
+        assertEquals(105, goal.minX)
+        assertEquals(165, goal.maxX)
+        assertFalse(goal.contains(100, 159))
+        assertTrue(goal.contains(105, 159))
+        assertEquals(5, goal.distancePxTo(100, 159))
+        assertEquals(1, goal.minTicksToReach(100, 159, speedLevel = 5))
+        assertEquals(2, goal.minTicksToReach(100, 159, speedLevel = 4))
+
+        assertFalse(BotPixelGoal.canLandInside1D(startPos = 0, minBound = 3, maxBound = 5, stepPx = 6))
+        assertTrue(BotPixelGoal.canLandInside1D(startPos = 0, minBound = 3, maxBound = 6, stepPx = 6))
+        assertTrue(BotPixelGoal.canLandInside1D(startPos = 0, minBound = 3, maxBound = 5, stepPx = 6, maxClamp = 4))
+    }
+
+    @Test
+    fun `Basic and Tactical rescue ally and finish enemy across same-cell sub-pixel boundary offset`() {
+        val brains: List<() -> BotBrain> = listOf({ BasicBotBrain() }, { TacticalBotBrain() })
+        val offsets = listOf(
+            // (actorPos, targetPos, label) — 两者同属 (3,3) 格，但单轴差 35px > TOUCH_RADIUS_PX(32)
+            (100 to 159) to (135 to 159),
+            (135 to 159) to (100 to 159),
+            (120 to 139) to (120 to 174),
+        )
+        for (factory in brains) {
+            for ((actorPos, targetPos) in offsets) {
+                // 救队友
+                val rescueSim = BattleSimulation(
+                    width = 7,
+                    height = 7,
+                    config = SimConfig(trappedTimeoutMs = 5_000L, gameOverDelayMs = 0L),
+                )
+                rescueSim.reset(
+                    initialTiles = Array(7 * 7) { InitialCellTile.EMPTY },
+                    slotSpecs = listOf(
+                        SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = actorPos.first, spawnPosY = actorPos.second),
+                        SimSlotSpec(slotId = 1, teamId = 0, isSimulated = false, spawnPosX = targetPos.first, spawnPosY = targetPos.second),
+                        SimSlotSpec(slotId = 2, teamId = 1, isSimulated = false, spawnPosX = px(6, 6).first, spawnPosY = px(6, 6).second),
+                    ),
+                )
+                rescueSim.trapActor(1)
+                val rescueBrain = factory().also { it.reset() }
+                repeat(15) {
+                    if (rescueSim.slots[1].isTrapped) {
+                        rescueSim.setIntent(0, rescueBrain.decideBattle(rescueSim.observationView(0)))
+                        rescueSim.step(30L)
+                    }
+                }
+                assertFalse(
+                    rescueSim.slots[1].isTrapped,
+                    "${rescueBrain.id} 应在同格亚格偏移 ($actorPos -> $targetPos) 下迅速救起队友",
+                )
+
+                // 补刀敌人
+                val finishSim = BattleSimulation(
+                    width = 7,
+                    height = 7,
+                    config = SimConfig(trappedTimeoutMs = 5_000L, gameOverDelayMs = 0L),
+                )
+                finishSim.reset(
+                    initialTiles = Array(7 * 7) { InitialCellTile.EMPTY },
+                    slotSpecs = listOf(
+                        SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = actorPos.first, spawnPosY = actorPos.second),
+                        SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = targetPos.first, spawnPosY = targetPos.second),
+                    ),
+                )
+                finishSim.trapActor(1)
+                val finishBrain = factory().also { it.reset() }
+                repeat(15) {
+                    if (finishSim.slots[1].isAlive) {
+                        finishSim.setIntent(0, finishBrain.decideBattle(finishSim.observationView(0)))
+                        finishSim.step(30L)
+                    }
+                }
+                assertFalse(
+                    finishSim.slots[1].isAlive,
+                    "${finishBrain.id} 应在同格亚格偏移 ($actorPos -> $targetPos) 下迅速补刀受困敌人",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `Basic and Tactical pull feet up out of fake-safe band above imminent blast`() {
+        val brains: List<() -> BotBrain> = listOf({ BasicBotBrain() }, { TacticalBotBrain() })
+        for (factory in brains) {
+            val sim = BattleSimulation(
+                width = 7,
+                height = 7,
+                config = SimConfig(flameWindowMs = 500L, gameOverDelayMs = 0L),
+            )
+            // slot 0 在 (120, 54)：gridRow=0 安全格，但脚底 32×15 框探入 (1,3) 达 14px（448 px² >= 320）
+            sim.reset(
+                initialTiles = Array(7 * 7) { InitialCellTile.EMPTY }.apply {
+                    // 挡住左右两格与更下方，强制只验证安全格 (0,3) 内的垂直脚底回拉
+                    this[0 * 7 + 2] = InitialCellTile(TileKind.WALL)
+                    this[0 * 7 + 4] = InitialCellTile(TileKind.WALL)
+                    this[2 * 7 + 3] = InitialCellTile(TileKind.WALL)
+                    this[1 * 7 + 4] = InitialCellTile(TileKind.WALL)
+                },
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 120, spawnPosY = 54),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = px(6, 6).first, spawnPosY = px(6, 6).second),
+                ),
+            )
+            // 泡放在 (1,2) 威力 1：水柱覆盖 (1,3)，不覆盖 (0,3)，确保 (0,3) 是格级安全格
+            sim.registerBomb(bombId = 1, ownerSlotId = 1, row = 1, col = 2, power = 1, fuseMs = 600L)
+            val brain = factory().also { it.reset() }
+            repeat(30) { // 900ms，正处于下方 (1,3) 的火焰燃烧窗 [600, 1100] 内
+                sim.setIntent(0, brain.decideBattle(sim.observationView(0)))
+                sim.step(30L)
+            }
+            assertTrue(sim.board.isCellOnFlame(1, 3, sim.nowMs), "检查时刻 (1,3) 应仍在燃烧")
+            assertTrue(sim.slots[0].isAlive && !sim.slots[0].isTrapped, "${brain.id} 应将脚底拉回安全带避免被下方水柱炸中")
+            assertTrue(sim.slots[0].posY <= 49, "${brain.id} 拉回后 posY 应 <= 49，实际=${sim.slots[0].posY}")
+        }
     }
 }

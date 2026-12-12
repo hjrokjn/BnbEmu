@@ -6,6 +6,7 @@ import bnbemu.data.TileKind
 import bnbemu.domain.CharacterType
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.domain.PlayerProfile
+import bnbemu.server.sim.SimConfig
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -139,6 +140,12 @@ interface BattleObservationView {
     fun isOnFlame(row: Int, col: Int): Boolean = dangerAt(row, col) == 0
 
     fun isSafeNow(row: Int, col: Int): Boolean = dangerAt(row, col) < 0
+
+    /** 按客户端 `32×15` 脚底包围盒（`>= minArea`，默认 `320 px²`）判定像素坐标 `(posX, posY)` 当前是否处于火焰受击状态。 */
+    fun isPoseOnFlame(posX: Int, posY: Int, minArea: Int = SimConfig.FLAME_HIT_MIN_AREA): Boolean =
+        SimConfig.isHitboxInFlame(posX, posY, boardRows, boardCols, minArea) { r, c ->
+            flameRemainingMsAt(r, c) > 0
+        }
 
     /** 地面陷阱/障碍物类型（`-1` = 无陷阱；`>= 0` = 地雷/陷阱/香蕉皮/图钉等）。 */
     fun obstacleTypeAt(row: Int, col: Int): Int = -1
@@ -275,6 +282,7 @@ interface BattleObservationView {
     val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
     val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
     val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
+    val selfIsPoseOnFlame: Boolean get() = isPoseOnFlame(selfPosX, selfPosY)
     val selfCanUseNeedleNow: Boolean
         get() = selfHasSeat &&
             selfIsAlive &&

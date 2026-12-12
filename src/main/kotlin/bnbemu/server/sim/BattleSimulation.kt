@@ -687,7 +687,7 @@ class BattleSimulation(
                 handleTrappedActor(slot, sink)
                 continue
             }
-            if (board.isCellOnFlame(slot.gridRow, slot.gridCol, nowMs)) {
+            if (board.isHitboxOnFlame(slot.posX, slot.posY, nowMs)) {
                 if (slot.isShieldActive(nowMs)) {
                     // 对齐 CA.exe CGameStage_CheckFlameHitBomber (0x54C8B3) -> sub_45E998：
                     // 护盾优先级高于骑乘下马；首次挡火后将剩余时长收缩至 shieldFlashMs (1000ms) 并广播破盾闪烁。
@@ -705,7 +705,7 @@ class BattleSimulation(
                     dismountActor(slot.slotId, slot.posX, slot.posY, sink = sink)
                     continue
                 }
-                val attacker = board.flameOwnerAt(slot.gridRow, slot.gridCol, nowMs)
+                val attacker = board.flameHitOwnerAt(slot.posX, slot.posY, nowMs)
                 trapActor(slot.slotId, slot.posX, slot.posY, attackerSlotId = attacker, sink = sink)
             }
         }

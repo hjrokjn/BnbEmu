@@ -34,6 +34,7 @@ class BasicBotBrain(
     private val simGrid = BotSpaceTimeGrid()
     private val pushPlanner = BotBoxPushPlanner()
     private val activePlanner = BotActiveItemPlanner()
+    private val pixelGoal = BotPixelGoal()
 
     // 每实例复用缓冲区（运行期零堆分配）
     private var bufCells = 0
@@ -58,13 +59,19 @@ class BasicBotBrain(
 
     // 敌人 / 队友缓存（上限 8 槽）
     private val enemyCells = IntArray(MAX_SESSION_SLOTS)
+    private val enemyPosX = IntArray(MAX_SESSION_SLOTS)
+    private val enemyPosY = IntArray(MAX_SESSION_SLOTS)
     private val enemyTrapped = BooleanArray(MAX_SESSION_SLOTS)
+    private val enemyTrappedRemMs = LongArray(MAX_SESSION_SLOTS)
     private val enemySpeedPx = LongArray(MAX_SESSION_SLOTS)
     private val enemyReachBefore = IntArray(MAX_SESSION_SLOTS)
     private var enemyCount = 0
 
     private val allyCells = IntArray(MAX_SESSION_SLOTS)
+    private val allyPosX = IntArray(MAX_SESSION_SLOTS)
+    private val allyPosY = IntArray(MAX_SESSION_SLOTS)
     private val allyTrapped = BooleanArray(MAX_SESSION_SLOTS)
+    private val allyTrappedRemMs = LongArray(MAX_SESSION_SLOTS)
     private var allyCount = 0
 
     // 上一轮决策与节流/防卡死状态
@@ -107,6 +114,7 @@ class BasicBotBrain(
         blockedUntilMs = 0L
         pushPlanner.reset()
         activePlanner.reset()
+        pixelGoal.reset()
     }
 
     override fun decideRoom(obs: BotRoomObservation): BotRoomIntent =
@@ -115,10 +123,12 @@ class BasicBotBrain(
     override fun decideBattle(obs: BattleObservationView): BotBattleIntent {
         if (!obs.selfHasSeat || !obs.selfIsAlive) {
             plannedMove = BotMoveDirection.NONE
+            pixelGoal.clear()
             return IDLE_INTENT
         }
         if (obs.selfIsTrapped) {
             plannedMove = BotMoveDirection.NONE
+            pixelGoal.clear()
             if (activePlanner.shouldUseNeedle(obs)) {
                 lastPlanAtMs = Long.MIN_VALUE / 4
                 return USE_ITEM_NO_MOVE_INTENT
@@ -127,6 +137,7 @@ class BasicBotBrain(
         }
         if (obs.selfIsSpringJumping) {
             plannedMove = BotMoveDirection.NONE
+            pixelGoal.clear()
             return IDLE_INTENT
         }
 
@@ -153,7 +164,9 @@ class BasicBotBrain(
         } else {
             false
         }
-        val needReplan = nowMs - lastPlanAtMs >= replanIntervalMs ||
+        val needReplan = pixelGoal.active ||
+            obs.selfIsPoseOnFlame ||
+            nowMs - lastPlanAtMs >= replanIntervalMs ||
             selfCell != lastSelfCell ||
             obs.bombCount != lastBombCount ||
             obs.dangerAt(selfRow, selfCol) in 0..800 ||
@@ -164,8 +177,10 @@ class BasicBotBrain(
         }
 
         if (!grid.build(obs)) {
+            pixelGoal.clear()
             return IDLE_INTENT
         }
+        pixelGoal.clear()
 
         lastPlanAtMs = nowMs
         lastSelfCell = selfCell
@@ -322,7 +337,7 @@ class BasicBotBrain(
         }
         var shouldPlaceBomb = false
 
-        // 4) 若当前安全且有受困队友，优先尝试 3 秒内安全救人专项 BFS
+        // 4) 若当前安全且有受困队友，优先尝试 3 秒内安全救人专项 BFS（进入同格后由 pixelGoal 收敛至 TOUCH_RADIUS_PX 内）
         var rescuing = false
         if (!selfDangerNow && baseFound && hasTrappedAlly()) {
             val rescueDir = searchRescueAllyDir(
@@ -335,8 +350,58 @@ class BasicBotBrain(
                 canPassBox = canPassBox,
                 startBlockedMask = blockMask,
             )
-            if (rescueDir >= -1) {
+            if (rescueDir in 0..3) {
                 chosenDir = rescueDir
+                rescuing = true
+            } else if (rescueDir == -1) {
+                if (BotPixelGoal.hasSameCellTrapped(allyCells, allyPosX, allyPosY, allyTrapped, allyCount, selfCell)) {
+                    val touchDir = pixelGoal.planSameCellTrappedTouch(
+                        grid = grid,
+                        selfCell = selfCell,
+                        selfPosX = selfPosX,
+                        selfPosY = selfPosY,
+                        speedLevel = obs.selfSpeedLevel,
+                        canPassBox = canPassBox,
+                        blockedMask = blockMask,
+                        invulnBuckets = invulnBuckets,
+                        targetCells = allyCells,
+                        targetPosX = allyPosX,
+                        targetPosY = allyPosY,
+                        targetTrapped = allyTrapped,
+                        targetTrappedRemMs = allyTrappedRemMs,
+                        targetCount = allyCount,
+                    )
+                    if (touchDir >= BotPixelGoal.RESULT_REACHED) {
+                        chosenDir = touchDir
+                        rescuing = true
+                    }
+                } else {
+                    chosenDir = -1
+                    rescuing = true
+                }
+            }
+        }
+        if (!rescuing && !selfDangerNow && baseFound &&
+            BotPixelGoal.hasSameCellTrapped(enemyCells, enemyPosX, enemyPosY, enemyTrapped, enemyCount, selfCell)
+        ) {
+            val enemyTouchDir = pixelGoal.planSameCellTrappedTouch(
+                grid = grid,
+                selfCell = selfCell,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                speedLevel = obs.selfSpeedLevel,
+                canPassBox = canPassBox,
+                blockedMask = blockMask,
+                invulnBuckets = invulnBuckets,
+                targetCells = enemyCells,
+                targetPosX = enemyPosX,
+                targetPosY = enemyPosY,
+                targetTrapped = enemyTrapped,
+                targetTrappedRemMs = enemyTrappedRemMs,
+                targetCount = enemyCount,
+            )
+            if (enemyTouchDir in 0..3) {
+                chosenDir = enemyTouchDir
                 rescuing = true
             }
         }
@@ -658,6 +723,63 @@ class BasicBotBrain(
             }
         }
 
+        // 亚格像素兜底：同格受困目标补碰（优先队友）+ 安全格脚底探出邻格危险带回拉
+        if (!pixelGoal.active && !shouldPlaceBomb && !shouldUseActiveItem && chosenDir < 0) {
+            val allyTouchDir = pixelGoal.planSameCellTrappedTouch(
+                grid = grid,
+                selfCell = selfCell,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                speedLevel = obs.selfSpeedLevel,
+                canPassBox = canPassBox,
+                blockedMask = blockMask,
+                invulnBuckets = invulnBuckets,
+                targetCells = allyCells,
+                targetPosX = allyPosX,
+                targetPosY = allyPosY,
+                targetTrapped = allyTrapped,
+                targetTrappedRemMs = allyTrappedRemMs,
+                targetCount = allyCount,
+            )
+            if (allyTouchDir in 0..3) {
+                chosenDir = allyTouchDir
+            } else {
+                val enemyTouchDir = pixelGoal.planSameCellTrappedTouch(
+                    grid = grid,
+                    selfCell = selfCell,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    speedLevel = obs.selfSpeedLevel,
+                    canPassBox = canPassBox,
+                    blockedMask = blockMask,
+                    invulnBuckets = invulnBuckets,
+                    targetCells = enemyCells,
+                    targetPosX = enemyPosX,
+                    targetPosY = enemyPosY,
+                    targetTrapped = enemyTrapped,
+                    targetTrappedRemMs = enemyTrappedRemMs,
+                    targetCount = enemyCount,
+                )
+                if (enemyTouchDir in 0..3) {
+                    chosenDir = enemyTouchDir
+                }
+            }
+        }
+        if (!pixelGoal.active && !shouldUseActiveItem) {
+            chosenDir = pixelGoal.maybePullbackSafeCellHitbox(
+                grid = grid,
+                selfRow = selfRow,
+                selfCol = selfCol,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                speedLevel = obs.selfSpeedLevel,
+                canPassBox = canPassBox,
+                blockedMask = blockMask,
+                invulnBuckets = invulnBuckets,
+                chosenDir = chosenDir,
+            )
+        }
+
         if (chosenDir in 0..3) {
             lastDirIdx = chosenDir
             plannedMove = BotSpaceTimeGrid.DIR_ENUMS[chosenDir]
@@ -738,11 +860,17 @@ class BasicBotBrain(
             val cell = r * cols + c
             if (obs.slotTeamId(slot) == selfTeam) {
                 allyCells[allyCount] = cell
+                allyPosX[allyCount] = obs.slotPosX(slot)
+                allyPosY[allyCount] = obs.slotPosY(slot)
                 allyTrapped[allyCount] = obs.slotIsTrapped(slot)
+                allyTrappedRemMs[allyCount] = obs.slotTrappedRemainingMs(slot)
                 allyCount++
             } else {
                 enemyCells[enemyCount] = cell
+                enemyPosX[enemyCount] = obs.slotPosX(slot)
+                enemyPosY[enemyCount] = obs.slotPosY(slot)
                 enemyTrapped[enemyCount] = obs.slotIsTrapped(slot)
+                enemyTrappedRemMs[enemyCount] = obs.slotTrappedRemainingMs(slot)
                 enemySpeedPx[enemyCount] = obs.slotSpeedPxPerSec(slot)
                 enemyCount++
             }
@@ -1087,7 +1215,12 @@ class BasicBotBrain(
         stVisited.fill(0, 0, stateLimit)
         cellReached.fill(false, 0, cellCount)
 
-        if (effectiveInvuln <= cappedStartBucket && g.isUnsafeBucketRange(startCell, cappedStartBucket, cappedStartBucket)) {
+        val startUnsafe = if (startPosX >= 0 && cappedStartBucket == 0) {
+            g.isHitboxUnsafeBucket(startPosX, startPosY, 0)
+        } else {
+            g.isUnsafeBucketRange(startCell, cappedStartBucket, cappedStartBucket)
+        }
+        if (effectiveInvuln <= cappedStartBucket && startUnsafe) {
             return false
         }
 
@@ -1287,7 +1420,12 @@ class BasicBotBrain(
         val maxRescueBucket = 30
         val stepBuckets = ((stepMs + 99) / BotSpaceTimeGrid.BUCKET_MS).coerceAtLeast(1)
 
-        if (g.isUnsafeBucketRange(startCell, 0, 0)) return -2
+        val startUnsafe = if (startPosX >= 0) {
+            g.isHitboxUnsafeBucket(startPosX, startPosY, 0)
+        } else {
+            g.isUnsafeBucketRange(startCell, 0, 0)
+        }
+        if (startUnsafe) return -2
         stVisited.fill(0, 0, cellCount * (maxRescueBucket + 1))
         stVisited[startCell] = START_MARK
         var head = 0

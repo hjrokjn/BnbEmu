@@ -1,6 +1,7 @@
 package bnbemu.server.bot
 
 import bnbemu.data.TileKind
+import bnbemu.server.sim.SimConfig
 import kotlin.math.min
 
 /**
@@ -349,6 +350,90 @@ internal class BotSpaceTimeGrid {
         if (latestEventMs <= 0) return false
         val endBucket = (latestEventMs / BUCKET_MS).coerceAtMost(MAX_BUCKET_INDEX)
         return isUnsafeBucketRange(cell, 0, endBucket)
+    }
+
+    /** 当前仿真时间轴最晚事件对应的桶索引（无事件时返回 `-1`）。 */
+    fun latestEventBucket(): Int {
+        if (latestEventMs <= 0) return -1
+        return (latestEventMs / BUCKET_MS).coerceAtMost(MAX_BUCKET_INDEX)
+    }
+
+    /** 返回 `cell` 从 `fromBucket` 起最早出现危险的桶索引；若全时间轴均安全则返回 `latestEventBucket() + 1`。 */
+    fun firstUnsafeBucket(cell: Int, fromBucket: Int = 0): Int {
+        val endBucket = latestEventBucket()
+        val start = fromBucket.coerceAtLeast(0)
+        if (endBucket < start) return start
+        if (cell !in 0 until cellCount) return start
+        val base = cell * BUCKETS
+        if (dangerPrefix[base + endBucket + 1] == dangerPrefix[base + start]) {
+            return endBucket + 1
+        }
+        for (b in start..endBucket) {
+            if (dangerPrefix[base + b + 1] != dangerPrefix[base + b]) return b
+        }
+        return endBucket + 1
+    }
+
+    /**
+     * 按客户端 `32×15` 脚底包围盒（覆盖格同时危险面积 `>= minArea`，默认 `320 px²`）判定像素位姿在单桶 `bucket` 是否危险。
+     * 恰好对齐格心 `(40 * col, 40 * row + 39)` 时直接走单格 O(1) 快速路径。
+     */
+    fun isHitboxUnsafeBucket(
+        posX: Int,
+        posY: Int,
+        bucket: Int,
+        minArea: Int = SimConfig.FLAME_HIT_MIN_AREA,
+    ): Boolean {
+        if (rows <= 0 || cols <= 0) return true
+        val b = bucket.coerceIn(0, MAX_BUCKET_INDEX)
+        val cellPx = SimConfig.CELL_PX
+        if (posX % cellPx == 0 && (posY - (cellPx - 1)) % cellPx == 0) {
+            val c = SimConfig.pixelToGridCol(posX, cols)
+            val r = SimConfig.pixelToGridRow(posY, rows)
+            return isUnsafeBucketRange(r * cols + c, b, b)
+        }
+        return SimConfig.isHitboxInFlame(posX, posY, rows, cols, minArea) { r, c ->
+            val base = (r * cols + c) * BUCKETS
+            dangerPrefix[base + b + 1] != dangerPrefix[base + b]
+        }
+    }
+
+    /**
+     * 逐桶检查像素位姿 `(posX, posY)` 在闭区间 `[b0, b1]` 内是否存在任一时刻的 `32×15` 脚底受击面积 `>= minArea`。
+     * 逐桶累加可避免把不同时刻燃烧的相邻格误叠加在一起。
+     */
+    fun isHitboxUnsafeBucketRange(
+        posX: Int,
+        posY: Int,
+        b0: Int,
+        b1: Int,
+        minArea: Int = SimConfig.FLAME_HIT_MIN_AREA,
+    ): Boolean {
+        if (rows <= 0 || cols <= 0) return true
+        if (b0 > b1) return false
+        val start = b0.coerceIn(0, MAX_BUCKET_INDEX)
+        val end = b1.coerceIn(0, MAX_BUCKET_INDEX)
+        val cellPx = SimConfig.CELL_PX
+        if (posX % cellPx == 0 && (posY - (cellPx - 1)) % cellPx == 0) {
+            val c = SimConfig.pixelToGridCol(posX, cols)
+            val r = SimConfig.pixelToGridRow(posY, rows)
+            return isUnsafeBucketRange(r * cols + c, start, end)
+        }
+        for (b in start..end) {
+            if (isHitboxUnsafeBucket(posX, posY, b, minArea)) return true
+        }
+        return false
+    }
+
+    /** 像素位姿 `(posX, posY)` 在全时间轴（`0..latestEventMs`）内是否存在任一时刻脚底受击。 */
+    fun isHitboxUnsafeEver(
+        posX: Int,
+        posY: Int,
+        minArea: Int = SimConfig.FLAME_HIT_MIN_AREA,
+    ): Boolean {
+        val endBucket = latestEventBucket()
+        if (endBucket < 0) return false
+        return isHitboxUnsafeBucketRange(posX, posY, 0, endBucket, minArea)
     }
 
     /** 某格在 `timeMs` 时刻是否允许角色进入（考虑穿箱载具、即将被炸开的箱子与水泡）。 */
