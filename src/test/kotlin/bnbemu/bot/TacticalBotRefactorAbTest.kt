@@ -739,4 +739,167 @@ class TacticalBotRefactorAbTest {
             )
         }
     }
+
+    @Test
+    fun `diagonal corner beside open bomb crosses long-fuse ray and waits on short-fuse ray without oscillating`() {
+        val needleType = BattleAttrCatalog.findItemType("Item/ItemNiddle")
+        fun isOpposite(a: BotMoveDirection, b: BotMoveDirection): Boolean =
+            (a == BotMoveDirection.LEFT && b == BotMoveDirection.RIGHT) ||
+                (a == BotMoveDirection.RIGHT && b == BotMoveDirection.LEFT) ||
+                (a == BotMoveDirection.UP && b == BotMoveDirection.DOWN) ||
+                (a == BotMoveDirection.DOWN && b == BotMoveDirection.UP)
+
+        // 1) 左下斜角 (5,3) 横穿 (5,4) 吃 (5,6) 针：长引信 (1800ms) 与刚越过阈值 (1450ms) 均应零折返直接穿过
+        for (fuseMs in listOf(1_800L, 1_450L)) {
+            val sim = BattleSimulation(
+                width = 9,
+                height = 9,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            val (sx, sy) = px(5, 3)
+            val (ex, ey) = px(0, 8)
+            sim.reset(
+                initialTiles = Array(9 * 9) { InitialCellTile.EMPTY },
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = sx, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 201, ownerSlotId = 1, row = 4, col = 4, power = 3, fuseMs = fuseMs)
+            sim.board.addGroundItem(itemSeq = 1, row = 5, col = 6, itemType = needleType, nowMs = 0L)
+            val brain = TacticalBotBrain().apply { reset() }
+            var prevMove = BotMoveDirection.NONE
+            var reversals = 0
+            var pickedAtMs = -1L
+            while (sim.nowMs < fuseMs) {
+                val intent = brain.decideBattle(sim.observationView(0))
+                if (intent.move != BotMoveDirection.NONE) {
+                    if (prevMove != BotMoveDirection.NONE && isOpposite(prevMove, intent.move)) {
+                        reversals++
+                    }
+                    prevMove = intent.move
+                }
+                sim.setIntent(0, intent)
+                sim.step(30L)
+                val s = sim.slots[0]
+                assertTrue(s.isAlive && !s.isTrapped, "fuse=$fuseMs 横穿长引信水柱不应受困")
+                if (s.stats.needleCount >= 1) {
+                    pickedAtMs = sim.nowMs
+                    break
+                }
+            }
+            assertTrue(pickedAtMs in 1L until fuseMs, "fuse=$fuseMs 应在引爆前直接穿过水柱拾取针 (pickedAtMs=$pickedAtMs)")
+            assertEquals(0, reversals, "fuse=$fuseMs 横穿长引信水柱期间不应在斜角边界反复折返 (reversals=$reversals)")
+        }
+
+        // 2) 左上斜角 (3,3) 向下穿过 (4,3) 吃 (6,3) 针：验证脚底 32×15 下探 11px（posY=170）不会提前拉回抽搐
+        run {
+            val sim = BattleSimulation(
+                width = 9,
+                height = 9,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            val (sx, sy) = px(3, 3)
+            val (ex, ey) = px(8, 8)
+            sim.reset(
+                initialTiles = Array(9 * 9) { InitialCellTile.EMPTY },
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = sx, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 202, ownerSlotId = 1, row = 4, col = 4, power = 3, fuseMs = 1_800L)
+            sim.board.addGroundItem(itemSeq = 2, row = 6, col = 3, itemType = needleType, nowMs = 0L)
+            val brain = TacticalBotBrain().apply { reset() }
+            var prevMove = BotMoveDirection.NONE
+            var reversals = 0
+            var pickedAtMs = -1L
+            while (sim.nowMs < 1_800L) {
+                val intent = brain.decideBattle(sim.observationView(0))
+                if (intent.move != BotMoveDirection.NONE) {
+                    if (prevMove != BotMoveDirection.NONE && isOpposite(prevMove, intent.move)) {
+                        reversals++
+                    }
+                    prevMove = intent.move
+                }
+                sim.setIntent(0, intent)
+                sim.step(30L)
+                val s = sim.slots[0]
+                assertTrue(s.isAlive && !s.isTrapped, "左上斜角下穿长引信水柱不应受困")
+                if (s.stats.needleCount >= 1) {
+                    pickedAtMs = sim.nowMs
+                    break
+                }
+            }
+            assertTrue(pickedAtMs in 1L until 1_800L, "左上斜角应在引爆前直接下穿拾取针 (pickedAtMs=$pickedAtMs)")
+            assertEquals(0, reversals, "左上斜角下穿长引信水柱不应在 posY=170 处反复抽搐 (reversals=$reversals)")
+        }
+
+        // 3) 短引信临界区 (1050ms，处于巡航跨线余量之下且高于 400ms 旧阈值)：封住绕路后应在 (5,3) 安静等熄火，绝不探头抽搐
+        run {
+            val tiles = Array(7 * 7) { InitialCellTile.EMPTY }.apply {
+                for (c in 0 until 7) {
+                    this[3 * 7 + c] = InitialCellTile(TileKind.WALL)
+                    this[6 * 7 + c] = InitialCellTile(TileKind.WALL)
+                }
+                this[4 * 7 + 3] = InitialCellTile(TileKind.WALL)
+                this[4 * 7 + 5] = InitialCellTile(TileKind.WALL)
+                this[5 * 7 + 2] = InitialCellTile(TileKind.WALL)
+            }
+            val sim = BattleSimulation(
+                width = 7,
+                height = 7,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            val (sx, sy) = px(5, 3)
+            val (ex, ey) = px(0, 6)
+            sim.reset(
+                initialTiles = tiles,
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = sx, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 203, ownerSlotId = 1, row = 4, col = 4, power = 2, fuseMs = 1_050L)
+            sim.board.addGroundItem(itemSeq = 3, row = 5, col = 5, itemType = needleType, nowMs = 0L)
+            val brain = TacticalBotBrain().apply { reset() }
+            var enteredRayEarly = false
+            var movedDuringFuseWait = false
+            var prevMove = BotMoveDirection.NONE
+            var fuseWaitReversals = 0
+            var oppRun = 0
+            var maxOppRun = 0
+            while (sim.nowMs < 2_600L) {
+                val intent = brain.decideBattle(sim.observationView(0))
+                if (sim.nowMs < 1_050L && intent.move != BotMoveDirection.NONE) {
+                    movedDuringFuseWait = true
+                }
+                if (intent.move != BotMoveDirection.NONE) {
+                    if (prevMove != BotMoveDirection.NONE && isOpposite(prevMove, intent.move)) {
+                        if (sim.nowMs < 1_050L) fuseWaitReversals++
+                        oppRun++
+                        if (oppRun > maxOppRun) maxOppRun = oppRun
+                    } else {
+                        oppRun = 0
+                    }
+                    prevMove = intent.move
+                } else {
+                    oppRun = 0
+                }
+                sim.setIntent(0, intent)
+                sim.step(30L)
+                val s = sim.slots[0]
+                assertTrue(s.isAlive && !s.isTrapped, "短引信等待熄火期间不应受困")
+                if (sim.nowMs < 1_050L && SimConfig.pixelToGridCol(s.posX, 7) == 4) {
+                    enteredRayEarly = true
+                }
+                if (s.stats.needleCount >= 1) break
+            }
+            assertFalse(enteredRayEarly, "引信低于巡航跨线余量时不应提前探头踏入水柱格 (5,4)")
+            assertFalse(movedDuringFuseWait, "短引信等待引爆期间应在安全格 (5,3) 保持静止，不应反复探头")
+            assertEquals(0, fuseWaitReversals, "短引信引爆前等待期间不应发生反向折返 (fuseWaitReversals=$fuseWaitReversals)")
+            assertTrue(maxOppRun <= 2, "火焰熄灭跨线阶段不应出现连续往复抽搐 (maxOppRun=$maxOppRun)")
+            assertTrue(sim.slots[0].stats.needleCount >= 1, "火焰熄灭后应顺利跨过并拾取 (5,5) 针")
+        }
+    }
 }

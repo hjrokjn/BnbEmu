@@ -64,8 +64,8 @@ internal class KinematicSafetyShield {
         val curOnFlameNow = invulnEndMs <= 0 && hazard.isHitboxUnsafeAtMs(selfPosX, selfPosY, 0)
         val curFirstUnsafeMs = hazard.firstHitboxUnsafeMs(selfPosX, selfPosY, checkNow, BotHazardModel.MAX_HORIZON_MS)
 
-        // 2) 快速放行：当前位姿全时间轴安全，且无移动指令
-        if (proposedDirIdx !in 0..3 && curFirstUnsafeMs == BotHazardModel.INF_TIME) {
+        // 2) 快速放行：当前位姿未进入近端回拉阈值（> PULLBACK_TRIGGER_MS），且无移动指令
+        if (proposedDirIdx !in 0..3 && curFirstUnsafeMs > PULLBACK_TRIGGER_MS) {
             outDirIdx = -1
             return
         }
@@ -310,7 +310,7 @@ internal class KinematicSafetyShield {
         private const val NOMINAL_TICK_MS = 33L
         private const val JITTER_TICK_MS = 45L
         private const val IMMINENT_VETO_MS = 210
-        internal const val PULLBACK_TRIGGER_MS = 900
+        internal const val PULLBACK_TRIGGER_MS = BotHazardModel.URGENT_HAZARD_MS
         private const val ROLLOUT_TICKS = 10
     }
 }

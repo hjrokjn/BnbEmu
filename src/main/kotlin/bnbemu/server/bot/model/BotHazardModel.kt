@@ -817,6 +817,19 @@ internal class BotHazardModel {
             BotMoveDirection.DOWN,
         )
 
+        /**
+         * 紧急避险引信阈值（ms）：与安全护盾回拉阈值、巡航 SIPP 跨水柱余量、近场 MPC 评分共用同一基准，
+         * 避免非危险期允许踏入长引信水柱、跨线瞬间又被危险态/护盾拉回安全斜角格。
+         */
+        internal const val URGENT_HAZARD_MS = 900
+
+        /** 亚格 L 形桥接邻格相对格心展开放松的滞回余量（ms），避免 30/33ms 帧取整在临界引信处撤回刚迈出的第一步。 */
+        internal const val CRUISE_BRIDGE_HYSTERESIS_MS = 60
+
+        /** 常规巡航期进入待爆水柱格心时必须剩余的最小安全引信（ms），覆盖紧急阈值与至少一整格跨出耗时。 */
+        internal fun cruiseBombRayMarginMs(stepMs: Int): Int =
+            URGENT_HAZARD_MS + stepMs.coerceIn(120, 400)
+
         fun blocksMove(t: Byte): Boolean = t == TERRAIN_WALL || t == TERRAIN_BARBED_WIRE
 
         fun oppositeDirIndex(dirIdx: Int): Int = (dirIdx + 2) and 3

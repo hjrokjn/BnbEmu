@@ -181,6 +181,7 @@ internal class NearFieldMpcController {
                     speedLevel = speedLevel,
                     canPassBox = canPassBox,
                     invulnEndMs = invulnEndMs,
+                    urgentPlan = plan.isUrgentOrDanger,
                     goalMinX = goalMinX,
                     goalMaxX = goalMaxX,
                     goalMinY = goalMinY,
@@ -285,6 +286,7 @@ internal class NearFieldMpcController {
         speedLevel: Int,
         canPassBox: Boolean,
         invulnEndMs: Int,
+        urgentPlan: Boolean,
         goalMinX: Int,
         goalMaxX: Int,
         goalMinY: Int,
@@ -313,10 +315,14 @@ internal class NearFieldMpcController {
             2 -> score += 60_000 - timeMs * 24 // 救出队友最高优
             1 -> score += 42_000 - timeMs * 18 // 补刀敌人次高优
         }
+        val remUnsafeMs = if (firstUnsafe == BotHazardModel.INF_TIME) Int.MAX_VALUE else firstUnsafe - timeMs
         if (firstUnsafe == BotHazardModel.INF_TIME) {
             score += 8_000
+        } else if (!urgentPlan && remUnsafeMs > BotHazardModel.URGENT_HAZARD_MS) {
+            // 非紧急巡航期经过长引信水柱（剩余 > URGENT_HAZARD_MS）时，避免因 3×3 内另有临爆泡触发 MPC 而施加 8,000 分悬崖回拉
+            score += 7_940
         } else {
-            score += (firstUnsafe - timeMs).coerceIn(0, 3_000)
+            score += remUnsafeMs.coerceIn(0, 3_000)
         }
 
         score += (cellStaticScore?.get(cell) ?: 0)

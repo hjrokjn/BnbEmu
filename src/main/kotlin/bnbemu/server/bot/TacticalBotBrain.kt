@@ -229,8 +229,16 @@ class TacticalBotBrain(
         val curFirstHitboxUnsafeMs = hazard.firstHitboxUnsafeMs(
             selfPosX, selfPosY, invulnEndMs, BotHazardModel.MAX_HORIZON_MS,
         )
-        // 只要本格存在水柱波及，或者当前像素位姿的 32×15 脚底框探入了任何即将起火的邻格，统一进入危险态！
-        val selfDangerNow = curFirstHitboxUnsafeMs != BotHazardModel.INF_TIME || hazard.isCellUnsafeEver(selfCell)
+        val curFirstCellUnsafeMs = hazard.firstCellUnsafeMs(
+            selfCell, invulnEndMs, BotHazardModel.MAX_HORIZON_MS,
+        )
+        val curFirstHazardMs = min(curFirstHitboxUnsafeMs, curFirstCellUnsafeMs)
+        // selfOnHazard：当前格或 32×15 脚底框未来存在水柱波及（用于禁用顺手放泡/推箱/防抖拉黑等保护性护栏）
+        val selfOnHazard = curFirstHitboxUnsafeMs != BotHazardModel.INF_TIME || hazard.isCellUnsafeEver(selfCell)
+        // selfUrgentDanger：仅当已踩火或最早受火时刻进入紧急阈值时切入纯逃生模式，与巡航 SIPP 跨线余量/安全护盾对齐
+        val selfUrgentDanger = (invulnEndMs <= 0 && obs.selfIsPoseOnFlame) ||
+            curFirstHazardMs <= BotHazardModel.URGENT_HAZARD_MS
+        val dangerWakeupMs = BotHazardModel.URGENT_HAZARD_MS + 50
 
         var trappedMask = 0
         for (s in 0 until MAX_SESSION_SLOTS) {
@@ -243,7 +251,7 @@ class TacticalBotBrain(
         val nextStepEntersDanger = if (plannedMove != BotMoveDirection.NONE) {
             wakeupCursor.set(selfPosX, selfPosY, selfRemSubPx)
             hazard.stepKinematics(wakeupCursor, plannedMove, speedLevel, 45L, 0, canPassBox)
-            hazard.firstHitboxUnsafeMs(wakeupCursor.posX, wakeupCursor.posY, invulnEndMs, 950) != BotHazardModel.INF_TIME
+            hazard.firstHitboxUnsafeMs(wakeupCursor.posX, wakeupCursor.posY, invulnEndMs, dangerWakeupMs) != BotHazardModel.INF_TIME
         } else {
             false
         }
@@ -261,7 +269,7 @@ class TacticalBotBrain(
             trappedMask != lastTrappedMask ||
             macroPlan.mode == MacroPlan.Mode.TOUCH_RECT ||
             obs.selfIsPoseOnFlame ||
-            curFirstHitboxUnsafeMs <= 950 ||
+            curFirstHitboxUnsafeMs <= dangerWakeupMs ||
             nextStepEntersDanger ||
             reachedFinalWaypoint
 
@@ -286,7 +294,8 @@ class TacticalBotBrain(
                 stepMs = stepMs,
                 canPassBox = canPassBox,
                 invulnEndMs = invulnEndMs,
-                selfDangerNow = selfDangerNow,
+                selfOnHazard = selfOnHazard,
+                selfUrgentDanger = selfUrgentDanger,
                 nowMs = nowMs,
             )
         }
@@ -349,7 +358,7 @@ class TacticalBotBrain(
                 speedLevel = speedLevel,
                 canPassBox = canPassBox,
                 invulnEndMs = invulnEndMs,
-                cellStaticScore = if (!selfDangerNow) cellStaticScore else null,
+                cellStaticScore = if (!selfUrgentDanger) cellStaticScore else null,
                 allyPosX = allyPosX,
                 allyPosY = allyPosY,
                 allyTrapped = allyTrapped,
@@ -362,7 +371,7 @@ class TacticalBotBrain(
                 enemyCount = enemyCount,
                 fallbackRailDir = chosenDir,
             )
-            val mpcBlocked = !selfDangerNow && mpcDir in 0..3 && (
+            val mpcBlocked = !selfUrgentDanger && mpcDir in 0..3 && (
                 (nowMs < blockedUntilMs && blockedCell == selfCell && mpcDir == blockedDir) ||
                     (nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell && mpcDir == oscBlockedDir && obs.bombCount == oscBlockedBombCount)
                 )
@@ -371,8 +380,8 @@ class TacticalBotBrain(
             }
         }
 
-        // 3) 巡航防抖阻尼：仅在【非紧迫、全时间轴安全、且角色已落入当前格零探出轨道带】时介入，绝不封堵假安全带回拉与轨道归位！
-        if (!macroPlan.isUrgentOrDanger && !selfDangerNow && !shouldPlaceBomb && !shouldUseActiveItem &&
+        // 3) 巡航防抖阻尼：在非紧迫巡航态（!selfUrgentDanger）下介入，避免长引信评分期跨格来回翻转；进入紧急阈值后立即让位给逃生与护盾
+        if (!macroPlan.isUrgentOrDanger && !selfUrgentDanger && !shouldPlaceBomb && !shouldUseActiveItem &&
             chosenDir in 0..3 && lastDirIdx in 0..3 &&
             chosenDir == BotHazardModel.oppositeDirIndex(lastDirIdx)
         ) {
@@ -480,19 +489,20 @@ class TacticalBotBrain(
         stepMs: Int,
         canPassBox: Boolean,
         invulnEndMs: Int,
-        selfDangerNow: Boolean,
+        selfOnHazard: Boolean,
+        selfUrgentDanger: Boolean,
         nowMs: Long,
     ) {
         macroPlan.clearAll()
 
         val farmNeed = computeFarmNeed(obs)
-        // 危险期绝不让防抖/防卡死掩码屏蔽潜在的回拉求生方向
-        var blockMask = if (!selfDangerNow && nowMs < blockedUntilMs && blockedCell == selfCell && blockedDir in 0..3) {
+        // 紧急危险期绝不让防抖/防卡死掩码屏蔽潜在的回拉求生方向
+        var blockMask = if (!selfUrgentDanger && nowMs < blockedUntilMs && blockedCell == selfCell && blockedDir in 0..3) {
             1 shl blockedDir
         } else {
             0
         }
-        if (!selfDangerNow && nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell &&
+        if (!selfUrgentDanger && nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell &&
             oscBlockedDir in 0..3 && obs.bombCount == oscBlockedBombCount
         ) {
             blockMask = blockMask or (1 shl oscBlockedDir)
@@ -515,12 +525,13 @@ class TacticalBotBrain(
         buildEnemyInterceptField(cols, cellCount, stepMs)
         val boxSupply = computeBoxSupply(hazard, cellCount)
         val canPlaceBomb = obs.selfCanPlaceBombNow
-        if (!selfDangerNow) {
+        if (!selfUrgentDanger) {
             buildStaticScores(hazard, obs.selfBombPower, farmNeed, boxSupply, canPlaceBomb)
         }
 
         // 2) 连续时间 SIPP 基准寻路（含近场 32×15 同源运动学桥接）
-        val activeDirectItems = if (!selfDangerNow) directItemValue else null
+        var effectiveDangerMode = selfUrgentDanger
+        val activeDirectItems = if (!effectiveDangerMode) directItemValue else null
         var baseFound = navigator.searchTacticalOrEscape(
             hazard = hazard,
             startCell = selfCell,
@@ -533,11 +544,11 @@ class TacticalBotBrain(
             maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
             requireEscapeAtEnd = false,
             scoringMode = true,
-            inDangerMode = selfDangerNow,
+            inDangerMode = effectiveDangerMode,
             invulnEndMs = invulnEndMs,
             canPassBox = canPassBox,
-            avoidObstacles = !selfDangerNow,
-            cellStaticScore = if (!selfDangerNow) cellStaticScore else null,
+            avoidObstacles = !effectiveDangerMode,
+            cellStaticScore = if (!effectiveDangerMode) cellStaticScore else null,
             safeDist = safeDist,
             distToEnemy = distToEnemy,
             localThreatDist = LOCAL_THREAT_DIST,
@@ -560,11 +571,11 @@ class TacticalBotBrain(
                 maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
                 requireEscapeAtEnd = false,
                 scoringMode = true,
-                inDangerMode = selfDangerNow,
+                inDangerMode = effectiveDangerMode,
                 invulnEndMs = invulnEndMs,
                 canPassBox = canPassBox,
-                avoidObstacles = !selfDangerNow,
-                cellStaticScore = if (!selfDangerNow) cellStaticScore else null,
+                avoidObstacles = !effectiveDangerMode,
+                cellStaticScore = if (!effectiveDangerMode) cellStaticScore else null,
                 safeDist = safeDist,
                 distToEnemy = distToEnemy,
                 localThreatDist = LOCAL_THREAT_DIST,
@@ -574,6 +585,64 @@ class TacticalBotBrain(
                 avoidOverwrite = null,
                 directItemValue = activeDirectItems,
             )
+        }
+        // 已站在长引信水柱上但巡航跨线余量/避障下找不到永久安全落点时，立即升级为纯逃生模式重新寻路
+        if (!baseFound && selfOnHazard && !effectiveDangerMode) {
+            effectiveDangerMode = true
+            baseFound = navigator.searchTacticalOrEscape(
+                hazard = hazard,
+                startCell = selfCell,
+                startMs = 0,
+                startPosX = selfPosX,
+                startPosY = selfPosY,
+                startRemSubPx = selfRemSubPx,
+                speedLevel = speedLevel,
+                minEvalMs = 0,
+                maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+                requireEscapeAtEnd = false,
+                scoringMode = true,
+                inDangerMode = true,
+                invulnEndMs = invulnEndMs,
+                canPassBox = canPassBox,
+                avoidObstacles = false,
+                cellStaticScore = null,
+                safeDist = safeDist,
+                distToEnemy = distToEnemy,
+                localThreatDist = LOCAL_THREAT_DIST,
+                prevDirIdx = lastDirIdx,
+                dirInertiaBonus = params.dirInertiaBonus,
+                startBlockedMask = 0,
+                avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+                directItemValue = null,
+            )
+            if (!baseFound && hasAvoidOverwriteItems) {
+                baseFound = navigator.searchTacticalOrEscape(
+                    hazard = hazard,
+                    startCell = selfCell,
+                    startMs = 0,
+                    startPosX = selfPosX,
+                    startPosY = selfPosY,
+                    startRemSubPx = selfRemSubPx,
+                    speedLevel = speedLevel,
+                    minEvalMs = 0,
+                    maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+                    requireEscapeAtEnd = false,
+                    scoringMode = true,
+                    inDangerMode = true,
+                    invulnEndMs = invulnEndMs,
+                    canPassBox = canPassBox,
+                    avoidObstacles = false,
+                    cellStaticScore = null,
+                    safeDist = safeDist,
+                    distToEnemy = distToEnemy,
+                    localThreatDist = LOCAL_THREAT_DIST,
+                    prevDirIdx = lastDirIdx,
+                    dirInertiaBonus = params.dirInertiaBonus,
+                    startBlockedMask = 0,
+                    avoidOverwrite = null,
+                    directItemValue = null,
+                )
+            }
         }
 
         val baseGoalCell = if (baseFound) navigator.outGoalCell else -1
@@ -585,7 +654,7 @@ class TacticalBotBrain(
                 firstWp = navigator.outFirstWaypointCell,
                 secondWp = navigator.outSecondWaypointCell,
                 goal = navigator.outGoalCell,
-                urgent = selfDangerNow,
+                urgent = effectiveDangerMode,
             )
         } else {
             macroPlan.setRailWaypoints(
@@ -593,12 +662,12 @@ class TacticalBotBrain(
                 firstWp = -1,
                 secondWp = -1,
                 goal = selfCell,
-                urgent = selfDangerNow,
+                urgent = effectiveDangerMode || selfOnHazard,
             )
         }
 
         // 3) 绝境主动道具 / 推箱逃生兜底
-        if (!baseFound && selfDangerNow) {
+        if (!baseFound && selfOnHazard) {
             val springEscapeDir = activePlanner.planEmergencySpringDir(
                 obs = obs,
                 hazard = hazard,
@@ -634,7 +703,7 @@ class TacticalBotBrain(
         if (!macroPlan.pendingUseActiveItem && activePlanner.shouldActivateShield(
                 obs = obs,
                 hazard = hazard,
-                selfDangerNow = selfDangerNow,
+                selfDangerNow = selfOnHazard,
                 baseFound = baseFound,
                 chosenDir = chosenDir,
                 selfPosX = selfPosX,
@@ -710,7 +779,7 @@ class TacticalBotBrain(
 
         // 5) 放泡反事实前瞻（必须从当前真实像素位姿通过 SIPP 运动学桥接验证 100% 可安全撤离）
         val walkCostBefore = walkCost[selfCell]
-        if (!urgentAction && !selfDangerNow && canPlaceBomb && hazard.bombAtCell[selfCell] < 0) {
+        if (!urgentAction && !selfOnHazard && canPlaceBomb && hazard.bombAtCell[selfCell] < 0) {
             val fuseMs = (obs.bombFuseMs.toInt() - 150).coerceAtLeast(350)
             val fullHorizonMs = (fuseMs + obs.flameWindowMs.toInt() + 100).coerceAtMost(BotHazardModel.MAX_HORIZON_MS)
             val tacticalHorizonMs = min(fullHorizonMs, 1_800)
@@ -969,7 +1038,7 @@ class TacticalBotBrain(
             obs.selfActiveBombs == 0 &&
             itemField[selfCell] == 0
         val allowBoxBreakout = distToEnemy[selfCell] == INF_DIST || farmNeed >= 0.15f
-        if (!urgentAction && !selfDangerNow && canPlaceBomb && !macroPlan.pendingPlaceBomb && allowBoxBreakout &&
+        if (!urgentAction && !selfOnHazard && canPlaceBomb && !macroPlan.pendingPlaceBomb && allowBoxBreakout &&
             (chosenDir < 0 || sealedNeedBreakout)
         ) {
             if (planMoveToBombSite(
@@ -995,7 +1064,7 @@ class TacticalBotBrain(
 
         // 5.6) 主动推可移动箱子规划
         val hasOpenPathToEnemy = distToEnemy[selfCell] < INF_DIST
-        if (!urgentAction && !selfDangerNow && !macroPlan.pendingPlaceBomb && !canPassBox && hazard.movableBoxCount > 0) {
+        if (!urgentAction && !selfOnHazard && !macroPlan.pendingPlaceBomb && !canPassBox && hazard.movableBoxCount > 0) {
             var hasTrappedTarget = false
             for (a in 0 until allyCount) {
                 if (allyTrapped[a]) { hasTrappedTarget = true; break }
@@ -1045,7 +1114,7 @@ class TacticalBotBrain(
         }
 
         // 5.7) 主动道具进攻（飞镖狙爆）与战略弹簧鞋跨网
-        if (!selfDangerNow && !macroPlan.pendingUseActiveItem) {
+        if (!selfOnHazard && !macroPlan.pendingUseActiveItem) {
             if (obs.selfCanUseDartNow && obs.bombCount > 0) {
                 val dartDir = activePlanner.planDartShotDir(
                     obs = obs,

@@ -214,6 +214,7 @@ internal class BotSippNavigator {
         avoidObstacles: Boolean,
         startBlockedMask: Int,
         avoidOverwrite: BooleanArray?,
+        cruiseBombRayMarginMs: Int = 0,
     ): Long {
         var bestSurviveMs = -1
         var bestSurviveDir = -1
@@ -350,6 +351,12 @@ internal class BotSippNavigator {
         }
 
         // 2b) 微机动桥接至四向相邻格心（同时测试“先归心再跨格”与“先直接冲出再归心”）
+        val neighborCruiseMarginMs = if (cruiseBombRayMarginMs > 0) {
+            (cruiseBombRayMarginMs - BotHazardModel.CRUISE_BRIDGE_HYSTERESIS_MS)
+                .coerceAtLeast(BotHazardModel.URGENT_HAZARD_MS)
+        } else {
+            0
+        }
         for (d in 0 until 4) {
             val nr = selfR + BotHazardModel.DIR_DR[d]
             val nc = selfC + BotHazardModel.DIR_DC[d]
@@ -377,6 +384,7 @@ internal class BotSippNavigator {
                 startBlockedMask = startBlockedMask,
                 verticalFirst = !mainIsVertical,
                 firstWaypointHint = if (needCrossRailAlign) startCell else nCell,
+                cruiseBombRayMarginMs = neighborCruiseMarginMs,
             )
             if (unpackSurviveMs(fa) > bestSurviveMs) {
                 bestSurviveMs = unpackSurviveMs(fa)
@@ -400,6 +408,7 @@ internal class BotSippNavigator {
                     startBlockedMask = startBlockedMask,
                     verticalFirst = mainIsVertical,
                     firstWaypointHint = nCell,
+                    cruiseBombRayMarginMs = neighborCruiseMarginMs,
                 )
                 if (unpackSurviveMs(fb) > bestSurviveMs) {
                     bestSurviveMs = unpackSurviveMs(fb)
@@ -484,6 +493,7 @@ internal class BotSippNavigator {
         startBlockedMask: Int,
         verticalFirst: Boolean,
         firstWaypointHint: Int,
+        cruiseBombRayMarginMs: Int = 0,
     ): Long {
         val tx = BotHazardModel.cellCenterX(targetCol)
         val ty = BotHazardModel.cellCenterY(targetRow)
@@ -563,10 +573,18 @@ internal class BotSippNavigator {
         if (k >= 0) {
             val base = hazard.intervalBase(targetCell)
             val s = base + k
+            val rv = hazard.safeEndFlat[s]
+            maxSurvive = max(maxSurvive, rv)
+            if (cruiseBombRayMarginMs > 0 &&
+                hazard.cellBombMask[targetCell] != 0L &&
+                rv < BotHazardModel.INF_TIME &&
+                curMs + cruiseBombRayMarginMs >= rv
+            ) {
+                return packFallback(maxSurvive, firstIssuedDir)
+            }
             val wp1 = firstWaypointHint
             val wp2 = if (wp1 != targetCell) targetCell else -1
             relaxState(epoch, s, curMs, firstDir = firstIssuedDir, firstWp = wp1, secondWp = wp2)
-            maxSurvive = max(maxSurvive, hazard.safeEndFlat[s])
         }
         return packFallback(maxSurvive, firstIssuedDir)
     }
@@ -668,6 +686,12 @@ internal class BotSippNavigator {
         val stepMs = BotHazardModel.stepTimeMs(speedLevel)
         val cappedMaxMs = maxSearchMs.coerceIn(0, BotHazardModel.MAX_HORIZON_MS)
 
+        val cruiseBombRayMarginMs = if (scoringMode && !inDangerMode) {
+            BotHazardModel.cruiseBombRayMarginMs(stepMs)
+        } else {
+            0
+        }
+
         val seedFallback = seedEntryStates(
             hazard = hazard,
             epoch = epoch,
@@ -682,6 +706,7 @@ internal class BotSippNavigator {
             avoidObstacles = avoidObstacles,
             startBlockedMask = startBlockedMask,
             avoidOverwrite = avoidOverwrite,
+            cruiseBombRayMarginMs = cruiseBombRayMarginMs,
         )
         var maxSurviveMs = unpackSurviveMs(seedFallback)
         outFallbackDir = unpackFirstDir(seedFallback)
@@ -769,7 +794,7 @@ internal class BotSippNavigator {
                             outBestScore = score
                             outBestDir = effectiveFirstDir
                             outFirstWaypointCell = firstWp
-                            outSecondWaypointCell = secondWp
+                            outSecondWaypointCell = if (secondWp >= 0) secondWp else -1
                             outGoalCell = cell
                             outBestArriveMs = arriveMs
                             outBestEscapeDirs = escapeDirs
@@ -854,16 +879,17 @@ internal class BotSippNavigator {
                     if (nextArriveMs > cappedMaxMs) continue
                     if (nextArriveMs >= effRv) continue
 
-                    // 常规巡航期不主动踏入 400ms 内即爆的水柱格边缘，防止在安全边界抖动
-                    if (scoringMode && !inDangerMode && hazard.cellBombMask[nCell] != 0L &&
-                        rv < BotHazardModel.INF_TIME && nextArriveMs + 400 >= rv
+                    // 常规巡航期不主动踏入余量不足（<= URGENT_HAZARD_MS + 单格跨出耗时）的水柱格，与危险态/护盾/MPC 对齐防斜角抽搐
+                    if (cruiseBombRayMarginMs > 0 && hazard.cellBombMask[nCell] != 0L &&
+                        rv < BotHazardModel.INF_TIME && nextArriveMs + cruiseBombRayMarginMs >= rv
                     ) {
                         continue
                     }
 
-                    // 若当前仍在起点 (firstDir == -1) 且需先原地等待 >15ms 才能出发（如等水泡爆/火焰熄/箱子碎），
-                    // 当前帧首步动作必须是原地等待 (-1)，绝不能提前在 t=0 朝危险/受阻邻格硬撞！
-                    val mustWaitAtOrigin = isAlignedOrigin && depMs > arriveMs + 15
+                    // 若当前仍在起点（含刚从亚格偏心归回 startCell 轨道带）且需先原地等待 >15ms 才能出发（如等水泡爆/火焰熄/箱子碎），
+                    // 已归位时首步必须是原地等待 (-1)，未归位时绝不能提前塞入 secondWp = nCell，避免刚落回轨道就被无条件推进邻格再折返！
+                    val mustWaitHere = depMs > arriveMs + 15
+                    val mustWaitAtOrigin = isAlignedOrigin && mustWaitHere
                     val nextFirstDir = when {
                         mustWaitAtOrigin -> WAIT_DIR_SENTINEL
                         firstDir == -1 -> d
@@ -875,9 +901,11 @@ internal class BotSippNavigator {
                         else -> firstWp
                     }
                     val nextWp2 = when {
-                        mustWaitAtOrigin -> -1
-                        firstDir < 0 -> -1
-                        secondWp < 0 && nCell != firstWp -> nCell
+                        mustWaitAtOrigin -> WAIT_DIR_SENTINEL
+                        secondWp == WAIT_DIR_SENTINEL -> WAIT_DIR_SENTINEL
+                        firstDir < 0 -> WAIT_DIR_SENTINEL
+                        mustWaitHere && cell == firstWp -> WAIT_DIR_SENTINEL
+                        secondWp == -1 && nCell != firstWp -> nCell
                         else -> secondWp
                     }
                     relaxState(epoch, nBase + k, nextArriveMs, nextFirstDir, nextWp1, nextWp2)
