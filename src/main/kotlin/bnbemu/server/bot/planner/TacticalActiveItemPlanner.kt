@@ -1,36 +1,37 @@
-package bnbemu.server.bot
+package bnbemu.server.bot.planner
 
 import bnbemu.data.ActiveItemKind
 import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.bot.BattleObservationView
+import bnbemu.server.bot.model.BotHazardModel
+import bnbemu.server.bot.nav.BotSippNavigator
 import kotlin.math.abs
 import kotlin.math.max
 
 /**
- * 零堆分配、线程隔离的主动道具战术规划器（每个 [BasicBotBrain] / [TacticalBotBrain] 实例独享）。
+ * 基于 1ms [BotHazardModel] 与 [BotSippNavigator] 的零堆分配主动道具战术规划器。
  *
- * 首期覆盖四大主动道具的完整决策闭环：
- * 1. **针（Needle）**：受困时在脚下火焰熄灭后立刻自救脱困（近敌补刀/爆泡临界时立即抢救；安全且队友紧贴时省针）；
- * 2. **盾牌（Shield）**：时空逃生无解或脚下即爆无法撤离时精准开盾抗伤，避免闲逛期浪费；
- * 3. **弹簧鞋（Spring）**：
- *    - 绝境逃生：常规逃生无解时跳过紧邻水泡/箱子/铁丝网/墙体落入安全格；
- *    - 跨铁丝网/障碍破局（Camp 等分隔图核心路径）：全连通域安全寻路至最优起跳格，跨越铁丝网切入敌方半场或直达不可达受困目标；
- * 4. **飞镖（Dart）**：沿四向射线追踪可穿透铁丝网的首个活跃水泡，经 [BotSpaceTimeGrid] 反事实模拟确认不伤己不坑友且能提前瞬爆命中敌人时果断发射。
+ * 相比旧版的升级：
+ * - **护盾（Shield）**：直接读取真实像素位姿 `firstHitboxUnsafeMs(selfPosX, selfPosY)` 而非粗糙单格 `dangerAt(r, c)`，
+ *   即便站在假安全格因退路封死而脚底即将受击，也能精准开盾抗伤；
+ * - **飞镖（Dart）**：同时校验自身与全部队友的 `32×15` 像素脚底框不因飞镖提前引爆而误伤；
+ * - **弹簧鞋（Spring）**：绝境跳逃按精确毫秒滞空落地窗口校验，战略跨网直接复用经 `32×15` 桥接验证的 `BotSippNavigator` 安全站位表。
  */
-internal class BotActiveItemPlanner {
+internal class TacticalActiveItemPlanner {
 
     private var bufCells = 0
-    private var reachDist = IntArray(0)
-    private var reachFirstDir = IntArray(0)
-    private var reachArriveMs = IntArray(0)
     private var baseReachable = BooleanArray(0)
     private var enemySideVisited = BooleanArray(0)
     private var enemyOpenVisited = BooleanArray(0)
     private var bfsQueue = IntArray(0)
 
-    /** 战略弹簧规划零装箱输出槽。 */
     var outImmediateSpring: Boolean = false
         private set
     var outDir: Int = -1
+        private set
+    var outFirstWaypointCell: Int = -1
+        private set
+    var outStandCell: Int = -1
         private set
     var outScore: Int = Int.MIN_VALUE
         private set
@@ -42,24 +43,19 @@ internal class BotActiveItemPlanner {
     private fun clearOutput() {
         outImmediateSpring = false
         outDir = -1
+        outFirstWaypointCell = -1
+        outStandCell = -1
         outScore = Int.MIN_VALUE
     }
 
     private fun ensureBuffers(cellCount: Int) {
         if (bufCells >= cellCount) return
         bufCells = cellCount
-        reachDist = IntArray(cellCount)
-        reachFirstDir = IntArray(cellCount)
-        reachArriveMs = IntArray(cellCount)
         baseReachable = BooleanArray(cellCount)
         enemySideVisited = BooleanArray(cellCount)
         enemyOpenVisited = BooleanArray(cellCount)
         bfsQueue = IntArray(cellCount)
     }
-
-    // ========================================================================
-    // 1. 自救针（Needle）
-    // ========================================================================
 
     fun shouldUseNeedle(obs: BattleObservationView): Boolean {
         if (!obs.selfCanUseNeedleNow) return false
@@ -81,111 +77,92 @@ internal class BotActiveItemPlanner {
             }
         }
 
-        // 敌人在近身补刀距离内，或爆泡倒计时临界：立刻扎针抢活
         if (minEnemyManh <= 2 || (remTrappedMs in 1L..NEEDLE_PANIC_MS)) {
             return true
         }
-        // 若脚底 32×15 包围盒仍处于受火面积阈值内，等火焰熄灭再脱泡，避免同帧二次进泡白交针
         if (obs.selfIsPoseOnFlame) {
             return false
         }
-        // 周围安全且紧邻队友 1 格内可救、且时间充裕时暂缓省针
         if (minAllyManh <= 1 && minEnemyManh > 3 && (remTrappedMs == 0L || remTrappedMs > NEEDLE_ALLY_WAIT_MS)) {
             return false
         }
         return true
     }
 
-    // ========================================================================
-    // 2. 盾牌（Shield）
-    // ========================================================================
-
     fun shouldActivateShield(
         obs: BattleObservationView,
-        grid: BotSpaceTimeGrid,
-        selfCell: Int,
+        hazard: BotHazardModel,
         selfDangerNow: Boolean,
         baseFound: Boolean,
         chosenDir: Int,
         selfPosX: Int,
         selfPosY: Int,
-        selfSpeedPx: Long,
+        speedLevel: Int,
     ): Boolean {
-        if (!obs.selfCanUseShieldNow) return false
-        if (!selfDangerNow) return false
+        if (!obs.selfCanUseShieldNow || !selfDangerNow) return false
         if (obs.selfInvulnRemainingMs >= SHIELD_EXISTING_INVULN_SKIP_MS) return false
 
-        val rows = grid.rows
-        val cols = grid.cols
-        val r = selfCell / cols
-        val c = selfCell % cols
-        val dangerHere = obs.dangerAt(r, c)
-        if (dangerHere < 0) return false
+        val firstHitMs = hazard.firstHitboxUnsafeMs(selfPosX, selfPosY, 0, BotHazardModel.MAX_HORIZON_MS)
+        if (firstHitMs == BotHazardModel.INF_TIME) return false
 
-        // 1) 脚下已着火或 0..400ms 即爆且常规逃生无解 / 来不及跨出本格
-        if (!baseFound && dangerHere <= SHIELD_NO_ESCAPE_TRIGGER_MS) {
+        if (!baseFound && firstHitMs <= SHIELD_NO_ESCAPE_TRIGGER_MS) {
             return true
         }
-        if (dangerHere <= SHIELD_IMMINENT_TRIGGER_MS) {
+        if (firstHitMs <= SHIELD_IMMINENT_TRIGGER_MS) {
             if (chosenDir !in 0..3) return true
-            val nr = r + BotSpaceTimeGrid.DIR_DR[chosenDir]
-            val nc = c + BotSpaceTimeGrid.DIR_DC[chosenDir]
+            val rows = hazard.rows
+            val cols = hazard.cols
+            val r = obs.selfGridRow
+            val c = obs.selfGridCol
+            val nr = r + BotHazardModel.DIR_DR[chosenDir]
+            val nc = c + BotHazardModel.DIR_DC[chosenDir]
             if (nr !in 0 until rows || nc !in 0 until cols) return true
-            val stepMs = BotSpaceTimeGrid.firstStepTimeMs(selfPosX, selfPosY, nr, nc, selfSpeedPx)
-            val nextDanger = obs.dangerAt(nr, nc)
-            if (stepMs + 40 > dangerHere || nextDanger in 0..SHIELD_IMMINENT_TRIGGER_MS) {
+            val exitPx = BotHazardModel.RAIL_EXIT_HURTBOX_PX[chosenDir]
+            val clearMs = BotHazardModel.pxToDurationMs(exitPx + 8, speedLevel)
+            val nextHitMs = hazard.firstCellUnsafeMs(nr * cols + nc, 0, BotHazardModel.MAX_HORIZON_MS)
+            if (clearMs >= firstHitMs || nextHitMs <= SHIELD_IMMINENT_TRIGGER_MS) {
                 return true
             }
         }
         return false
     }
 
-    // ========================================================================
-    // 3. 弹簧鞋（Spring）—— 绝境跳逃 + 跨铁丝网/障碍战略突破
-    // ========================================================================
-
-    /**
-     * 绝境弹簧逃生：常规时空逃生无解时，检查四向能否立刻跳过水泡/箱子/铁丝网/墙体落入安全格。
-     * @return 建议起跳方向 `0..3`，无解返回 `-1`。
-     */
     fun planEmergencySpringDir(
         obs: BattleObservationView,
-        grid: BotSpaceTimeGrid,
+        hazard: BotHazardModel,
         selfCell: Int,
-        invulnBuckets: Int,
+        speedLevel: Int,
+        invulnEndMs: Int,
     ): Int {
         if (obs.selfActiveItemKind != ActiveItemKind.SPRING || obs.selfActiveItemCount <= 0) return -1
         if (obs.selfIsRiding || obs.selfIsTrapped || obs.selfIsSpringJumping || obs.selfRideAnimLockRemainingMs > 0L) {
             return -1
         }
-        val rows = grid.rows
-        val cols = grid.cols
+        val rows = hazard.rows
+        val cols = hazard.cols
         val selfR = selfCell / cols
         val selfC = selfCell % cols
-        val latestBucket = ((grid.latestEventMs + 99) / BotSpaceTimeGrid.BUCKET_MS)
-            .coerceAtMost(BotSpaceTimeGrid.MAX_BUCKET_INDEX)
+        val stepMs = BotHazardModel.stepTimeMs(speedLevel)
 
         var bestDir = -1
         var bestScore = Int.MIN_VALUE
         for (d in 0 until 4) {
-            val dirEnum = BotSpaceTimeGrid.DIR_ENUMS[d]
+            val dirEnum = BotHazardModel.DIR_ENUMS[d]
             val jc = obs.selfCanSpringJump(dirEnum)
             if (jc <= 0) continue
-            val dstR = selfR + BotSpaceTimeGrid.DIR_DR[d] * (jc + 1)
-            val dstC = selfC + BotSpaceTimeGrid.DIR_DC[d] * (jc + 1)
+            val dstR = selfR + BotHazardModel.DIR_DR[d] * (jc + 1)
+            val dstC = selfC + BotHazardModel.DIR_DC[d] * (jc + 1)
             if (dstR !in 0 until rows || dstC !in 0 until cols) continue
             val landCell = dstR * cols + dstC
 
             val jumpMs = estimateJumpDurationMs(obs.selfPosX, obs.selfPosY, dstR, dstC, d)
-            val landBucket = ((jumpMs + 99) / BotSpaceTimeGrid.BUCKET_MS)
-                .coerceIn(0, BotSpaceTimeGrid.MAX_BUCKET_INDEX)
-            val checkFrom = max(landBucket, invulnBuckets)
-            val checkEnd = max(latestBucket, landBucket).coerceAtMost(BotSpaceTimeGrid.MAX_BUCKET_INDEX)
-            // 落地瞬间脚下不能直接着火
-            if (checkFrom <= landBucket && grid.isUnsafeBucketRange(landCell, checkFrom, landBucket)) continue
+            val checkFrom = max(jumpMs, invulnEndMs)
+            // 落地瞬间及随后至少 120ms 不能直接落在火里
+            if (!hazard.isCellSafeMsRange(landCell, checkFrom, max(checkFrom, jumpMs + 120))) continue
 
-            val safeForever = checkFrom > checkEnd || !grid.isUnsafeBucketRange(landCell, checkFrom, checkEnd)
-            val escapeDirs = grid.countEscapeDirs(landCell, landBucket, canPassBox = false, avoidObstacles = false)
+            val endHorizon = max(hazard.latestEventMs, jumpMs + 200)
+            val safeForever = hazard.isCellSafeMsRange(landCell, checkFrom, endHorizon)
+            val escapeDirs = hazard.countEscapeDirsAtMs(landCell, jumpMs, stepMs, canPassBox = false, avoidObstacles = false)
             if (!safeForever && escapeDirs == 0) continue
 
             val score = (if (safeForever) 10_000 else 5_000) + escapeDirs * 180 - jc * 200
@@ -197,19 +174,17 @@ internal class BotActiveItemPlanner {
         return bestDir
     }
 
-    /**
-     * 战略弹簧鞋跨越规划（核心解决 Camp 铁丝网隔断两队及封闭隔离区突破）：
-     * - 当当前区域无法通敌（尤其是被铁丝网/墙体隔断）或存在不可达受困队友/敌人时，
-     *   在当前安全连通域内搜索所有合法起跳点，选择最能切入敌方半场或直达目标的跳跃计划。
-     */
     fun planStrategicSpringCrossing(
         obs: BattleObservationView,
-        grid: BotSpaceTimeGrid,
+        hazard: BotHazardModel,
+        navigator: BotSippNavigator,
         selfCell: Int,
         selfPosX: Int,
         selfPosY: Int,
-        selfSpeedPx: Long,
+        selfRemSubPx: Long,
+        speedLevel: Int,
         stepMs: Int,
+        invulnEndMs: Int,
         blockMask: Int,
         enemyCells: IntArray,
         enemyTrapped: BooleanArray,
@@ -224,15 +199,12 @@ internal class BotActiveItemPlanner {
         if (obs.selfIsRiding || obs.selfIsTrapped || obs.selfIsSpringJumping || obs.selfRideAnimLockRemainingMs > 0L) {
             return false
         }
-        val rows = grid.rows
-        val cols = grid.cols
-        val cellCount = grid.cellCount
+        val rows = hazard.rows
+        val cols = hazard.cols
+        val cellCount = hazard.cellCount
         if (selfCell !in 0 until cellCount) return false
         ensureBuffers(cellCount)
 
-        // 1) 从敌方出发做两次 BFS：
-        //    - enemySideVisited：穿透空地与可炸箱子（不穿墙与铁丝网），标出“敌方所在物理半场”；
-        //    - enemyOpenVisited：仅穿空地，标出“当前开阔直达敌人的连通域”。
         enemySideVisited.fill(false, 0, cellCount)
         enemyOpenVisited.fill(false, 0, cellCount)
         var head = 0
@@ -249,12 +221,12 @@ internal class BotActiveItemPlanner {
             val r = cur / cols
             val c = cur % cols
             for (d in 0 until 4) {
-                val nr = r + BotSpaceTimeGrid.DIR_DR[d]
-                val nc = c + BotSpaceTimeGrid.DIR_DC[d]
+                val nr = r + BotHazardModel.DIR_DR[d]
+                val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
                 if (enemySideVisited[nCell]) continue
-                if (BotSpaceTimeGrid.blocksMove(grid.terrain[nCell])) continue
+                if (BotHazardModel.blocksMove(hazard.terrain[nCell])) continue
                 enemySideVisited[nCell] = true
                 bfsQueue[tail++] = nCell
             }
@@ -274,54 +246,36 @@ internal class BotActiveItemPlanner {
             val r = cur / cols
             val c = cur % cols
             for (d in 0 until 4) {
-                val nr = r + BotSpaceTimeGrid.DIR_DR[d]
-                val nc = c + BotSpaceTimeGrid.DIR_DC[d]
+                val nr = r + BotHazardModel.DIR_DR[d]
+                val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
                 if (enemyOpenVisited[nCell]) continue
-                if (grid.terrain[nCell] != BotSpaceTimeGrid.TERRAIN_EMPTY) continue
+                if (hazard.terrain[nCell] != BotHazardModel.TERRAIN_EMPTY) continue
                 enemyOpenVisited[nCell] = true
                 bfsQueue[tail++] = nCell
             }
         }
 
-        // 2) 从自身出发做完整当前连通域 BFS，并记录全程安全起跳站位
+        // 当前物理空地连通域（用于判断受困目标是否不可达）
         baseReachable.fill(false, 0, cellCount)
-        reachDist.fill(-1, 0, cellCount)
-        reachFirstDir.fill(-1, 0, cellCount)
-        reachArriveMs.fill(0, 0, cellCount)
-
         baseReachable[selfCell] = true
-        reachDist[selfCell] = 0
         head = 0
         tail = 0
         bfsQueue[tail++] = selfCell
         while (head < tail) {
             val cur = bfsQueue[head++]
-            val d = reachDist[cur]
-            val curArrive = reachArriveMs[cur]
             val r = cur / cols
             val c = cur % cols
-            for (dir in 0 until 4) {
-                if (d == 0 && (blockMask and (1 shl dir)) != 0) continue
-                val nr = r + BotSpaceTimeGrid.DIR_DR[dir]
-                val nc = c + BotSpaceTimeGrid.DIR_DC[dir]
+            for (d in 0 until 4) {
+                val nr = r + BotHazardModel.DIR_DR[d]
+                val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
                 if (baseReachable[nCell]) continue
-                if (!grid.isPassableAt(nCell, curArrive, canPassBox = false, avoidObstacles = false)) continue
+                if (!hazard.isPassableAt(nCell, 0, canPassBox = false, avoidObstacles = false)) continue
                 baseReachable[nCell] = true
-                if (!grid.isUnsafeEver(nCell) && (avoidCells == null || !avoidCells[nCell])) {
-                    val moveMs = if (d == 0) {
-                        BotSpaceTimeGrid.firstStepTimeMs(selfPosX, selfPosY, nr, nc, selfSpeedPx)
-                    } else {
-                        stepMs
-                    }
-                    reachDist[nCell] = d + 1
-                    reachFirstDir[nCell] = if (d == 0) dir else reachFirstDir[cur]
-                    reachArriveMs[nCell] = curArrive + moveMs
-                    bfsQueue[tail++] = nCell
-                }
+                bfsQueue[tail++] = nCell
             }
         }
 
@@ -342,50 +296,63 @@ internal class BotActiveItemPlanner {
             }
         }
 
-        // 仅在被铁丝网/墙体隔离、或开阔通道受阻、或需要越障救队友/补刀时触发战略跳跃
         if (!separatedByBarrier && !openPathBlocked && !hasUnreachableTrappedAlly && !hasUnreachableTrappedEnemy) {
             return false
         }
+
+        // 用 BotSippNavigator 计算经 32×15 运动学桥接验证的全程安全起跳站位
+        val standCnt = navigator.computeSafeStandReachability(
+            hazard = hazard,
+            startCell = selfCell,
+            startPosX = selfPosX,
+            startPosY = selfPosY,
+            startRemSubPx = selfRemSubPx,
+            speedLevel = speedLevel,
+            maxDist = cellCount,
+            canPassBox = false,
+            avoidObstacles = false,
+            invulnEndMs = invulnEndMs,
+            startBlockedMask = blockMask,
+            avoidOverwrite = avoidCells,
+        )
+        if (standCnt == 0) return false
 
         val charges = obs.selfActiveItemCount
         var bestScore = Int.MIN_VALUE
         var bestStandCell = -1
         var bestJumpDir = -1
 
-        for (qIdx in 0 until tail) {
-            val standCell = bfsQueue[qIdx]
-            val dist = reachDist[standCell]
-            if (dist < 0 || grid.isUnsafeEver(standCell)) continue
+        for (qIdx in 0 until standCnt) {
+            val standCell = navigator.standQueue[qIdx]
+            val dist = navigator.standDist[standCell]
+            if (dist < 0 || hazard.isCellUnsafeEver(standCell)) continue
             val standR = standCell / cols
             val standC = standCell % cols
 
             for (d in 0 until 4) {
-                val dirEnum = BotSpaceTimeGrid.DIR_ENUMS[d]
+                val dirEnum = BotHazardModel.DIR_ENUMS[d]
                 val jc = obs.computeSpringJumpCount(standR, standC, dirEnum, charges)
                 if (jc <= 0) continue
 
-                val dr = BotSpaceTimeGrid.DIR_DR[d]
-                val dc = BotSpaceTimeGrid.DIR_DC[d]
+                val dr = BotHazardModel.DIR_DR[d]
+                val dc = BotHazardModel.DIR_DC[d]
                 val landR = standR + dr * (jc + 1)
                 val landC = standC + dc * (jc + 1)
                 if (landR !in 0 until rows || landC !in 0 until cols) continue
                 val landCell = landR * cols + landC
 
-                // 落点必须全程安全且无活跃火焰
-                if (grid.isUnsafeEver(landCell) || grid.cellFlameRemMs[landCell] > 0) continue
-                // 不要跳进一个 0 出路的死坑（除非能立刻救队友或补刀）
-                val landEscapes = grid.countEscapeDirs(landCell, 0, canPassBox = false, avoidObstacles = false)
+                if (hazard.isCellUnsafeEver(landCell) || hazard.cellFlameRemMs[landCell] > 0) continue
+                val landEscapes = hazard.countEscapeDirsAtMs(landCell, 0, stepMs, canPassBox = false, avoidObstacles = false)
 
                 var crossedBarbedWire = false
                 for (step in 1..jc) {
                     val midCell = (standR + dr * step) * cols + (standC + dc * step)
-                    if (grid.terrain[midCell] == BotSpaceTimeGrid.TERRAIN_BARBED_WIRE) {
+                    if (hazard.terrain[midCell] == BotHazardModel.TERRAIN_BARBED_WIRE) {
                         crossedBarbedWire = true
                         break
                     }
                 }
 
-                // 检查落点是否直接贴近不可达的受困队友/敌人
                 var rescuesTrappedAlly = false
                 for (a in 0 until allyCount) {
                     if (allyTrapped[a] && !baseReachable[allyCells[a]]) {
@@ -410,11 +377,13 @@ internal class BotActiveItemPlanner {
                 }
 
                 val entersEnemySide = separatedByBarrier && enemySideVisited[landCell]
-                val entersEnemyOpen = openPathBlocked && enemyOpenVisited[landCell]
+                val entersEnemyOpen = !separatedByBarrier && openPathBlocked && enemyOpenVisited[landCell]
                 val entersNewComponent = !baseReachable[landCell]
+                // 当两队被铁丝网/墙体彻底隔离时，弹簧鞋必须留作跨入敌方物理半场（或救不可达队友/补刀），禁止在己方半场内乱跳消耗！
+                val validWireBreak = !separatedByBarrier && crossedBarbedWire && entersNewComponent
 
                 if (!entersEnemySide && !entersEnemyOpen && !rescuesTrappedAlly && !reachesTrappedEnemy &&
-                    !(crossedBarbedWire && entersNewComponent)
+                    !validWireBreak
                 ) {
                     continue
                 }
@@ -451,62 +420,67 @@ internal class BotActiveItemPlanner {
 
         if (bestStandCell < 0 || bestJumpDir !in 0..3) return false
 
+        outStandCell = bestStandCell
+        outScore = bestScore
         if (bestStandCell == selfCell) {
-            outImmediateSpring = true
-            outDir = bestJumpDir
-            outScore = bestScore
+            val navDir = navigator.standFirstDir[selfCell]
+            // 若自身虽在起跳格但正处于危险假安全带需先归心，先走归心步再起跳；否则当帧直接起跳
+            if (navDir in 0..3 && hazard.isHitboxUnsafeEver(selfPosX, selfPosY, invulnEndMs)) {
+                outImmediateSpring = false
+                outDir = navDir
+                outFirstWaypointCell = selfCell
+            } else {
+                outImmediateSpring = true
+                outDir = bestJumpDir
+                outFirstWaypointCell = selfCell
+            }
             return true
         }
-        val firstDir = reachFirstDir[bestStandCell]
+        val firstDir = navigator.standFirstDir[bestStandCell]
         if (firstDir !in 0..3) return false
         outImmediateSpring = false
         outDir = firstDir
-        outScore = bestScore
+        outFirstWaypointCell = navigator.standFirstWaypoint[bestStandCell]
         return true
     }
 
-    // ========================================================================
-    // 4. 飞镖（Dart）—— 远程狙爆敌人 / 精准反事实连锁校验
-    // ========================================================================
-
-    /**
-     * 扫描当前格四向射线上的首个活跃水泡，经 `simGrid` 反事实模拟验证：
-     * - 不伤及自身且不坑队友；
-     * - 飞镖提前引爆（含连锁）能覆盖至少一名未受困敌人当前所在格（且较自然引爆显著提速，形成突袭瞬爆）。
-     *
-     * @return 建议发射方向 `0..3`，无可射目标返回 `-1`。
-     */
     fun planDartShotDir(
         obs: BattleObservationView,
-        grid: BotSpaceTimeGrid,
-        simGrid: BotSpaceTimeGrid,
+        hazard: BotHazardModel,
+        simHazard: BotHazardModel,
         selfCell: Int,
-        invulnBuckets: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        stepMs: Int,
+        invulnEndMs: Int,
         enemyCells: IntArray,
+        enemyPosX: IntArray,
+        enemyPosY: IntArray,
         enemyTrapped: BooleanArray,
         enemyCount: Int,
         allyCells: IntArray,
+        allyPosX: IntArray,
+        allyPosY: IntArray,
         allyTrapped: BooleanArray,
         allyCount: Int,
     ): Int {
         if (!obs.selfCanUseDartNow || obs.bombCount <= 0 || enemyCount <= 0) return -1
-        val rows = grid.rows
-        val cols = grid.cols
+        val rows = hazard.rows
+        val cols = hazard.cols
         val selfR = selfCell / cols
         val selfC = selfCell % cols
         val flameMs = obs.flameWindowMs.toInt().coerceIn(100, 1_500)
-        val invulnMs = invulnBuckets * BotSpaceTimeGrid.BUCKET_MS
 
         var bestDir = -1
         var bestScore = Int.MIN_VALUE
 
         for (d in 0 until 4) {
-            val dr = BotSpaceTimeGrid.DIR_DR[d]
-            val dc = BotSpaceTimeGrid.DIR_DC[d]
+            val dr = BotHazardModel.DIR_DR[d]
+            val dc = BotHazardModel.DIR_DC[d]
             var r = selfR
             var c = selfC
             var steps = 0
-            var hitBombGridIdx = -1
+            var hitBombIdx = -1
 
             while (true) {
                 r += dr
@@ -514,19 +488,17 @@ internal class BotActiveItemPlanner {
                 steps++
                 if (r !in 0 until rows || c !in 0 until cols) break
                 val cell = r * cols + c
-                val bIdx = grid.bombAtCell[cell]
+                val bIdx = hazard.bombAtCell[cell]
                 if (bIdx >= 0) {
-                    hitBombGridIdx = bIdx
+                    hitBombIdx = bIdx
                     break
                 }
-                val t = grid.terrain[cell]
-                // 墙与箱子挡住飞镖；铁丝网 (TERRAIN_BARBED_WIRE) 允许飞镖穿透
-                if (t == BotSpaceTimeGrid.TERRAIN_WALL || t == BotSpaceTimeGrid.TERRAIN_BOX) break
+                val t = hazard.terrain[cell]
+                if (t == BotHazardModel.TERRAIN_WALL || t == BotHazardModel.TERRAIN_BOX) break
             }
-            if (hitBombGridIdx < 0) continue
+            if (hitBombIdx < 0) continue
 
-            // 从 obs 查出该水泡的真实 bombId 与剩余引信
-            val targetCell = grid.bombCell[hitBombGridIdx]
+            val targetCell = hazard.bombCell[hitBombIdx]
             val targetRow = targetCell / cols
             val targetCol = targetCell % cols
             var targetBombId = -1
@@ -542,23 +514,33 @@ internal class BotActiveItemPlanner {
 
             val rangePx = steps * 40
             val delayMs = (1200 * rangePx / 1000).coerceAtLeast(0)
-            // 水泡原本就要立刻自爆时无需浪费飞镖
             if (origRemMs <= delayMs + DART_MIN_ADVANCE_MS) continue
 
-            if (!simGrid.build(obs, detonateBombId = targetBombId, detonateAtMs = delayMs)) continue
+            if (!simHazard.build(obs, detonateBombId = targetBombId, detonateAtMs = delayMs)) continue
 
-            // 1) 严格自身安全护栏：引爆后不能炸到自己
+            // 1) 自身安全护栏（精确到 32×15 脚底框 + 当前格）
             val checkEndMs = delayMs + flameMs
-            if (invulnMs <= checkEndMs && simGrid.isUnsafeMsRange(selfCell, max(0, invulnMs), checkEndMs)) {
-                continue
+            if (invulnEndMs <= checkEndMs) {
+                val cStart = max(0, invulnEndMs)
+                if (simHazard.isCellUnsafeMsRange(selfCell, cStart, checkEndMs) ||
+                    simHazard.isHitboxUnsafeMsRange(selfPosX, selfPosY, cStart, checkEndMs)
+                ) {
+                    continue
+                }
             }
 
-            // 2) 严格队友安全护栏：不能把队友拖入提前火焰
+            // 2) 队友安全护栏（含队友 32×15 脚底框）
             var hurtsAlly = false
             for (a in 0 until allyCount) {
                 val aCell = allyCells[a]
-                if (simGrid.isUnsafeMsRange(aCell, delayMs, checkEndMs)) {
-                    if (allyTrapped[a] || !grid.isUnsafeMsRange(aCell, delayMs, checkEndMs)) {
+                val ax = allyPosX[a]
+                val ay = allyPosY[a]
+                val simHitsAlly = simHazard.isCellUnsafeMsRange(aCell, delayMs, checkEndMs) ||
+                    ((ax > 0 || ay > 0) && simHazard.isHitboxUnsafeMsRange(ax, ay, delayMs, checkEndMs))
+                if (simHitsAlly) {
+                    val baseAlreadyHit = hazard.isCellUnsafeMsRange(aCell, delayMs, checkEndMs) ||
+                        ((ax > 0 || ay > 0) && hazard.isHitboxUnsafeMsRange(ax, ay, delayMs, checkEndMs))
+                    if (allyTrapped[a] || !baseAlreadyHit) {
                         hurtsAlly = true
                         break
                     }
@@ -566,16 +548,19 @@ internal class BotActiveItemPlanner {
             }
             if (hurtsAlly) continue
 
-            // 3) 评估对未受困敌人的瞬爆命中收益
+            // 3) 评估对未受困敌人的瞬爆命中（含敌人脚底探入水柱）
             var hitEnemies = 0
             var bonus = 0
             for (e in 0 until enemyCount) {
                 if (enemyTrapped[e]) continue
                 val eCell = enemyCells[e]
-                // 命中窗口覆盖敌人当前格（水柱在 delayMs 爆发，持续 flameMs）
-                if (simGrid.isUnsafeMsRange(eCell, delayMs, delayMs + 150)) {
+                val ex = enemyPosX[e]
+                val ey = enemyPosY[e]
+                val hitsEnemy = simHazard.isCellUnsafeMsRange(eCell, delayMs, delayMs + 150) ||
+                    ((ex > 0 || ey > 0) && simHazard.isHitboxUnsafeMsRange(ex, ey, delayMs, delayMs + 150))
+                if (hitsEnemy) {
                     hitEnemies++
-                    val eEscapes = simGrid.countEscapeDirs(eCell, delayMs / BotSpaceTimeGrid.BUCKET_MS, false, false)
+                    val eEscapes = simHazard.countEscapeDirsAtMs(eCell, delayMs, stepMs, false, false)
                     if (eEscapes <= 2) bonus += 500
                     if (delayMs <= 350) bonus += 400
                 }

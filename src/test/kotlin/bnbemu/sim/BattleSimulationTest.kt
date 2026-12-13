@@ -684,11 +684,16 @@ class BattleSimulationTest {
         val obs = sim.observationView(0)
         assertTrue(obs.isPinTileAt(3, 3))
 
-        val stGrid = bnbemu.server.bot.BotSpaceTimeGrid()
+        val stGrid = bnbemu.server.bot.legacy.BotSpaceTimeGrid()
         val selfCell = 3 * 7 + 3
         assertTrue(stGrid.build(obs, extraCell1 = selfCell, extraPower1 = 1, extraFuseMs1 = 2_800, extraOwner1 = 0))
         assertEquals(0, stGrid.bombExplodeMs[0], "时空图必须将钉子格上的假想泡视为 t=0 秒爆")
         assertTrue(stGrid.isUnsafeBucketRange(selfCell, 0, 1), "钉子格自身在 t=0..100ms 必须判定危险")
+
+        val hazard = bnbemu.server.bot.model.BotHazardModel()
+        assertTrue(hazard.build(obs, extraCell1 = selfCell, extraPower1 = 1, extraFuseMs1 = 2_800, extraOwner1 = 0))
+        assertEquals(0, hazard.bombExplodeMs[0], "新版 1ms 危险模型必须将钉子格上的假想泡视为 t=0 秒爆")
+        assertTrue(hazard.isCellUnsafeMsRange(selfCell, 0, 100), "钉子格自身在 t=0..100ms 必须判定危险")
 
         val brain = bnbemu.server.bot.TacticalBotBrain()
         val intent = brain.decideBattle(obs)

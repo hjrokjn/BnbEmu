@@ -215,6 +215,9 @@ interface BattleObservationView {
     /** 角色当前朝向（对应最近一次移动/待机方向）。 */
     fun slotFacingDir(slotId: Int): BotMoveDirection = BotMoveDirection.DOWN
 
+    /** 角色当前亚像素步进余数（分母为 `30ms`：`0..29`），供同源运动学 `SimKinematics` 精确预测下一帧步长。 */
+    fun slotMoveRemainderSubPx(slotId: Int): Long = 0L
+
     /**
      * 计算指定槽位从 `(fromRow, fromCol)` 沿 `dir` 使用弹簧鞋可跨越的障碍格数（`1..3`，`0` 表示不可跳跃）。
      * 对齐 CA.exe `sub_4660E6`：跳过连续 1..min(3, maxCharges) 个障碍格（墙/箱/铁丝网/水泡/陷阱），
@@ -282,6 +285,7 @@ interface BattleObservationView {
     val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
     val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
     val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
+    val selfMoveRemainderSubPx: Long get() = slotMoveRemainderSubPx(selfSlotId)
     val selfIsPoseOnFlame: Boolean get() = isPoseOnFlame(selfPosX, selfPosY)
     val selfCanUseNeedleNow: Boolean
         get() = selfHasSeat &&
@@ -393,7 +397,8 @@ object BotBrainRegistry {
 
     init {
         register(DEFAULT_BRAIN_ID) { DummyBotBrain() }
-        register(BasicBotBrain.BRAIN_ID) { BasicBotBrain() }
+        register(bnbemu.server.bot.legacy.BasicBotBrain.BRAIN_ID) { bnbemu.server.bot.legacy.BasicBotBrain() }
+        register(bnbemu.server.bot.legacy.TacticalBotBrain.BRAIN_ID) { bnbemu.server.bot.legacy.TacticalBotBrain() }
         register(TacticalBotBrain.BRAIN_ID) { TacticalBotBrain() }
     }
 

@@ -4,7 +4,7 @@ import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.InitialCellTile
 import bnbemu.data.MapCatalog
 import bnbemu.data.TileKind
-import bnbemu.server.bot.BasicBotBrain
+import bnbemu.server.bot.legacy.BasicBotBrain
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.bot.TacticalBotBrain

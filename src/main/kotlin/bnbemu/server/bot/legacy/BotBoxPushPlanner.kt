@@ -1,4 +1,11 @@
-package bnbemu.server.bot
+package bnbemu.server.bot.legacy
+
+import bnbemu.server.bot.BattleObservationView
+import bnbemu.server.bot.BotBattleIntent
+import bnbemu.server.bot.BotBrain
+import bnbemu.server.bot.BotMoveDirection
+import bnbemu.server.bot.BotRoomIntent
+import bnbemu.server.bot.BotRoomObservation
 
 import bnbemu.data.BattleItemCategory
 import bnbemu.domain.MAX_SESSION_SLOTS

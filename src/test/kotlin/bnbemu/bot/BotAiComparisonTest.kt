@@ -5,11 +5,11 @@ import bnbemu.data.MapCatalog
 import bnbemu.data.TileKind
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
-import bnbemu.server.bot.BotPixelGoal
-import bnbemu.server.bot.BotSpaceTimeGrid
 import bnbemu.server.bot.DummyBotBrain
-import bnbemu.server.bot.BasicBotBrain
 import bnbemu.server.bot.TacticalBotBrain
+import bnbemu.server.bot.legacy.BasicBotBrain
+import bnbemu.server.bot.legacy.BotPixelGoal
+import bnbemu.server.bot.legacy.BotSpaceTimeGrid
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimMatchOutcome

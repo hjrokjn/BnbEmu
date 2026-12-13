@@ -22,7 +22,7 @@ import bnbemu.packet.battle.BOMBER_STATE_SPRING
 import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
 import bnbemu.repository.InMemoryPlayerRepository
 import bnbemu.server.Room
-import bnbemu.server.bot.BasicBotBrain
+import bnbemu.server.bot.legacy.BasicBotBrain
 import bnbemu.server.bot.BattleObservationView
 import bnbemu.server.bot.BotBattleIntent
 import bnbemu.server.bot.BotBattleRunner

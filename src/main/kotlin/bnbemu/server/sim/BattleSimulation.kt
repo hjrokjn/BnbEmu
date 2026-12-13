@@ -93,6 +93,7 @@ class BattleSimulation(
 
     /** 复用只读观测视图（单局每帧 0 堆分配）。 */
     private val reusableView = SimObservationView()
+    private val kinematicCursor = SimKinematicCursor()
 
     val isFinished: Boolean get() = phase == SimPhase.FINISHED
 
@@ -764,17 +765,7 @@ class BattleSimulation(
         }
         val clampedDt = dtMs.coerceIn(1L, 200L)
         val dir = slot.intentMove
-        val stepPx = if (dir == BotMoveDirection.NONE) {
-            slot.moveRemainderSubPx = 0L
-            0
-        } else {
-            // 对齐 CA.exe CGameStage_Update (30ms/tick) + sub_464545 (每 tick 移动 speedLevel px)，避免 px/s 整数舍入漂移
-            val pxPerClientTick = slot.stats.effectiveSpeedLevel.coerceIn(1, 12).toLong()
-            val totalSubPx = slot.moveRemainderSubPx + pxPerClientTick * clampedDt
-            slot.moveRemainderSubPx = totalSubPx % SimConfig.CLIENT_TICK_MS
-            (totalSubPx / SimConfig.CLIENT_TICK_MS).toInt()
-        }
-        applyMovement(slot, dir, stepPx, clampedDt, sink)
+        applyMovement(slot, dir, clampedDt, sink)
         handleGroundInteractions(slot, sink)
         handleTouchTrappedTargets(slot, sink)
     }
@@ -788,48 +779,38 @@ class BattleSimulation(
     private fun applyMovement(
         slot: SimSlotState,
         dir: BotMoveDirection,
-        stepPx: Int,
         dtMs: Long,
         sink: BattleEventSink?,
     ) {
-        val maxPosX = (width - 1) * SimConfig.CELL_PX
-        val maxPosY = (height - 1) * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
         val canPassBox = slot.stats.canPassBox
-
         var moved = false
         var pushing = false
         var actualDir = dir
         if (dir != BotMoveDirection.NONE) {
             slot.lastMoveDir = dir
-            var remaining = stepPx
-            while (remaining > 0) {
-                val chunk = if (remaining > SimConfig.MAX_SUBSTEP_PX) SimConfig.MAX_SUBSTEP_PX else remaining
-                remaining -= chunk
-                val curX = slot.posX
-                val curY = slot.posY
-                val candX = (curX + dir.dx * chunk).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-                val candY = (curY + dir.dy * chunk).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+            kinematicCursor.set(slot.posX, slot.posY, slot.moveRemainderSubPx)
+            SimKinematics.step(
+                cursor = kinematicCursor,
+                dir = dir,
+                effectiveSpeedLevel = slot.stats.effectiveSpeedLevel,
+                dtMs = dtMs,
+                width = width,
+                height = height,
+                canPassBox = canPassBox,
+                isWalkable = { r, c -> board.isWalkable(r, c) },
+                isDestructible = { r, c -> board.isDestructible(r, c) },
+                hasActiveBomb = { r, c -> hasActiveBombAt(r, c) },
+                canAlignMovableBox = { boxRow, boxCol, pushDir ->
+                    canPushMovableBox(slot.slotId, boxRow, boxCol, pushDir) ||
+                        (board.isMovableBoxSliding(boxRow, boxCol, nowMs) && canPushMovableBoxTarget(boxRow, boxCol, pushDir))
+                },
+            )
+            slot.posX = kinematicCursor.posX
+            slot.posY = kinematicCursor.posY
+            slot.moveRemainderSubPx = kinematicCursor.moveRemainderSubPx
+            moved = kinematicCursor.moved
+            actualDir = kinematicCursor.actualDir
 
-                if ((candX != curX || candY != curY) && canOccupy(curX, curY, candX, candY, canPassBox)) {
-                    slot.posX = candX
-                    slot.posY = candY
-                    actualDir = dir
-                    moved = true
-                } else {
-                    val nudgedDir = tryAlignOrNudgeInPlace(slot, dir, chunk, maxPosX, maxPosY, canPassBox)
-                        ?: if (!canPassBox) {
-                            tryAlignTowardMovableBoxInPlace(slot, dir, chunk, maxPosX, maxPosY)
-                        } else {
-                            null
-                        }
-                    if (nudgedDir != null) {
-                        actualDir = nudgedDir
-                        moved = true
-                    } else {
-                        break
-                    }
-                }
-            }
             if (moved) {
                 slot.lastMoveDir = actualDir
                 resetPushState(slot)
@@ -838,6 +819,7 @@ class BattleSimulation(
                 pushing = tryPushMovableBox(slot, dir, dtMs, sink)
             }
         } else {
+            slot.moveRemainderSubPx = 0L
             resetPushState(slot)
         }
 
@@ -851,53 +833,6 @@ class BattleSimulation(
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
         slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
         sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
-    }
-
-    /**
-     * 角色试图沿 `dir` 推动前方可移动箱子但垂直轴略有偏移时，将角色向该箱子所在行/列滑齐，
-     * 避免因几像素错位被邻格墙体卡住而无法触发推箱。
-     */
-    private fun tryAlignTowardMovableBoxInPlace(
-        slot: SimSlotState,
-        dir: BotMoveDirection,
-        stepPx: Int,
-        maxPosX: Int,
-        maxPosY: Int,
-    ): BotMoveDirection? {
-        val cell = SimConfig.CELL_PX
-        val curX = slot.posX
-        val curY = slot.posY
-        val curRow = SimConfig.pixelToGridRow(curY, height)
-        val curCol = SimConfig.pixelToGridCol(curX, width)
-        val boxRow = curRow + dir.dy
-        val boxCol = curCol + dir.dx
-        if (!canPushMovableBox(slot.slotId, boxRow, boxCol, dir) &&
-            !(board.isMovableBoxSliding(boxRow, boxCol, nowMs) && canPushMovableBoxTarget(boxRow, boxCol, dir))
-        ) {
-            return null
-        }
-        if (dir.dx != 0) {
-            val targetY = boxRow * cell + (cell - 1)
-            if (curY != targetY) {
-                val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
-                val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-                if (ny != curY && canOccupy(curX, curY, curX, ny, canPassBox = false)) {
-                    slot.posY = ny
-                    return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
-                }
-            }
-        } else if (dir.dy != 0) {
-            val targetX = boxCol * cell
-            if (curX != targetX) {
-                val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
-                val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-                if (nx != curX && canOccupy(curX, curY, nx, curY, canPassBox = false)) {
-                    slot.posX = nx
-                    return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
-                }
-            }
-        }
-        return null
     }
 
     /**
@@ -1026,108 +961,6 @@ class BattleSimulation(
             if (overlapsDst) return true
         }
         return false
-    }
-
-    private fun isPassableCell(row: Int, col: Int, canPassBox: Boolean): Boolean =
-        board.isWalkable(row, col) || (canPassBox && board.isDestructible(row, col))
-
-    /** 检查目标包围盒 `[nextX..nextX+39] × [nextY-39..nextY]` 是否可通行且未新踏入水泡格（全 O(1) 无锁）。 */
-    private fun canOccupy(curX: Int, curY: Int, nextX: Int, nextY: Int, canPassBox: Boolean): Boolean {
-        val cell = SimConfig.CELL_PX
-        val curMinCol = curX / cell
-        val curMaxCol = (curX + cell - 1) / cell
-        val curMinRow = (curY - (cell - 1)) / cell
-        val curMaxRow = curY / cell
-
-        val nextMinCol = nextX / cell
-        val nextMaxCol = (nextX + cell - 1) / cell
-        val nextMinRow = (nextY - (cell - 1)) / cell
-        val nextMaxRow = nextY / cell
-
-        for (r in nextMinRow..nextMaxRow) {
-            for (c in nextMinCol..nextMaxCol) {
-                val alreadyInCell = r in curMinRow..curMaxRow && c in curMinCol..curMaxCol
-                if (!isPassableCell(r, c, canPassBox) && !(alreadyInCell && board.isDestructible(r, c))) {
-                    return false
-                }
-                if (!alreadyInCell && hasActiveBombAt(r, c)) return false
-            }
-        }
-        return true
-    }
-
-    /** 零分配贴边对齐与拐角辅助（直接写入 `slot.posX / posY` 并返回实际滑动方向，失败返回 null）。 */
-    private fun tryAlignOrNudgeInPlace(
-        slot: SimSlotState,
-        dir: BotMoveDirection,
-        stepPx: Int,
-        maxPosX: Int,
-        maxPosY: Int,
-        canPassBox: Boolean,
-    ): BotMoveDirection? {
-        val curX = slot.posX
-        val curY = slot.posY
-        val cell = SimConfig.CELL_PX
-
-        // 1) 缩短步长紧贴墙边
-        for (d in stepPx - 1 downTo 1) {
-            val nx = (curX + dir.dx * d).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-            val ny = (curY + dir.dy * d).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-            if ((nx != curX || ny != curY) && canOccupy(curX, curY, nx, ny, canPassBox)) {
-                slot.posX = nx
-                slot.posY = ny
-                return dir
-            }
-        }
-
-        // 2) 拐角辅助：跨两格时，若其中一格前方通畅则向该格中心滑齐
-        if (dir.dx != 0) {
-            val topY = curY - (cell - 1)
-            val rem = topY % cell
-            if (rem != 0) {
-                val r0 = topY / cell
-                val r1 = curY / cell
-                val targetCol = (curX / cell) + dir.dx
-                val r0Open = isPassableCell(r0, targetCol, canPassBox) && !hasActiveBombAt(r0, targetCol)
-                val r1Open = isPassableCell(r1, targetCol, canPassBox) && !hasActiveBombAt(r1, targetCol)
-                val targetY = when {
-                    r0Open && !r1Open -> r0 * cell + (cell - 1)
-                    r1Open && !r0Open -> r1 * cell + (cell - 1)
-                    else -> -1
-                }
-                if (targetY >= 0) {
-                    val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
-                    val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-                    if (ny != curY && canOccupy(curX, curY, curX, ny, canPassBox)) {
-                        slot.posY = ny
-                        return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
-                    }
-                }
-            }
-        } else if (dir.dy != 0) {
-            val rem = curX % cell
-            if (rem != 0) {
-                val c0 = curX / cell
-                val c1 = (curX + cell - 1) / cell
-                val targetRow = ((curY - (cell - 1)) / cell) + dir.dy
-                val c0Open = isPassableCell(targetRow, c0, canPassBox) && !hasActiveBombAt(targetRow, c0)
-                val c1Open = isPassableCell(targetRow, c1, canPassBox) && !hasActiveBombAt(targetRow, c1)
-                val targetX = when {
-                    c0Open && !c1Open -> c0 * cell
-                    c1Open && !c0Open -> c1 * cell
-                    else -> -1
-                }
-                if (targetX >= 0) {
-                    val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
-                    val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-                    if (nx != curX && canOccupy(curX, curY, nx, curY, canPassBox)) {
-                        slot.posX = nx
-                        return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
-                    }
-                }
-            }
-        }
-        return null
     }
 
     private fun handleGroundInteractions(slot: SimSlotState, sink: BattleEventSink?) {
@@ -2305,6 +2138,9 @@ class BattleSimulation(
 
         override fun slotFacingDir(slotId: Int): BotMoveDirection =
             slots.getOrNull(slotId)?.lastMoveDir ?: BotMoveDirection.DOWN
+
+        override fun slotMoveRemainderSubPx(slotId: Int): Long =
+            slots.getOrNull(slotId)?.moveRemainderSubPx ?: 0L
 
         override val bombCount: Int get() = this@BattleSimulation.activeBombCount
         override fun bombIdAt(index: Int): Int = bombPool[index].id
