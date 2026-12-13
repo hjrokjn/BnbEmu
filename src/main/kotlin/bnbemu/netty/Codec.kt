@@ -11,7 +11,7 @@ import org.tinylog.kotlin.Logger
 // EN 真實伺服器 (66.135.19.7, PopTag 英文客戶端) 幀格式, 由 cap/*.pcap 逆向並以 CRC8 oracle 全量驗證 (188/188):
 //   S→C 握手: [0x00][len:2 明文][payload 明文]          seq=40, 無 hc/無 CRC/無加密/無 opcode
 //   S→C 加密: [hc][0x00][Encode4(len)][payload][CRC8]   seq 從 43 起 (banner 佔 40), hc = 231^(102+seq)
-//   C→S 加密: [hc][uid:2][len^0x69:1][payload][CRC8]    seq 從 40 起, hc = 231^(192+seq)
+//   C→S 加密: [hc][reserved:1][Encode2(len)][payload][CRC8]  seq 從 40 起, hc = 231^(192+seq), len = BE16^0xA569
 //   payload = [Encode2(opcode)][欄位...], opcode = BE16 ^ 0xA569
 private const val RECV_HEADER_LEN = 4
 private const val OPCODE_LEN = 2
@@ -42,10 +42,16 @@ class Decoder : ByteToMessageDecoder() {
                 return
             }
 
-            // 真實伺服器 C→S 標頭: [hc][uid:2][len^0x69:1]
-            // uid 為每連線固定值, 由客戶端帶入 (抓包 13/198/230, LE16 ^ 0xA569), 這裡只跳過
-            buf.skipBytes(2)
-            val payloadLen = (buf.readByte().toInt() and 0xFF) xor 0x69
+            // C→S 封包度數 2 (CA.exe sub_78D8F0 case 2 / CSendPacket_CtorWithOp):
+            // 標頭為 [hc:1][reserved:1][Encode2(len):2]，reserved 位元組未被寫入，len 為 BE16 ^ 0xA569
+            buf.skipBytes(1)
+            val payloadLen = buf.Decode2
+            if (payloadLen < OPCODE_LEN) {
+                Logger.warn("封包長度無效 ($payloadLen)，斷開連接: ${ctx.channel().remoteAddress()}")
+                buf.clear()
+                ctx.close()
+                return
+            }
 
             if (buf.readableBytes() < payloadLen + CRC_LEN) {
                 buf.resetReaderIndex()
@@ -62,6 +68,7 @@ class Decoder : ByteToMessageDecoder() {
             if (!isCrcValid) {
                 Logger.warn("CRC 錯誤，斷開連接: ${ctx.channel().remoteAddress()}")
                 payload.release()
+                buf.clear()
                 ctx.close()
                 return
             }

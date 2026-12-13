@@ -66,26 +66,35 @@ class CodecTest {
         }
     }
 
+    private fun buildC2SFrame(
+        seq: Int,
+        plain: ByteBuf,
+        reserved: Int = 0x64,
+        corruptCrc: Boolean = false
+    ): ByteBuf {
+        val payloadLen = plain.readableBytes()
+        val crc = CRC8.UpdateCRC(dwCrcKey = seq, plain).let { if (corruptCrc) it xor 0xFF else it }
+        plain.simpleStreamEncrypt3(seq)
+
+        return Unpooled.buffer(5 + payloadLen).apply {
+            writeByte(231 xor (192 + seq))
+            writeByte(reserved)
+            writeShort(payloadLen xor 0xA569)
+            writeBytes(plain)
+            writeByte(crc)
+            plain.release()
+        }
+    }
+
     @Test
     fun `Decoder verifies headerCode and CRC8 and decrypts C2S frame`() {
         val ch = EmbeddedChannel(Decoder())
-        val seq = 40
         val plain = Unpooled.buffer()
         SendPacketBase(plain).apply {
             Encode2(15)
             Encode1(1)
         }
-        val payloadBytes = plain.readableBytes()
-        val crc = CRC8.UpdateCRC(dwCrcKey = seq, plain)
-        plain.simpleStreamEncrypt3(seq)
-
-        val frame = Unpooled.buffer()
-        frame.writeByte(231 xor (192 + seq))
-        frame.writeShortLE(13 xor 0xA569) // uid
-        frame.writeByte(payloadBytes xor 0x69)
-        frame.writeBytes(plain)
-        frame.writeByte(crc)
-        plain.release()
+        val frame = buildC2SFrame(seq = 40, plain = plain, reserved = 0x64)
 
         assertTrue(ch.writeInbound(frame))
         val decoded = ch.readInbound<ByteBuf>()
@@ -101,25 +110,107 @@ class CodecTest {
     }
 
     @Test
-    fun `Decoder closes channel on invalid CRC8`() {
+    fun `Decoder decodes C2S frames at and above 256 bytes`() {
         val ch = EmbeddedChannel(Decoder())
-        val seq = 40
+        var seq = 40
+        try {
+            for (targetLen in listOf(255, 256, 398)) {
+                val plain = Unpooled.buffer(targetLen)
+                SendPacketBase(plain).apply {
+                    Encode2(113)
+                    repeat(targetLen - 2) { i -> Encode1(i and 0xFF) }
+                }
+                assertEquals(targetLen, plain.readableBytes())
+
+                val frame = buildC2SFrame(seq = seq, plain = plain, reserved = 0xAF)
+                assertTrue(ch.writeInbound(frame), "expected decoded frame for payloadLen=$targetLen")
+                val decoded = ch.readInbound<ByteBuf>()
+                assertNotNull(decoded)
+                try {
+                    assertEquals(targetLen, decoded.readableBytes())
+                    assertEquals(113, decoded.Decode2)
+                    repeat(targetLen - 2) { i ->
+                        assertEquals(i and 0xFF, decoded.Decode1, "mismatch at byte $i for payloadLen=$targetLen")
+                    }
+                } finally {
+                    decoded.release()
+                }
+                seq += 3
+            }
+            assertTrue(ch.isOpen)
+        } finally {
+            ch.finishAndReleaseAll()
+        }
+    }
+
+    @Test
+    fun `Decoder reassembles fragmented 398-byte C2S frame`() {
+        val ch = EmbeddedChannel(Decoder())
+        val tileCount = 195
+        val plain = Unpooled.buffer()
+        SendPacketBase(plain).apply {
+            Encode2(113)
+            Encode2(300)
+            Encode2(220)
+            Encode2(tileCount)
+            repeat(tileCount) { i ->
+                Encode1(i % 15)
+                Encode1(i / 15)
+            }
+        }
+        assertEquals(398, plain.readableBytes())
+        val frame = buildC2SFrame(seq = 40, plain = plain, reserved = 0x8F)
+        try {
+            assertFalse(ch.writeInbound(frame.readRetainedSlice(200)))
+            assertTrue(ch.writeInbound(frame.retain()))
+            val decoded = ch.readInbound<ByteBuf>()
+            assertNotNull(decoded)
+            try {
+                assertEquals(113, decoded.Decode2)
+                assertEquals(300, decoded.Decode2)
+                assertEquals(220, decoded.Decode2)
+                assertEquals(tileCount, decoded.Decode2)
+                repeat(tileCount) { i ->
+                    assertEquals(i % 15, decoded.Decode1)
+                    assertEquals(i / 15, decoded.Decode1)
+                }
+                assertEquals(0, decoded.readableBytes())
+            } finally {
+                decoded.release()
+            }
+        } finally {
+            frame.release()
+            ch.finishAndReleaseAll()
+        }
+    }
+
+    @Test
+    fun `Decoder closes channel on invalid CRC8 without leaving unread tail`() {
+        val ch = EmbeddedChannel(Decoder())
         val plain = Unpooled.buffer()
         SendPacketBase(plain).apply { Encode2(15) }
-        val payloadBytes = plain.readableBytes()
-        val badCrc = CRC8.UpdateCRC(dwCrcKey = seq, plain) xor 0xFF
-        plain.simpleStreamEncrypt3(seq)
-
-        val frame = Unpooled.buffer()
-        frame.writeByte(231 xor (192 + seq))
-        frame.writeShortLE(0)
-        frame.writeByte(payloadBytes xor 0x69)
-        frame.writeBytes(plain)
-        frame.writeByte(badCrc)
-        plain.release()
+        val frame = buildC2SFrame(seq = 40, plain = plain, corruptCrc = true)
+        frame.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7))
 
         ch.writeInbound(frame)
         assertFalse(ch.isOpen)
+        assertNull(ch.readInbound<ByteBuf>())
+        ch.finishAndReleaseAll()
+    }
+
+    @Test
+    fun `Decoder closes channel when payload length is below opcode size`() {
+        val ch = EmbeddedChannel(Decoder())
+        val frame = Unpooled.buffer(7).apply {
+            writeByte(231 xor (192 + 40))
+            writeByte(0x64)
+            writeShort(1 xor 0xA569)
+            writeZero(3)
+        }
+
+        ch.writeInbound(frame)
+        assertFalse(ch.isOpen)
+        assertNull(ch.readInbound<ByteBuf>())
         ch.finishAndReleaseAll()
     }
 
