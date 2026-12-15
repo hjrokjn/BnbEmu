@@ -1,0 +1,372 @@
+package bnbemu.client.bridge
+
+import bnbemu.data.BattleAttrCatalog
+import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.sim.BattleEventSink
+import bnbemu.server.sim.BattleSimulation
+import bnbemu.server.sim.SimConfig
+import bnbemu.server.sim.SimMatchOutcome
+import kotlin.math.abs
+
+sealed interface VisualEffect {
+    var elapsedMs: Float
+    val durationMs: Float
+    val isFinished: Boolean get() = elapsedMs >= durationMs
+
+    data class BoxBreak(
+        val row: Int,
+        val col: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = 280f,
+    ) : VisualEffect
+
+    data class RingPulse(
+        val worldX: Float,
+        val worldY: Float,
+        val r: Float,
+        val g: Float,
+        val b: Float,
+        val maxRadius: Float = 26f,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = 360f,
+    ) : VisualEffect
+
+    data class DartShot(
+        val startX: Float,
+        val startY: Float,
+        val dirIndex: Int,
+        val rangePx: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = 220f,
+    ) : VisualEffect
+
+    data class BoxSlide(
+        val fromRow: Int,
+        val fromCol: Int,
+        val toRow: Int,
+        val toCol: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = SimConfig.DEFAULT_BOX_SLIDE_MS.toFloat(),
+    ) : VisualEffect
+
+    /** 对齐原版 `CGOItem_Init` (`a1[40] = 5` tick = 150ms)：箱子炸毁后爆出的道具从极小缩放到正常大小。 */
+    data class ItemPopIn(
+        val row: Int,
+        val col: Int,
+        val itemSeq: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = PresentationBridge.ITEM_POP_IN_MS,
+    ) : VisualEffect
+}
+
+/**
+ * 原版 `CGOFlame`（`CA.exe sub_46CE44 / sub_46D030 / sub_56371B`）单格水柱动画实例：
+ * - `actionId` 对应 `ObjectTable.bin` 中 `Flame/Flame` 的 0..74 动作编号（中心 / 四方向各段）；
+ * - `startFrame <= 0` 还原原版按离中心格数递减的 1 tick/格向外冲刷延迟。
+ */
+data class FlameCellAnim(
+    val row: Int,
+    val col: Int,
+    val actionId: Int,
+    val startFrame: Int,
+    val frameCount: Int,
+    var elapsedMs: Float = 0f,
+) {
+    val currentFrame: Int
+        get() = startFrame + (elapsedMs / SimConfig.CLIENT_TICK_MS.toFloat()).toInt()
+
+    val isFinished: Boolean
+        get() = currentFrame >= frameCount
+}
+
+/**
+ * 仿真内核到客户端表现层的轻量桥接：
+ * - 记录每个槽位前后 tick 的像素位置，供高刷渲染做帧间平滑插值；
+ * - 接收 [BattleEventSink] 瞬态事件，驱动特效池与事件流日志；
+ * - 后续 M2 接入原版动画/音效时，只需在此扩展回调即可。
+ */
+class PresentationBridge : BattleEventSink {
+
+    private val prevPosX = IntArray(MAX_SESSION_SLOTS)
+    private val prevPosY = IntArray(MAX_SESSION_SLOTS)
+    private val currPosX = IntArray(MAX_SESSION_SLOTS)
+    private val currPosY = IntArray(MAX_SESSION_SLOTS)
+
+    private val _effects = mutableListOf<VisualEffect>()
+    val effects: List<VisualEffect> get() = _effects
+
+    private val _flames = mutableListOf<FlameCellAnim>()
+    val activeFlames: List<FlameCellAnim> get() = _flames
+
+    private var boundSim: BattleSimulation? = null
+    private var seekFallbackUntilMs: Long = -1L
+
+    private val _eventLog = ArrayDeque<String>(MAX_LOG_LINES + 1)
+    val eventLog: List<String> get() = _eventLog.toList()
+
+    var totalBombsPlaced: Int = 0
+        private set
+    var totalBombsExploded: Int = 0
+        private set
+    var totalBoxesDestroyed: Int = 0
+        private set
+
+    fun syncImmediate(sim: BattleSimulation) {
+        boundSim = sim
+        seekFallbackUntilMs = if (sim.nowMs > 0L) sim.nowMs + sim.board.flameWindowMs else -1L
+        for (i in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[i]
+            prevPosX[i] = s.posX
+            prevPosY[i] = s.posY
+            currPosX[i] = s.posX
+            currPosY[i] = s.posY
+        }
+        _effects.clear()
+        _flames.clear()
+        _eventLog.clear()
+        totalBombsPlaced = 0
+        totalBombsExploded = 0
+        totalBoxesDestroyed = 0
+    }
+
+    fun allowSeekFlameFallback(nowMs: Long): Boolean = nowMs <= seekFallbackUntilMs
+
+    fun capturePreStep(sim: BattleSimulation) {
+        boundSim = sim
+        for (i in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[i]
+            prevPosX[i] = s.posX
+            prevPosY[i] = s.posY
+        }
+    }
+
+    fun capturePostStep(sim: BattleSimulation) {
+        for (i in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[i]
+            currPosX[i] = s.posX
+            currPosY[i] = s.posY
+            // 大幅瞬移（如重生/重置）直接吸附，避免拉丝
+            if (abs(currPosX[i] - prevPosX[i]) > SimConfig.CELL_PX * 2 ||
+                abs(currPosY[i] - prevPosY[i]) > SimConfig.CELL_PX * 2
+            ) {
+                prevPosX[i] = currPosX[i]
+                prevPosY[i] = currPosY[i]
+            }
+        }
+    }
+
+    fun interpPosX(slotId: Int, alpha: Float): Float {
+        val a = alpha.coerceIn(0f, 1f)
+        return prevPosX[slotId] + (currPosX[slotId] - prevPosX[slotId]) * a
+    }
+
+    fun interpPosY(slotId: Int, alpha: Float): Float {
+        val a = alpha.coerceIn(0f, 1f)
+        return prevPosY[slotId] + (currPosY[slotId] - prevPosY[slotId]) * a
+    }
+
+    fun updateEffects(dtMs: Float) {
+        if (dtMs <= 0f) return
+        if (_effects.isNotEmpty()) {
+            val it = _effects.iterator()
+            while (it.hasNext()) {
+                val fx = it.next()
+                fx.elapsedMs += dtMs
+                if (fx.isFinished) it.remove()
+            }
+        }
+        if (_flames.isNotEmpty()) {
+            val it = _flames.iterator()
+            while (it.hasNext()) {
+                val flame = it.next()
+                flame.elapsedMs += dtMs
+                if (flame.isFinished) it.remove()
+            }
+        }
+    }
+
+    fun findSlidingBoxOffset(row: Int, col: Int): Pair<Float, Float>? {
+        for (fx in _effects) {
+            if (fx is VisualEffect.BoxSlide && fx.toRow == row && fx.toCol == col) {
+                val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+                val ox = (fx.fromCol - fx.toCol) * SimConfig.CELL_PX * (1f - t)
+                val oy = (fx.fromRow - fx.toRow) * SimConfig.CELL_PX * (1f - t)
+                return ox to oy
+            }
+        }
+        return null
+    }
+
+    /** 返回 `(row, col)` 处道具爆出缩放动画进度 `[0f..1f]`；已完成或无动画时返回 `null`。 */
+    fun findItemPopProgress(row: Int, col: Int): Float? {
+        for (fx in _effects) {
+            if (fx is VisualEffect.ItemPopIn && fx.row == row && fx.col == col) {
+                return (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+            }
+        }
+        return null
+    }
+
+    private fun pushLog(msg: String) {
+        if (_eventLog.size >= MAX_LOG_LINES) {
+            _eventLog.removeFirst()
+        }
+        _eventLog.addLast(msg)
+    }
+
+    private fun slotTag(slotId: Int): String = if (slotId == 0) "P0" else "B$slotId"
+
+    override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
+        totalBombsPlaced++
+    }
+
+    override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+        totalBombsExploded++
+        val board = boundSim?.board ?: return
+        val effPower = power.coerceAtLeast(1)
+        val centerAction = (effPower.coerceIn(1, 15) - 1)
+        val centerLen = (9 + centerAction).coerceAtMost(18)
+        _flames += FlameCellAnim(
+            row = row,
+            col = col,
+            actionId = centerAction,
+            startFrame = 0,
+            frameCount = centerLen,
+        )
+        // 对齐 CA.exe sub_56371B：0=Left, 1=Up, 2=Right, 3=Down
+        for (dir in 0 until 4) {
+            val dr = FLAME_DIR_DR[dir]
+            val dc = FLAME_DIR_DC[dir]
+            for (step in 0 until effPower) {
+                val r = row + dr * (step + 1)
+                val c = col + dc * (step + 1)
+                if (!board.inBounds(r, c)) break
+                if (board.tileKindAt(r, c).blocksFlame) break
+                val rem = (effPower - step).coerceIn(1, 15)
+                val actionId = 15 * dir + rem + 14
+                _flames += FlameCellAnim(
+                    row = r,
+                    col = c,
+                    actionId = actionId,
+                    startFrame = -step,
+                    frameCount = FLAME_ARM_FRAME_COUNT,
+                )
+            }
+        }
+    }
+
+    override fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {
+        totalBoxesDestroyed++
+        _effects += VisualEffect.BoxBreak(row = row, col = col)
+        if (revealedItemSeq >= 0) {
+            _effects += VisualEffect.ItemPopIn(row = row, col = col, itemSeq = revealedItemSeq)
+        }
+    }
+
+    override fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+        _effects += VisualEffect.BoxSlide(fromRow = fromRow, fromCol = fromCol, toRow = toRow, toCol = toCol)
+        pushLog("${slotTag(slotId)} pushed box ($fromRow,$fromCol)->($toRow,$toCol)")
+    }
+
+    override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
+        val name = BattleAttrCatalog.itemSpec(itemType)?.name?.removePrefix("Item/") ?: "#$itemType"
+        pushLog("${slotTag(slotId)} picked $name")
+    }
+
+    override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
+        _effects += VisualEffect.RingPulse(
+            worldX = posX + 20f,
+            worldY = posY - 14f,
+            r = 0.25f,
+            g = 0.72f,
+            b = 1.0f,
+            maxRadius = 30f,
+        )
+        val by = if (attackerSlotId >= 0) " by ${slotTag(attackerSlotId)}" else ""
+        pushLog("${slotTag(slotId)} TRAPPED$by")
+    }
+
+    override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
+        _effects += VisualEffect.RingPulse(
+            worldX = posX + 20f,
+            worldY = posY - 14f,
+            r = 0.4f,
+            g = 1.0f,
+            b = 0.6f,
+            maxRadius = 28f,
+        )
+        pushLog("${slotTag(slotId)} rescued by ${slotTag(saverSlotId)}")
+    }
+
+    override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {
+        _effects += VisualEffect.RingPulse(
+            worldX = posX + 20f,
+            worldY = posY - 14f,
+            r = 1.0f,
+            g = 0.95f,
+            b = 0.35f,
+            maxRadius = 30f,
+        )
+        pushLog("${slotTag(slotId)} used NEEDLE")
+    }
+
+    override fun onActorDismounted(slotId: Int, posX: Int, posY: Int) {
+        _effects += VisualEffect.RingPulse(
+            worldX = posX + 20f,
+            worldY = posY - 14f,
+            r = 1.0f,
+            g = 0.65f,
+            b = 0.2f,
+            maxRadius = 28f,
+        )
+        pushLog("${slotTag(slotId)} dismounted")
+    }
+
+    override fun onActorThrewDart(
+        slotId: Int,
+        startX: Int,
+        startY: Int,
+        dirIndex: Int,
+        rangePx: Int,
+        targetBombId: Int,
+        delayMs: Int,
+    ) {
+        _effects += VisualEffect.DartShot(
+            startX = startX + 20f,
+            startY = startY - 14f,
+            dirIndex = dirIndex,
+            rangePx = rangePx,
+        )
+        pushLog("${slotTag(slotId)} threw DART")
+    }
+
+    override fun onActorDied(slotId: Int, killerSlotId: Int) {
+        _effects += VisualEffect.RingPulse(
+            worldX = currPosX[slotId] + 20f,
+            worldY = currPosY[slotId] - 14f,
+            r = 1.0f,
+            g = 0.25f,
+            b = 0.25f,
+            maxRadius = 34f,
+            durationMs = 480f,
+        )
+        val by = if (killerSlotId >= 0) " by ${slotTag(killerSlotId)}" else ""
+        pushLog("${slotTag(slotId)} ELIMINATED$by")
+    }
+
+    override fun onMatchFinished(outcome: SimMatchOutcome) {
+        val text = when (outcome) {
+            is SimMatchOutcome.TeamWin -> if (outcome.teamId == 0) "MATCH END: ME WIN!" else "MATCH END: BOT WIN"
+            SimMatchOutcome.Draw -> "MATCH END: DRAW"
+        }
+        pushLog(text)
+    }
+
+    companion object {
+        private const val MAX_LOG_LINES = 6
+        private const val FLAME_ARM_FRAME_COUNT = 19
+        const val ITEM_POP_IN_MS = 150f // 对齐 CA.exe CGOItem_Init: 5 tick × 30ms
+        private val FLAME_DIR_DR = intArrayOf(0, -1, 0, 1) // Left, Up, Right, Down
+        private val FLAME_DIR_DC = intArrayOf(-1, 0, 1, 0)
+    }
+}

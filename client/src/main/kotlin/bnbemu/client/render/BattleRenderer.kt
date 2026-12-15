@@ -1,0 +1,1099 @@
+package bnbemu.client.render
+
+import bnbemu.client.assets.SpriteFrame
+import bnbemu.client.assets.SpriteRepository
+import bnbemu.client.bridge.FlameCellAnim
+import bnbemu.client.bridge.PresentationBridge
+import bnbemu.client.bridge.VisualEffect
+import bnbemu.client.driver.BattleDriver
+import bnbemu.data.ActiveItemKind
+import bnbemu.data.TileKind
+import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.bot.BotMoveDirection
+import bnbemu.server.sim.SimBoard
+import bnbemu.server.sim.SimConfig
+import bnbemu.server.sim.SimMatchOutcome
+import com.badlogic.gdx.Gdx
+import com.badlogic.gdx.graphics.Color
+import com.badlogic.gdx.graphics.GL20
+import com.badlogic.gdx.graphics.OrthographicCamera
+import com.badlogic.gdx.graphics.Pixmap
+import com.badlogic.gdx.graphics.Texture
+import com.badlogic.gdx.graphics.g2d.BitmapFont
+import com.badlogic.gdx.graphics.g2d.SpriteBatch
+import com.badlogic.gdx.graphics.glutils.ShapeRenderer
+import com.badlogic.gdx.math.Rectangle
+import com.badlogic.gdx.utils.Disposable
+import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.sin
+
+data class RenderDebugOptions(
+    var showGrid: Boolean = false,
+    var showDangerMap: Boolean = false,
+    var showHitboxes: Boolean = false,
+    var useRealSprites: Boolean = true,
+)
+
+/**
+ * 2.5D Y-Sort 战斗渲染器（Y-Down 坐标系，与 CA.exe `(40*col, 40*row+39)` 零换算误差）。
+ *
+ * - 支持原版 `.bin` 精灵（[SpriteRepository.usesRealSprites] = true）与占位几何双模式实时切换（F4）；
+ * - Y-Sort 实体层按脚底 Y 统一排序，准确还原人物、箱子、多格建筑（如 `MastTileA`）与水泡的前后遮挡。
+ */
+class BattleRenderer : Disposable {
+
+    val worldWidth: Float = 800f
+    val worldHeight: Float = 600f
+
+    val boardX: Float = 20f
+    val boardY: Float = 40f
+    val cellPx: Float = SimConfig.CELL_PX.toFloat()
+
+    val timelineRect: Rectangle = Rectangle(20f, 576f, 600f, 14f)
+
+    private val shape = ShapeRenderer()
+    private val batch = SpriteBatch()
+    private val whitePixel: Texture = Pixmap(1, 1, Pixmap.Format.RGBA8888).let { pm ->
+        pm.setColor(Color.WHITE)
+        pm.fill()
+        Texture(pm).also { pm.dispose() }
+    }
+    private var boardFrameTex: Texture? = null
+    private var boardFrameW: Int = -1
+    private var boardFrameH: Int = -1
+
+    // yDown=true 翻转 BitmapFont，使其在 Y-Down OrthographicCamera 下正向绘制
+    private val font = BitmapFont(true).apply {
+        data.setScale(0.95f)
+    }
+    private val smallFont = BitmapFont(true).apply {
+        data.setScale(0.78f)
+    }
+
+    /**
+     * 对齐原版 `CA.exe CPlayMap` 逐行分桶渲染顺序：
+     * 先按 40px 网格行 [sortRow] 从上到下分桶；同行内按固定层级 [layer]
+     *（0=方块 -> 1=道具 -> 2=水泡 -> 3=角色）绘制；同行同层内再按像素 [sortY] 与 [tieBreaker] 细排。
+     */
+    private data class SortItem(
+        val sortRow: Int,
+        val layer: Int,
+        val sortY: Float,
+        val tieBreaker: Int,
+        val draw: () -> Unit,
+    )
+
+    private val sortComparator =
+        compareBy<SortItem> { it.sortRow }
+            .thenBy { it.layer }
+            .thenBy { it.sortY }
+            .thenBy { it.tieBreaker }
+
+    private val sortQueue = ArrayList<SortItem>(256)
+    private var flameCellScratch = arrayOfNulls<FlameCellAnim>(0)
+
+    private fun sortRowOf(worldY: Float): Int = floor((worldY - boardY) / cellPx).toInt()
+
+    fun render(
+        camera: OrthographicCamera,
+        driver: BattleDriver,
+        bridge: PresentationBridge,
+        sprites: SpriteRepository,
+        alpha: Float,
+        paused: Boolean,
+        playbackSpeed: Float,
+        debug: RenderDebugOptions,
+        animTimeSec: Float,
+    ) {
+        val sim = driver.sim
+        val tpl = driver.mapTemplate
+        val board = sim.board
+        val useSprites = sprites.usesRealSprites && debug.useRealSprites
+
+        // 对齐原版 Game/CAStage.bin 窗口底色 RGB(10, 96, 183)
+        Gdx.gl.glClearColor(10f / 255f, 96f / 255f, 183f / 255f, 1f)
+        Gdx.gl.glClear(GL20.GL_COLOR_BUFFER_BIT)
+        Gdx.gl.glEnable(GL20.GL_BLEND)
+        Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA)
+
+        shape.projectionMatrix = camera.combined
+        batch.projectionMatrix = camera.combined
+
+        // ====================================================================
+        // Layer 0: 原版风格圆角斜切地图边框 + 顶部状态信息（位于角色与地图之下，确保最上行角色头部超出边框时不被裁切或遮挡）
+        // ====================================================================
+        val boardW = (sim.width * cellPx).toInt()
+        val boardH = (sim.height * cellPx).toInt()
+        val frameTex = ensureBoardFrameTexture(boardW, boardH)
+        batch.begin()
+        batch.setColor(Color.WHITE)
+        batch.draw(
+            frameTex,
+            boardX - FRAME_PAD,
+            boardY - FRAME_PAD,
+            (boardW + FRAME_PAD * 2).toFloat(),
+            (boardH + FRAME_PAD * 2).toFloat(),
+        )
+        // 顶部状态文字直接绘制在蓝色背景层上（先于实体绘制，不会盖住最上行角色的头顶）
+        val stateTag = if (paused) "PAUSED" else "PLAY ${formatSpeed(playbackSpeed)}"
+        val gfxTag = if (useSprites) "BIN" else "GEO"
+        val sec = sim.elapsedMs / 1000.0
+        val headerText =
+            "${driver.modeLabel} | tick ${driver.currentTick}/${driver.totalTicks ?: "-"} (${String.format("%.1fs", sec)}) | $stateTag [$gfxTag]"
+        font.setColor(0f, 0.14f, 0.34f, 0.85f)
+        font.draw(batch, headerText, 15f, 10f)
+        font.setColor(Color.WHITE)
+        font.draw(batch, headerText, 14f, 9f)
+        batch.end()
+
+        // ====================================================================
+        // Layer 0b: 地板层 + 固定地刺
+        // ====================================================================
+        if (!useSprites) {
+            shape.begin(ShapeRenderer.ShapeType.Filled)
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val initTile = tpl.initialTileAt(r, c)
+                    val x = boardX + c * cellPx
+                    val y = boardY + r * cellPx
+                    shape.color = sprites.groundColor(initTile.groundTileId, r, c)
+                    shape.rect(x, y, cellPx, cellPx)
+                    if (board.isPinTileAt(r, c)) {
+                        shape.setColor(0.75f, 0.22f, 0.22f, 0.9f)
+                        shape.triangle(x + 12f, y + 28f, x + 20f, y + 10f, x + 28f, y + 28f)
+                    }
+                }
+            }
+            shape.end()
+        }
+
+        if (useSprites) {
+            batch.begin()
+            batch.setColor(Color.WHITE)
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val initTile = tpl.initialTileAt(r, c)
+                    val frame = sprites.groundFrame(initTile.groundTileId, animTimeSec)
+                    if (frame != null) {
+                        val anchorX = boardX + c * cellPx
+                        val anchorY = boardY + r * cellPx + (cellPx - 1f)
+                        drawSpriteFrame(frame, anchorX, anchorY)
+                    } else {
+                        batch.color = sprites.groundColor(initTile.groundTileId, r, c)
+                        batch.draw(whitePixel, boardX + c * cellPx, boardY + r * cellPx, cellPx, cellPx)
+                        batch.setColor(Color.WHITE)
+                    }
+                }
+            }
+            batch.end()
+        }
+
+        // ====================================================================
+        // Layer 1: 方块左/底半透明阴影 + 可选 Debug 危险热力图 / 网格
+        // ====================================================================
+        val blockShadow = if (useSprites) sprites.blockShadowFrame() else null
+        val actorShadow = if (useSprites) sprites.actorShadowFrame() else null
+
+        if (useSprites && blockShadow != null) {
+            batch.begin()
+            batch.setColor(Color.WHITE)
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val kind = board.tileKindAt(r, c)
+                    if (kind == TileKind.EMPTY || kind == TileKind.BARBED_WIRE) continue
+                    val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
+                    val ox = slideOffset?.first ?: 0f
+                    val oy = slideOffset?.second ?: 0f
+                    val anchorX = boardX + c * cellPx + ox
+                    val anchorY = boardY + r * cellPx + (cellPx - 1f) + oy
+                    drawSpriteFrame(blockShadow, anchorX, anchorY)
+                }
+            }
+            batch.end()
+        }
+
+        if (debug.showDangerMap || !useSprites || actorShadow == null) {
+            Gdx.gl.glEnable(GL20.GL_BLEND)
+            Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA)
+            shape.begin(ShapeRenderer.ShapeType.Filled)
+            if (!useSprites || blockShadow == null) {
+                for (r in 0 until sim.height) {
+                    for (c in 0 until sim.width) {
+                        val kind = board.tileKindAt(r, c)
+                        if (kind == TileKind.EMPTY || kind == TileKind.BARBED_WIRE) continue
+                        val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
+                        val x = boardX + c * cellPx + (slideOffset?.first ?: 0f)
+                        val y = boardY + r * cellPx + (slideOffset?.second ?: 0f)
+                        shape.setColor(0f, 0f, 0f, 0.18f)
+                        shape.rect(x - 5f, y + 3f, 5f, cellPx + 2f)
+                        shape.rect(x, y + cellPx, cellPx, 5f)
+                    }
+                }
+            }
+            if (debug.showDangerMap) {
+                val danger = sim.ensureDangerMapComputed()
+                for (r in 0 until sim.height) {
+                    for (c in 0 until sim.width) {
+                        val d = danger[r * sim.width + c]
+                        if (d != SimBoard.DANGER_SAFE) {
+                            val urgency = 1f - (d.coerceIn(0, 2800) / 2800f)
+                            shape.setColor(1f, 0.25f + (1f - urgency) * 0.65f, 0.1f, 0.22f + urgency * 0.40f)
+                            shape.rect(boardX + c * cellPx + 1f, boardY + r * cellPx + 1f, cellPx - 2f, cellPx - 2f)
+                        }
+                    }
+                }
+            }
+            if (!useSprites || actorShadow == null) {
+                for (i in 0 until board.activeItemCount) {
+                    val cell = board.activeItemCellAt(i)
+                    val r = board.rowOf(cell)
+                    val c = board.colOf(cell)
+                    if (bridge.findItemPopProgress(r, c) != null) continue
+                    val cx = boardX + c * cellPx + cellPx * 0.5f
+                    val cy = boardY + r * cellPx + cellPx - 15f
+                    val expanded = itemBobOffsetPx(animTimeSec, cell) > 0f
+                    val w = if (expanded) 18f else 14f
+                    val h = if (expanded) 9f else 7f
+                    shape.setColor(0f, 0f, 0f, 0.32f)
+                    shape.ellipse(cx - w * 0.5f, cy - h * 0.5f, w, h)
+                }
+                for (i in 0 until sim.activeBombCount) {
+                    val b = sim.activeBombAt(i)
+                    if (!b.active) continue
+                    val cx = boardX + b.gridCol * cellPx + cellPx * 0.5f
+                    val cy = boardY + b.gridRow * cellPx + cellPx * 0.80f
+                    shape.setColor(0f, 0f, 0f, 0.30f)
+                    shape.ellipse(cx - 14f, cy - 6f, 28f, 12f)
+                }
+                for (slotId in 0 until MAX_SESSION_SLOTS) {
+                    val s = sim.slots[slotId]
+                    if (!s.hasSeat || !s.isAlive) continue
+                    val cx = boardX + bridge.interpPosX(slotId, alpha) + 20f
+                    val cy = boardY + bridge.interpPosY(slotId, alpha) - 4f
+                    shape.setColor(0f, 0f, 0f, 0.36f)
+                    shape.ellipse(cx - 14f, cy - 6f, 28f, 12f)
+                }
+            }
+            shape.end()
+        }
+
+        if (debug.showGrid) {
+            Gdx.gl.glEnable(GL20.GL_BLEND)
+            Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA)
+            shape.begin(ShapeRenderer.ShapeType.Line)
+            shape.setColor(1f, 1f, 1f, 0.20f)
+            for (c in 0..sim.width) {
+                val x = boardX + c * cellPx
+                shape.line(x, boardY, x, boardY + sim.height * cellPx)
+            }
+            for (r in 0..sim.height) {
+                val y = boardY + r * cellPx
+                shape.line(boardX, y, boardX + sim.width * cellPx, y)
+            }
+            shape.end()
+        }
+
+        // ====================================================================
+        // Layer 2: 水柱层（始终位于角色与实体之下）+ Y-Sort 实体层（墙/箱/草丛/铁丝网 + 地面道具 + 水泡 + 角色）
+        // ====================================================================
+        sortQueue.clear()
+
+        if (useSprites) {
+            enqueueSpriteEntities(driver, bridge, sprites, alpha, animTimeSec)
+            sortQueue.sortWith(sortComparator)
+            batch.begin()
+            // Layer 2a: 原版定向水柱火焰精灵（对齐 CGOFlame sub_46CF29，绘制在实体与角色之下）
+            val totalCells = sim.width * sim.height
+            if (flameCellScratch.size != totalCells) {
+                flameCellScratch = arrayOfNulls(totalCells)
+            } else {
+                flameCellScratch.fill(null)
+            }
+            for (anim in bridge.activeFlames) {
+                val frameIdx = anim.currentFrame
+                if (frameIdx < 0 || frameIdx >= anim.frameCount) continue
+                if (anim.row !in 0 until sim.height || anim.col !in 0 until sim.width) continue
+                flameCellScratch[anim.row * sim.width + anim.col] = anim
+            }
+            batch.setColor(Color.WHITE)
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val anim = flameCellScratch[r * sim.width + c]
+                    val anchorX = boardX + c * cellPx
+                    val anchorY = boardY + r * cellPx + (cellPx - 1f)
+                    if (anim != null) {
+                        val flame = sprites.flameActionFrame(anim.actionId, anim.currentFrame)
+                        if (flame != null) {
+                            batch.setColor(Color.WHITE)
+                            drawSpriteFrame(flame, anchorX, anchorY)
+                            continue
+                        }
+                    }
+                    // 兜底：仅在进度条直接 Seek 到爆炸中途时显示非旋转中心水花，避免正常播完尾帧闪回中心贴图
+                    if (!bridge.allowSeekFlameFallback(sim.nowMs)) continue
+                    val rem = board.flameRemainingMsAt(r, c, sim.nowMs)
+                    if (rem <= 0) continue
+                    val ratio = (rem.toFloat() / board.flameWindowMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
+                    val flame = sprites.flameFrame(ratio)
+                    if (flame != null) {
+                        batch.setColor(Color.WHITE)
+                        drawSpriteFrame(flame, anchorX, anchorY)
+                    } else {
+                        batch.setColor(0.22f, 0.78f, 1.0f, 0.75f * ratio)
+                        batch.draw(whitePixel, boardX + c * cellPx + 2f, boardY + r * cellPx + 2f, cellPx - 4f, cellPx - 4f)
+                    }
+                }
+            }
+            // Layer 2a.5: 道具/水泡/角色脚底半透明阴影（Shadow/Shadow.bin Frame 7/8、4/5/6、0，位于水柱之上、实体之下）
+            for (i in 0 until board.activeItemCount) {
+                val cell = board.activeItemCellAt(i)
+                val r = board.rowOf(cell)
+                val c = board.colOf(cell)
+                // 对齐 CA.exe CGOItem::RenderShadow (sub_47192D)：道具爆出缩放期间不绘制阴影
+                if (bridge.findItemPopProgress(r, c) != null) continue
+                val bobY = itemBobOffsetPx(animTimeSec, cell)
+                val itemShadow = sprites.itemShadowFrame(expanded = bobY > 0f) ?: continue
+                val anchorX = boardX + c * cellPx
+                val anchorY = boardY + r * cellPx + (cellPx - 1f)
+                batch.setColor(Color.WHITE)
+                drawSpriteFrame(itemShadow, anchorX, anchorY)
+            }
+            for (i in 0 until sim.activeBombCount) {
+                val b = sim.activeBombAt(i)
+                if (!b.active) continue
+                val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
+                val bombShadow = sprites.bombShadowFrame(bombFrameIdx) ?: actorShadow ?: continue
+                val anchorX = boardX + b.gridCol * cellPx
+                val anchorY = boardY + b.gridRow * cellPx + (cellPx - 1f)
+                batch.setColor(Color.WHITE)
+                drawSpriteFrame(bombShadow, anchorX, anchorY)
+            }
+            if (actorShadow != null) {
+                batch.setColor(Color.WHITE)
+                for (slotId in 0 until MAX_SESSION_SLOTS) {
+                    val s = sim.slots[slotId]
+                    if (!s.hasSeat || !s.isAlive) continue
+                    val px = boardX + bridge.interpPosX(slotId, alpha)
+                    val py = boardY + bridge.interpPosY(slotId, alpha)
+                    drawSpriteFrame(actorShadow, px, py)
+                }
+            }
+            // Layer 2b: Y-Sort 实体层（角色/建筑/箱子/道具/水泡均在水柱之上）
+            batch.setColor(Color.WHITE)
+            for (item in sortQueue) {
+                item.draw()
+            }
+            batch.setColor(Color.WHITE)
+            batch.end()
+        } else {
+            enqueuePlaceholderEntities(driver, bridge, sprites, alpha, animTimeSec)
+            sortQueue.sortWith(sortComparator)
+            shape.begin(ShapeRenderer.ShapeType.Filled)
+            // Layer 2a: 占位火焰（绘制在角色与实体之下）
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val rem = board.flameRemainingMsAt(r, c, sim.nowMs)
+                    if (rem <= 0) continue
+                    val ratio = (rem.toFloat() / board.flameWindowMs.coerceAtLeast(1L)).coerceIn(0.15f, 1f)
+                    val x = boardX + c * cellPx
+                    val y = boardY + r * cellPx
+                    shape.setColor(0.22f, 0.78f, 1.0f, 0.78f * ratio)
+                    shape.rect(x + 2f, y + 2f, cellPx - 4f, cellPx - 4f)
+                    shape.setColor(0.82f, 0.96f, 1.0f, 0.90f * ratio)
+                    val inset = 8f + (1f - ratio) * 6f
+                    shape.rect(x + inset, y + inset, cellPx - inset * 2f, cellPx - inset * 2f)
+                }
+            }
+            // Layer 2b: Y-Sort 实体层
+            for (item in sortQueue) {
+                item.draw()
+            }
+            shape.end()
+        }
+
+        // ====================================================================
+        // Layer 3b: 瞬态特效 + 可选 Debug Hitbox
+        // ====================================================================
+        Gdx.gl.glEnable(GL20.GL_BLEND)
+        Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA)
+        shape.begin(ShapeRenderer.ShapeType.Filled)
+        for (fx in bridge.effects) {
+            if (fx is VisualEffect.BoxBreak) {
+                val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+                val cx = boardX + fx.col * cellPx + cellPx * 0.5f
+                val cy = boardY + fx.row * cellPx + cellPx * 0.5f
+                val spread = 6f + t * 14f
+                val size = (8f * (1f - t)).coerceAtLeast(2f)
+                shape.setColor(0.84f, 0.58f, 0.30f, 1f - t)
+                shape.rect(cx - spread, cy - spread, size, size)
+                shape.rect(cx + spread - size, cy - spread, size, size)
+                shape.rect(cx - spread, cy + spread - size, size, size)
+                shape.rect(cx + spread - size, cy + spread - size, size, size)
+            }
+        }
+        shape.end()
+
+        shape.begin(ShapeRenderer.ShapeType.Line)
+        for (fx in bridge.effects) {
+            when (fx) {
+                is VisualEffect.RingPulse -> {
+                    val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+                    shape.setColor(fx.r, fx.g, fx.b, 1f - t)
+                    shape.circle(boardX + fx.worldX, boardY + fx.worldY, 6f + fx.maxRadius * t)
+                }
+                is VisualEffect.DartShot -> {
+                    val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+                    val dx = when (fx.dirIndex) { 0 -> -1f; 2 -> 1f; else -> 0f }
+                    val dy = when (fx.dirIndex) { 1 -> -1f; 3 -> 1f; else -> 0f }
+                    val sx = boardX + fx.startX
+                    val sy = boardY + fx.startY
+                    val ex = sx + dx * fx.rangePx * t
+                    val ey = sy + dy * fx.rangePx * t
+                    shape.setColor(1f, 0.95f, 0.3f, 1f - t * 0.5f)
+                    shape.line(sx, sy, ex, ey)
+                }
+                else -> Unit
+            }
+        }
+
+        if (debug.showHitboxes) {
+            for (slotId in 0 until MAX_SESSION_SLOTS) {
+                val s = sim.slots[slotId]
+                if (!s.hasSeat || !s.isAlive) continue
+                val hx = boardX + s.posX + SimConfig.FLAME_HITBOX_OFFSET_X
+                val hy = boardY + s.posY + SimConfig.FLAME_HITBOX_OFFSET_Y
+                shape.setColor(0.2f, 1f, 0.3f, 0.9f)
+                shape.rect(hx, hy, SimConfig.FLAME_HITBOX_WIDTH.toFloat(), SimConfig.FLAME_HITBOX_HEIGHT.toFloat())
+            }
+        }
+        shape.end()
+
+        // 棋盘文字叠加（网格坐标、箱子多击耐久、占位模式道具标签、角色编号）
+        batch.begin()
+        if (debug.showGrid) {
+            smallFont.setColor(1f, 1f, 1f, 0.55f)
+            for (c in 0 until sim.width) {
+                smallFont.draw(batch, "$c", boardX + c * cellPx + 14f, boardY + 2f)
+            }
+            for (r in 0 until sim.height) {
+                smallFont.draw(batch, "$r", boardX + 2f, boardY + r * cellPx + 14f)
+            }
+        }
+        for (r in 0 until sim.height) {
+            for (c in 0 until sim.width) {
+                val hp = board.tileHpAt(r, c)
+                if (hp > 1 && board.tileKindAt(r, c).destructible) {
+                    smallFont.setColor(1f, 0.95f, 0.6f, 1f)
+                    smallFont.draw(batch, "$hp", boardX + c * cellPx + 16f, boardY + r * cellPx + 12f)
+                }
+            }
+        }
+        if (!useSprites) {
+            for (i in 0 until board.activeItemCount) {
+                val cell = board.activeItemCellAt(i)
+                val r = board.rowOf(cell)
+                val c = board.colOf(cell)
+                val label = sprites.itemShortLabel(board.activeItemTypeAt(i))
+                smallFont.setColor(Color.WHITE)
+                smallFont.draw(batch, label, boardX + c * cellPx + 14f, boardY + r * cellPx + 14f)
+            }
+        }
+        for (slotId in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[slotId]
+            if (!s.hasSeat || !s.isAlive) continue
+            val lx = boardX + bridge.interpPosX(slotId, alpha) + 10f
+            val ly = boardY + bridge.interpPosY(slotId, alpha) - (if (useSprites) 58f else 42f)
+            smallFont.setColor(sprites.slotColor(slotId))
+            smallFont.draw(batch, if (slotId == 0) "P0" else "B$slotId", lx, ly)
+        }
+        batch.end()
+
+        // ====================================================================
+        // Layer 4: HUD
+        // ====================================================================
+        renderHud(driver, bridge, sprites)
+    }
+
+    private fun enqueueSpriteEntities(
+        driver: BattleDriver,
+        bridge: PresentationBridge,
+        sprites: SpriteRepository,
+        alpha: Float,
+        animTimeSec: Float,
+    ) {
+        val sim = driver.sim
+        val tpl = driver.mapTemplate
+        val board = sim.board
+
+        // 方块层（多格建筑只在左下锚点格绘制一次，避免重复叠画）
+        for (r in 0 until sim.height) {
+            for (c in 0 until sim.width) {
+                val kind = board.tileKindAt(r, c)
+                if (kind == TileKind.EMPTY) continue
+                val initTile = tpl.initialTileAt(r, c)
+                if (kind == TileKind.WALL && !initTile.isBlockAnchor) continue
+                val blockId = board.blockTileIdAt(r, c)
+                val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
+                val ox = slideOffset?.first ?: 0f
+                val oy = slideOffset?.second ?: 0f
+                val anchorX = boardX + c * cellPx + ox
+                val anchorY = boardY + r * cellPx + (cellPx - 1f) + oy
+                val frame = sprites.blockFrame(blockId, animTimeSec)
+                val hp = board.tileHpAt(r, c)
+                sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 0, sortY = anchorY, tieBreaker = c) {
+                    if (frame != null) {
+                        batch.setColor(Color.WHITE)
+                        drawSpriteFrame(frame, anchorX, anchorY)
+                    } else {
+                        batch.color = if (kind == TileKind.WALL) sprites.wallColor(blockId) else sprites.boxColor(blockId, hp)
+                        batch.draw(whitePixel, anchorX + 2f, anchorY - cellPx + 3f, cellPx - 4f, cellPx - 4f)
+                        batch.setColor(Color.WHITE)
+                    }
+                }
+            }
+        }
+
+        // 地面道具（爆出前 5 tick 从极小缩放到正常大小，之后按原版 60 tick ±3px 周期浮动）
+        for (i in 0 until board.activeItemCount) {
+            val cell = board.activeItemCellAt(i)
+            val r = board.rowOf(cell)
+            val c = board.colOf(cell)
+            val itemType = board.activeItemTypeAt(i)
+            val anchorX = boardX + c * cellPx
+            val anchorY = boardY + r * cellPx + (cellPx - 1f)
+            val popT = bridge.findItemPopProgress(r, c)
+            val bob = if (popT != null) 0f else itemBobOffsetPx(animTimeSec, cell)
+            val frame = sprites.itemFrame(itemType, animTimeSec)
+            sortQueue += SortItem(sortRow = r, layer = 1, sortY = anchorY, tieBreaker = c) {
+                if (frame != null) {
+                    batch.setColor(Color.WHITE)
+                    if (popT != null) {
+                        val scale = 0.08f + 0.92f * popT
+                        val drawX = anchorX - frame.pivotX
+                        val drawY = anchorY - frame.pivotY
+                        val centerX = drawX + frame.width * 0.5f
+                        val targetCenterY = drawY + frame.height * 0.5f
+                        val startCenterY = anchorY - cellPx * 0.5f
+                        val centerY = startCenterY + (targetCenterY - startCenterY) * popT
+                        val w = frame.width * scale
+                        val h = frame.height * scale
+                        batch.draw(frame.region, centerX - w * 0.5f, centerY - h * 0.5f, w, h)
+                    } else {
+                        drawSpriteFrame(frame, anchorX, anchorY + bob)
+                    }
+                } else {
+                    val scale = if (popT != null) (0.08f + 0.92f * popT) else 1f
+                    val s = 20f * scale
+                    batch.color = sprites.itemColor(itemType)
+                    batch.draw(whitePixel, anchorX + 20f - s * 0.5f, anchorY - 18f - s * 0.5f + bob, s, s)
+                    batch.setColor(Color.WHITE)
+                }
+            }
+        }
+
+        // 活跃水泡
+        for (i in 0 until sim.activeBombCount) {
+            val b = sim.activeBombAt(i)
+            if (!b.active) continue
+            val anchorX = boardX + b.gridCol * cellPx
+            val anchorY = boardY + b.gridRow * cellPx + (cellPx - 1f)
+            val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
+            val frame = sprites.bombFrameAt(bombFrameIdx) ?: sprites.bombFrame(animTimeSec + b.id * 0.18f)
+            sortQueue += SortItem(sortRow = b.gridRow, layer = 2, sortY = anchorY, tieBreaker = b.id) {
+                if (frame != null) {
+                    batch.setColor(Color.WHITE)
+                    drawSpriteFrame(frame, anchorX, anchorY)
+                } else {
+                    batch.setColor(0.2f, 0.65f, 1f, 0.95f)
+                    batch.draw(whitePixel, anchorX + 6f, anchorY - 34f, 28f, 28f)
+                    batch.setColor(Color.WHITE)
+                }
+            }
+        }
+
+        // 角色（LayerStatic + 换色 LayerAdjust + 受困 Bubble00）
+        for (slotId in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[slotId]
+            if (!s.hasSeat || !s.isAlive) continue
+            val px = boardX + bridge.interpPosX(slotId, alpha)
+            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val jumping = s.isSpringJumping(sim.nowMs)
+            val jumpLift = if (jumping) 16f else 0f
+            val isMoving = BotMoveDirection.isWalkAction(s.action) && s.action >= BotMoveDirection.WALK_MOVE_BASE ||
+                BotMoveDirection.isRideAction(s.action) && s.action < BotMoveDirection.RIDE_IDLE_BASE
+            val invuln = s.isRescueInvulnActive(sim.nowMs) || sim.nowMs < s.dismountInvulnUntilMs
+            val blinkAlpha = if (invuln && ((animTimeSec * 16f).toInt() and 1) == 0) 0.45f else 1f
+            val layers = sprites.actorFrames(
+                slotId = slotId,
+                bomberId = s.bomberId,
+                dir = s.lastMoveDir,
+                isMoving = isMoving,
+                isRiding = s.isRiding,
+                animTimeSec = animTimeSec,
+            )
+            val bubble = if (s.isTrapped) sprites.bubbleFrame(animTimeSec + slotId * 0.2f) else null
+
+            sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
+                batch.setColor(1f, 1f, 1f, blinkAlpha)
+                if (layers != null) {
+                    layers.first?.let { drawSpriteFrame(it, px, py - jumpLift) }
+                    layers.second?.let { drawSpriteFrame(it, px, py - jumpLift) }
+                } else {
+                    val c = sprites.slotColor(slotId)
+                    batch.setColor(c.r, c.g, c.b, blinkAlpha)
+                    batch.draw(whitePixel, px + 8f, py - 36f - jumpLift, 24f, 34f)
+                }
+                if (bubble != null) {
+                    batch.setColor(1f, 1f, 1f, 0.85f)
+                    drawSpriteFrame(bubble, px, py - jumpLift)
+                }
+                batch.setColor(Color.WHITE)
+            }
+        }
+    }
+
+    private fun bombFrameIndexFor(bombId: Int, animTimeSec: Float): Int =
+        ((animTimeSec * BOMB_ANIM_FPS).toInt() + bombId) and 3
+
+    /**
+     * 对齐原版 `CGOItem`（`CA.exe sub_4716D3 / sub_47192D`）：
+     * 60 tick（1.8s）周期、每 5 tick 步进 1px，在 `[-3, +3]` 间做三角波上下浮动。
+     */
+    private fun itemBobOffsetPx(animTimeSec: Float, cell: Int): Float {
+        val tick = ((animTimeSec * (1000f / SimConfig.CLIENT_TICK_MS)).toInt() + cell * 7)
+        val phase = ((tick % 60 + 60) % 60) / 5 // 0..11
+        return (if (phase > 5) 9 - phase else phase - 3).toFloat()
+    }
+
+    private fun drawSpriteFrame(frame: SpriteFrame, anchorX: Float, anchorY: Float) {
+        batch.draw(
+            frame.region,
+            anchorX - frame.pivotX,
+            anchorY - frame.pivotY,
+            frame.width.toFloat(),
+            frame.height.toFloat(),
+        )
+    }
+
+    private fun enqueuePlaceholderEntities(
+        driver: BattleDriver,
+        bridge: PresentationBridge,
+        sprites: SpriteRepository,
+        alpha: Float,
+        animTimeSec: Float,
+    ) {
+        val sim = driver.sim
+        val board = sim.board
+
+        for (r in 0 until sim.height) {
+            for (c in 0 until sim.width) {
+                val kind = board.tileKindAt(r, c)
+                if (kind == TileKind.EMPTY) continue
+                val blockId = board.blockTileIdAt(r, c)
+                val hp = board.tileHpAt(r, c)
+                val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
+                val ox = slideOffset?.first ?: 0f
+                val oy = slideOffset?.second ?: 0f
+                val baseX = boardX + c * cellPx + ox
+                val baseY = boardY + r * cellPx + oy
+                val anchorY = baseY + (cellPx - 1f)
+                sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 0, sortY = anchorY, tieBreaker = c) {
+                    drawPlaceholderTileBlock(sprites, kind, blockId, hp, baseX, baseY)
+                }
+            }
+        }
+
+        for (i in 0 until board.activeItemCount) {
+            val cell = board.activeItemCellAt(i)
+            val r = board.rowOf(cell)
+            val c = board.colOf(cell)
+            val itemType = board.activeItemTypeAt(i)
+            val cx = boardX + c * cellPx + cellPx * 0.5f
+            val cy = boardY + r * cellPx + cellPx * 0.52f
+            val popT = bridge.findItemPopProgress(r, c)
+            val scale = if (popT != null) (0.08f + 0.92f * popT) else 1f
+            val bob = if (popT != null) 0f else itemBobOffsetPx(animTimeSec, cell)
+            sortQueue += SortItem(sortRow = r, layer = 1, sortY = boardY + (r + 1) * cellPx - 1f, tieBreaker = c) {
+                drawPlaceholderItem(sprites, cx, cy + bob, itemType, scale)
+            }
+        }
+
+        for (i in 0 until sim.activeBombCount) {
+            val b = sim.activeBombAt(i)
+            if (!b.active) continue
+            val cx = boardX + b.gridCol * cellPx + cellPx * 0.5f
+            val cy = boardY + b.gridRow * cellPx + cellPx * 0.50f
+            val remainMs = (b.expireAtMs - sim.nowMs).coerceAtLeast(0L)
+            val urgency = 1f - (remainMs.coerceAtMost(2800L) / 2800f)
+            val pulse = 1f + sin(animTimeSec * (7f + urgency * 14f) + b.id) * (0.06f + urgency * 0.08f)
+            sortQueue += SortItem(sortRow = b.gridRow, layer = 2, sortY = boardY + (b.gridRow + 1) * cellPx - 1f, tieBreaker = b.id) {
+                drawPlaceholderBomb(sprites, cx, cy, pulse, b.ownerSlotId, urgency)
+            }
+        }
+
+        for (slotId in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[slotId]
+            if (!s.hasSeat || !s.isAlive) continue
+            val px = boardX + bridge.interpPosX(slotId, alpha)
+            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val jumping = s.isSpringJumping(sim.nowMs)
+            val jumpLift = if (jumping) 16f else 0f
+            sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
+                drawPlaceholderActor(
+                    sprites = sprites,
+                    slotId = slotId,
+                    footX = px + 20f,
+                    footY = py - jumpLift,
+                    dir = s.lastMoveDir,
+                    isTrapped = s.isTrapped,
+                    isRiding = s.isRiding,
+                    hasShield = s.isShieldActive(sim.nowMs),
+                    invuln = s.isRescueInvulnActive(sim.nowMs) || sim.nowMs < s.dismountInvulnUntilMs,
+                    animTimeSec = animTimeSec,
+                )
+            }
+        }
+    }
+
+    private fun drawPlaceholderTileBlock(
+        sprites: SpriteRepository,
+        kind: TileKind,
+        blockId: Int,
+        hp: Int,
+        x: Float,
+        y: Float,
+    ) {
+        when (kind) {
+            TileKind.WALL -> {
+                val base = sprites.wallColor(blockId)
+                shape.setColor(base.r * 0.72f, base.g * 0.72f, base.b * 0.72f, 1f)
+                shape.rect(x + 1f, y + 1f, cellPx - 2f, cellPx - 2f)
+                shape.setColor(base.r * 1.15f, base.g * 1.15f, base.b * 1.15f, 1f)
+                shape.rect(x + 2f, y - 5f, cellPx - 4f, cellPx - 8f)
+            }
+            TileKind.BOX -> {
+                val base = sprites.boxColor(blockId, hp)
+                shape.setColor(base.r * 0.68f, base.g * 0.68f, base.b * 0.68f, 1f)
+                shape.rect(x + 2f, y + 2f, cellPx - 4f, cellPx - 4f)
+                shape.setColor(base)
+                shape.rect(x + 3f, y - 2f, cellPx - 6f, cellPx - 10f)
+                shape.setColor(base.r * 1.18f, base.g * 1.18f, base.b * 1.18f, 1f)
+                shape.rect(x + 6f, y + 2f, cellPx - 12f, 4f)
+            }
+            TileKind.MOVABLE_BOX -> {
+                shape.setColor(0.54f, 0.36f, 0.16f, 1f)
+                shape.rect(x + 2f, y + 2f, cellPx - 4f, cellPx - 4f)
+                shape.setColor(0.86f, 0.62f, 0.28f, 1f)
+                shape.rect(x + 4f, y - 2f, cellPx - 8f, cellPx - 10f)
+                shape.setColor(0.98f, 0.88f, 0.56f, 1f)
+                shape.rect(x + 12f, y + 8f, 16f, 12f)
+            }
+            TileKind.PASSABLE_HIDE -> {
+                shape.setColor(0.18f, 0.58f, 0.28f, 0.76f)
+                shape.circle(x + 20f, y + 16f, 16f)
+                shape.setColor(0.28f, 0.72f, 0.36f, 0.72f)
+                shape.circle(x + 14f, y + 12f, 10f)
+                shape.circle(x + 26f, y + 12f, 10f)
+            }
+            TileKind.BARBED_WIRE -> {
+                shape.setColor(0.45f, 0.48f, 0.52f, 0.85f)
+                shape.rect(x + 4f, y + 16f, cellPx - 8f, 8f)
+                shape.setColor(0.75f, 0.78f, 0.82f, 0.95f)
+                shape.rect(x + 8f, y + 12f, 4f, 16f)
+                shape.rect(x + 28f, y + 12f, 4f, 16f)
+            }
+            TileKind.EMPTY -> Unit
+        }
+    }
+
+    private fun drawPlaceholderItem(sprites: SpriteRepository, cx: Float, cy: Float, itemType: Int, scale: Float = 1f) {
+        val c = sprites.itemColor(itemType)
+        shape.setColor(0.08f, 0.08f, 0.10f, 0.75f)
+        shape.circle(cx, cy, 13f * scale)
+        shape.setColor(c)
+        shape.circle(cx, cy, 11f * scale)
+        shape.setColor(1f, 1f, 1f, 0.35f)
+        shape.circle(cx - 3f * scale, cy - 3f * scale, 3.5f * scale)
+    }
+
+    private fun drawPlaceholderBomb(
+        sprites: SpriteRepository,
+        cx: Float,
+        cy: Float,
+        pulse: Float,
+        ownerSlotId: Int,
+        urgency: Float,
+    ) {
+        val radius = 14f * pulse
+        val ownerColor = sprites.slotColor(ownerSlotId)
+        shape.setColor(0.08f, 0.24f, 0.55f, 0.95f)
+        shape.circle(cx, cy, radius + 1.5f)
+        shape.setColor(
+            0.16f + urgency * 0.55f,
+            0.60f - urgency * 0.20f,
+            0.98f - urgency * 0.15f,
+            0.96f,
+        )
+        shape.circle(cx, cy, radius)
+        shape.setColor(1f, 1f, 1f, 0.75f)
+        shape.circle(cx - radius * 0.32f, cy - radius * 0.32f, radius * 0.28f)
+        shape.setColor(ownerColor)
+        shape.circle(cx + radius * 0.32f, cy + radius * 0.32f, 3.2f)
+    }
+
+    private fun drawPlaceholderActor(
+        sprites: SpriteRepository,
+        slotId: Int,
+        footX: Float,
+        footY: Float,
+        dir: BotMoveDirection,
+        isTrapped: Boolean,
+        isRiding: Boolean,
+        hasShield: Boolean,
+        invuln: Boolean,
+        animTimeSec: Float,
+    ) {
+        val blinkAlpha = if (invuln && ((animTimeSec * 16f).toInt() and 1) == 0) 0.45f else 1f
+        val color = sprites.slotColor(slotId)
+
+        if (isRiding) {
+            shape.setColor(0.22f, 0.82f, 0.82f, 0.95f * blinkAlpha)
+            shape.rect(footX - 15f, footY - 12f, 30f, 10f)
+        }
+
+        val bodyY = footY - (if (isRiding) 16f else 12f)
+        shape.setColor(color.r, color.g, color.b, blinkAlpha)
+        shape.rect(footX - 11f, bodyY - 10f, 22f, 18f)
+        shape.setColor(0.98f, 0.86f, 0.74f, blinkAlpha)
+        shape.circle(footX, bodyY - 14f, 10f)
+        shape.setColor(color.r * 0.85f, color.g * 0.85f, color.b * 0.85f, blinkAlpha)
+        shape.arc(footX, bodyY - 15f, 10.5f, 180f, 180f)
+
+        val lookX = footX + dir.dx * 7f
+        val lookY = bodyY - 13f + dir.dy * 5f
+        shape.setColor(0.10f, 0.12f, 0.16f, blinkAlpha)
+        shape.circle(lookX, lookY, 2.5f)
+
+        if (isTrapped) {
+            val wobble = sin(animTimeSec * 9f + slotId) * 1.8f
+            shape.setColor(0.28f, 0.76f, 1.0f, 0.48f)
+            shape.circle(footX, footY - 18f, 21f + wobble)
+            shape.setColor(0.85f, 0.96f, 1.0f, 0.65f)
+            shape.circle(footX - 7f, footY - 25f, 5f)
+        }
+
+        if (hasShield) {
+            val glow = 0.55f + 0.25f * cos(animTimeSec * 10f)
+            shape.setColor(1.0f, 0.92f, 0.25f, glow)
+            shape.circle(footX, footY - 16f, 22f)
+        }
+    }
+
+    private fun renderHud(
+        driver: BattleDriver,
+        bridge: PresentationBridge,
+        sprites: SpriteRepository,
+    ) {
+        val sim = driver.sim
+        val total = driver.totalTicks?.coerceAtLeast(1) ?: 1
+        val progress = (driver.currentTick.toFloat() / total).coerceIn(0f, 1f)
+
+        Gdx.gl.glEnable(GL20.GL_BLEND)
+        Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA)
+        shape.begin(ShapeRenderer.ShapeType.Filled)
+        // 右侧面板（与 CAStage.bin 蓝底风格统一，不绘制顶部横条以免遮挡最上行角色）
+        shape.setColor(0.24f, 0.58f, 0.92f, 1f)
+        shape.rect(635f, 31f, 157f, 539f)
+        shape.setColor(0.03f, 0.28f, 0.59f, 1f)
+        shape.rect(636f, 32f, 155f, 537f)
+
+        var cardY = 38f
+        for (slotId in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[slotId]
+            if (!s.hasSeat) continue
+            shape.setColor(
+                if (s.isAlive) 0.05f else 0.03f,
+                if (s.isAlive) 0.36f else 0.22f,
+                if (s.isAlive) 0.71f else 0.45f,
+                1f,
+            )
+            shape.rect(641f, cardY, 145f, 74f)
+            val c = sprites.slotColor(slotId)
+            shape.setColor(c.r, c.g, c.b, if (s.isAlive) 1f else 0.35f)
+            shape.rect(641f, cardY, 5f, 74f)
+            cardY += 80f
+        }
+
+        // 底部回放进度条（位于地图圆角边框下方）
+        shape.setColor(0.03f, 0.24f, 0.52f, 1f)
+        shape.rect(timelineRect.x - 1f, timelineRect.y - 1f, timelineRect.width + 2f, timelineRect.height + 2f)
+        shape.setColor(0.02f, 0.19f, 0.42f, 1f)
+        shape.rect(timelineRect.x, timelineRect.y, timelineRect.width, timelineRect.height)
+        shape.setColor(0.24f, 0.72f, 1.0f, 1f)
+        shape.rect(timelineRect.x, timelineRect.y, timelineRect.width * progress, timelineRect.height)
+        shape.setColor(Color.WHITE)
+        shape.rect(timelineRect.x + timelineRect.width * progress - 2f, timelineRect.y - 2f, 4f, timelineRect.height + 4f)
+
+        val outcome = sim.outcome ?: sim.pendingOutcome
+        if (outcome != null) {
+            shape.setColor(0.05f, 0.07f, 0.10f, 0.80f)
+            shape.rect(boardX + 120f, boardY + 210f, 360f, 92f)
+        }
+        shape.end()
+
+        batch.begin()
+        cardY = 43f
+        for (slotId in 0 until MAX_SESSION_SLOTS) {
+            val s = sim.slots[slotId]
+            if (!s.hasSeat) continue
+            val name = if (slotId == 0) "ME (P0)" else "BOT (B$slotId)"
+            val status = when {
+                !s.isAlive -> "DEAD"
+                s.isTrapped -> "TRAPPED"
+                s.isRiding -> "RIDING"
+                else -> "ALIVE"
+            }
+            font.setColor(if (s.isAlive) Color.WHITE else Color(0.68f, 0.76f, 0.86f, 1f))
+            font.draw(batch, "$name  [$status]", 651f, cardY)
+
+            smallFont.setColor(0.86f, 0.93f, 1f, 1f)
+            val bombText = "Bomb ${sim.activeBombCountForSlot(slotId)}/${s.stats.bombCapacity}  Pow ${s.stats.bombPower}"
+            val spdText = "Spd ${s.stats.effectiveSpeedLevel}  Cell (${s.gridRow},${s.gridCol})"
+            val itemText = if (s.stats.activeItemKind != ActiveItemKind.NONE) {
+                "Item: ${s.stats.activeItemKind.name}(${s.stats.activeItemCount})"
+            } else {
+                "Item: -"
+            }
+            smallFont.draw(batch, bombText, 651f, cardY + 20f)
+            smallFont.draw(batch, spdText, 651f, cardY + 36f)
+            smallFont.draw(batch, itemText, 651f, cardY + 52f)
+            cardY += 80f
+        }
+
+        val logStartY = (cardY + 8f).coerceAtMost(430f)
+        smallFont.setColor(0.65f, 0.88f, 1f, 1f)
+        smallFont.draw(batch, driver.currentSegmentSummary, 641f, logStartY)
+        smallFont.setColor(0.84f, 0.90f, 0.98f, 1f)
+        bridge.eventLog.forEachIndexed { idx, line ->
+            val y = logStartY + 18f + idx * 16f
+            if (y < 556f) {
+                smallFont.draw(batch, line, 641f, y)
+            }
+        }
+
+        smallFont.setColor(0.86f, 0.93f, 1f, 1f)
+        smallFont.draw(
+            batch,
+            "Space:Play ,/.:Step [/]:Spd R:Reset F1-F3:Dbg F4:Gfx",
+            636f,
+            576f,
+        )
+
+        if (outcome != null) {
+            val title = when (outcome) {
+                is SimMatchOutcome.TeamWin -> if (outcome.teamId == 0) "ME WIN (TEAM 0)" else "BOT WIN (TEAM 1)"
+                SimMatchOutcome.Draw -> "DRAW"
+            }
+            font.setColor(1f, 0.92f, 0.35f, 1f)
+            font.draw(batch, title, boardX + 215f, boardY + 236f)
+            smallFont.setColor(Color.WHITE)
+            smallFont.draw(
+                batch,
+                "Press R to replay or drag timeline below",
+                boardX + 185f,
+                boardY + 266f,
+            )
+        }
+        batch.end()
+    }
+
+    /**
+     * 按原版 `Game/CAStage.bin` 边框截面程序化生成圆角斜切地图边框纹理：
+     * - 内侧底色 RGB(100, 100, 100)
+     * - 0..1.2px：内凹暗线 RGB(67, 67, 67)
+     * - 1.2..3.2px：灰白凸脊 RGB(103, 103, 103)
+     * - 3.2..5.2px：深灰外斜边 RGB(75, 75, 75)
+     * - 5.2..8.8px：纯黑粗圆角外框 RGB(0, 0, 0)
+     * - 8.8..9.9px：浅蓝高光外沿 RGB(7, 133, 218)
+     */
+    private fun ensureBoardFrameTexture(boardW: Int, boardH: Int): Texture {
+        val existing = boardFrameTex
+        if (existing != null && boardFrameW == boardW && boardFrameH == boardH) {
+            return existing
+        }
+        existing?.dispose()
+        val texW = boardW + FRAME_PAD * 2
+        val texH = boardH + FRAME_PAD * 2
+        val pm = Pixmap(texW, texH, Pixmap.Format.RGBA8888)
+        val cx = (texW - 1) * 0.5f
+        val cy = (texH - 1) * 0.5f
+        val innerR = 2.0f
+        val hx = boardW * 0.5f - innerR
+        val hy = boardH * 0.5f - innerR
+
+        val colInnerFill = rgba8888(100, 100, 100, 255)
+        val colGroove = rgba8888(67, 67, 67, 255)
+        val colRidge = rgba8888(103, 103, 103, 255)
+        val colDarkBevel = rgba8888(75, 75, 75, 255)
+        val colBlack = rgba8888(0, 0, 0, 255)
+
+        for (y in 0 until texH) {
+            val dy = kotlin.math.abs(y - cy)
+            val qy = max(dy - hy, 0f)
+            for (x in 0 until texW) {
+                val dx = kotlin.math.abs(x - cx)
+                val qx = max(dx - hx, 0f)
+                val sd = hypot(qx.toDouble(), qy.toDouble()).toFloat() - innerR
+                val pixel = when {
+                    sd <= 0f -> colInnerFill
+                    sd <= 1.2f -> colGroove
+                    sd <= 3.2f -> colRidge
+                    sd <= 5.2f -> colDarkBevel
+                    sd <= 8.8f -> colBlack
+                    sd <= 10.0f -> {
+                        val alpha = ((10.0f - sd) / 1.2f).coerceIn(0f, 1f)
+                        rgba8888(7, 133, 218, (alpha * 255f).toInt())
+                    }
+                    else -> 0
+                }
+                if (pixel != 0) {
+                    pm.drawPixel(x, y, pixel)
+                }
+            }
+        }
+        val tex = Texture(pm).apply {
+            setFilter(Texture.TextureFilter.Nearest, Texture.TextureFilter.Nearest)
+        }
+        pm.dispose()
+        boardFrameTex = tex
+        boardFrameW = boardW
+        boardFrameH = boardH
+        return tex
+    }
+
+    private fun rgba8888(r: Int, g: Int, b: Int, a: Int): Int =
+        ((r and 0xFF) shl 24) or ((g and 0xFF) shl 16) or ((b and 0xFF) shl 8) or (a and 0xFF)
+
+    private fun formatSpeed(speed: Float): String =
+        if (speed >= 1f && speed == speed.toInt().toFloat()) "${speed.toInt()}x" else "${speed}x"
+
+    override fun dispose() {
+        shape.dispose()
+        batch.dispose()
+        whitePixel.dispose()
+        boardFrameTex?.dispose()
+        boardFrameTex = null
+        font.dispose()
+        smallFont.dispose()
+    }
+
+    companion object {
+        // 对齐 ObjectTable.bin Bomb/Bomb 每帧 6 tick（180ms）
+        private const val BOMB_ANIM_FPS = 1000f / 180f
+        // 对齐 Game/CAStage.bin 地图外边框厚度（10px：内凹1px + 灰脊2px + 暗斜边2px + 黑框4px + 浅蓝高光1px）
+        private const val FRAME_PAD = 10
+    }
+}

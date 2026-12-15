@@ -59,13 +59,22 @@ data class InitialCellTile(
     val durability: Int = 0,
     val blockTileId: Int = -1,
     val isPinTile: Boolean = false,
+    val groundTileId: Int = -1,
+    val isBlockAnchor: Boolean = true,
 ) {
     val walkable: Boolean get() = kind.walkable
     val destructible: Boolean get() = kind.destructible
     val blocksFlame: Boolean get() = kind.blocksFlame
 
     companion object {
-        val EMPTY = InitialCellTile(kind = TileKind.EMPTY, durability = 0, blockTileId = -1, isPinTile = false)
+        val EMPTY = InitialCellTile(
+            kind = TileKind.EMPTY,
+            durability = 0,
+            blockTileId = -1,
+            isPinTile = false,
+            groundTileId = -1,
+            isBlockAnchor = true,
+        )
     }
 }
 
@@ -270,14 +279,14 @@ data class MapTemplate(
                                 if (spec.kind == TileKind.WALL && (spec.widthCells > 1 || spec.heightCells > 1)) {
                                     val minR = (row - spec.heightCells + 1).coerceAtLeast(0)
                                     val maxC = (col + spec.widthCells - 1).coerceAtMost(safeWidth - 1)
-                                    val wallTile = InitialCellTile(
-                                        kind = TileKind.WALL,
-                                        durability = 0,
-                                        blockTileId = blockTileId,
-                                    )
                                     for (er in minR..row) {
                                         for (ec in col..maxC) {
-                                            tiles[er * safeWidth + ec] = wallTile
+                                            tiles[er * safeWidth + ec] = InitialCellTile(
+                                                kind = TileKind.WALL,
+                                                durability = 0,
+                                                blockTileId = blockTileId,
+                                                isBlockAnchor = (er == row && ec == col),
+                                            )
                                         }
                                     }
                                 } else {
@@ -289,11 +298,15 @@ data class MapTemplate(
                                 }
                             }
                         }
-                        // 叠加 ground 层固定钉子属性（与 block 层正交，如 Camp15 强力箱下埋设的 PinGround01）
+                        // 叠加 ground 层贴图 ID 与固定钉子属性（与 block 层正交，如 Camp15 强力箱下埋设的 PinGround01）
                         for (cellIdx in 0 until safeWidth * safeHeight) {
                             val groundId = rawGroundIds[cellIdx]
-                            if (groundId >= 0 && tileInfoResolver(groundId)?.isPinTile == true) {
-                                tiles[cellIdx] = tiles[cellIdx].copy(isPinTile = true)
+                            if (groundId >= 0) {
+                                val isPin = tileInfoResolver(groundId)?.isPinTile == true
+                                tiles[cellIdx] = tiles[cellIdx].copy(
+                                    groundTileId = groundId,
+                                    isPinTile = isPin,
+                                )
                             }
                         }
                         itemTable = parseTrailingItemTable(r)

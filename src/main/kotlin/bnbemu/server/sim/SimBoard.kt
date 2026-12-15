@@ -171,6 +171,11 @@ class SimBoard(
         return tileHp[cellIndex(row, col)].toInt()
     }
 
+    fun blockTileIdAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return -1
+        return blockTileId[cellIndex(row, col)].toInt()
+    }
+
     fun isPinTileAt(row: Int, col: Int): Boolean =
         inBounds(row, col) && pinTileAtCell[cellIndex(row, col)]
 

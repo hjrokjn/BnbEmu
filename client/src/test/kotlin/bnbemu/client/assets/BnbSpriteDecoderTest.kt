@@ -1,0 +1,158 @@
+package bnbemu.client.assets
+
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+import java.io.File
+
+class BnbSpriteDecoderTest {
+
+    private fun fxFile(rel: String): File {
+        val direct = File("resource/fx/$rel")
+        if (direct.isFile) return direct
+        val parent = File("../resource/fx/$rel")
+        require(parent.isFile) { "Missing fx asset: $rel" }
+        return parent
+    }
+
+    @Test
+    fun `decodes Patrit14 ground and block tiles cleanly`() {
+        val tiles = listOf(
+            "Tile04/TileA00.bin" to (40 to 40),
+            "Tile04/TileA01.bin" to (40 to 40),
+            "Tile04/TileC00.bin" to (40 to 40),
+            "Tile04/TileC01.bin" to (40 to 40),
+            "Tile04/Box00.bin" to (40 to 45),
+            "Tile04/Box01.bin" to (40 to 45),
+            "Tile04/Box02.bin" to (40 to 45),
+            "Tile04/Box03.bin" to (40 to 45),
+            "Tile04/MastTileA.bin" to (139 to 162),
+            "Tile04/Rope.bin" to (36 to 58),
+        )
+        for ((rel, expectedSize) in tiles) {
+            val sheet = BnbSpriteDecoder.decode(fxFile(rel))
+            assertTrue(sheet.frames.isNotEmpty(), "No frames in $rel")
+            val f0 = sheet.frames[0]
+            assertEquals(expectedSize.first, f0.srcW, "Width mismatch for $rel")
+            assertEquals(expectedSize.second, f0.srcH, "Height mismatch for $rel")
+            val surf = sheet.surfaces[f0.surfaceIndex]
+            assertNotNull(surf, "Surface missing for $rel")
+            val opaquePixels = countOpaquePixels(surf!!.rgba8888)
+            assertTrue(opaquePixels > 100, "Expected opaque pixels in $rel, got $opaquePixels")
+        }
+    }
+
+    @Test
+    fun `decodes bomb bubble flame and character dual layers with recolor`() {
+        val bomb = BnbSpriteDecoder.decode(fxFile("Bomb/Bomb00.bin"))
+        assertEquals(4, bomb.frames.size)
+        assertTrue(countOpaquePixels(bomb.surfaces[0]!!.rgba8888) > 200)
+
+        val bubble = BnbSpriteDecoder.decode(fxFile("Bomb/Bubble00.bin"))
+        assertEquals(9, bubble.frames.size)
+
+        val fire = BnbSpriteDecoder.decode(fxFile("Bomb/Fire00.bin"))
+        assertEquals(100, fire.frames.size)
+
+        val charStatic = BnbSpriteDecoder.decode(fxFile("Character/C00-WalkDown_ALayerStatic.bin"))
+        val charAdjust = BnbSpriteDecoder.decode(fxFile("Character/C00-WalkDown_ALayerAdjust.bin"))
+        assertEquals(5, charStatic.frames.size)
+        assertEquals(5, charAdjust.frames.size)
+
+        val adjustRgba = charAdjust.surfaces[0]!!.rgba8888
+        val recoloredBlue = BnbSpriteDecoder.recolorRedLayer(adjustRgba, 0.2f, 0.56f, 0.98f)
+        assertEquals(adjustRgba.size, recoloredBlue.size)
+
+        // 验证至少存在原本偏红的像素被成功换色为偏蓝
+        var blueShifted = 0
+        var i = 0
+        while (i < recoloredBlue.size) {
+            if ((recoloredBlue[i + 3].toInt() and 0xFF) == 255) {
+                val r = recoloredBlue[i].toInt() and 0xFF
+                val b = recoloredBlue[i + 2].toInt() and 0xFF
+                if (b > r + 40) blueShifted++
+            }
+            i += 4
+        }
+        assertTrue(blueShifted > 50, "Expected red outfit pixels to shift blue, got $blueShifted")
+    }
+
+    @Test
+    fun `parses Flame_Flame directional actions from ObjectTable without cross-direction rotation`() {
+        val fxRoot = fxFile("Bomb/Fire00.bin").parentFile.parentFile
+        val table = FlameAnimTable.load(fxRoot)
+        assertNotNull(table, "Expected ObjectTable/ObjectTable.bin Flame/Flame table to load")
+        assertEquals(76, table!!.actions.size)
+
+        // 0..14 中心水花：所有帧均在 0..3 内
+        for (a in 0..14) {
+            val act = table.action(a)!!
+            assertTrue(act.frames.isNotEmpty())
+            assertTrue(act.frames.all { it in 0..3 }, "Center action $a has unexpected frame: ${act.frames.toList()}")
+        }
+        // 15..74 四方向水柱（0=Left, 1=Up, 2=Right, 3=Down）：每条动作的所有帧号 mod 4 必须严格等于方向号
+        for (dir in 0 until 4) {
+            val base = 15 + dir * 15
+            for (offset in 0 until 15) {
+                val act = table.action(base + offset)!!
+                assertEquals(19, act.frames.size, "Arm action ${act.name} length mismatch")
+                assertTrue(
+                    act.frames.all { it >= 4 && it % 4 == dir },
+                    "Arm action ${act.name} mixes directions: ${act.frames.toList()}",
+                )
+            }
+        }
+    }
+
+    @Test
+    fun `decodes Shadow_bin actor and block shadows into semi-transparent alpha masks`() {
+        val sheet = BnbSpriteDecoder.decode(fxFile("Shadow/Shadow.bin"))
+        assertTrue(sheet.frames.size >= 3)
+
+        val actorFrame = sheet.frames[0]
+        assertEquals(32, actorFrame.srcW)
+        assertEquals(15, actorFrame.srcH)
+        val actorAlpha = BnbSpriteDecoder.convertShadowMaskToAlpha(sheet.surfaces[actorFrame.surfaceIndex]!!.rgba8888)
+        var semiTransparent = 0
+        var i = 0
+        while (i < actorAlpha.size) {
+            val a = actorAlpha[i + 3].toInt() and 0xFF
+            if (a > 0) {
+                assertEquals(0, actorAlpha[i].toInt() and 0xFF)
+                assertTrue(a in 1..128, "Expected semi-transparent shadow alpha, got $a")
+                semiTransparent++
+            }
+            i += 4
+        }
+        assertTrue(semiTransparent > 200, "Expected actor shadow pixels, got $semiTransparent")
+
+        val blockFrame = sheet.frames[2]
+        assertEquals(45, blockFrame.srcW)
+        assertEquals(45, blockFrame.srcH)
+        assertEquals(5, blockFrame.pivotX)
+        assertEquals(39, blockFrame.pivotY)
+
+        val itemShadowSmall = sheet.frames[7]
+        assertEquals(14, itemShadowSmall.srcW)
+        assertEquals(7, itemShadowSmall.srcH)
+        val itemShadowLarge = sheet.frames[8]
+        assertEquals(18, itemShadowLarge.srcW)
+        assertEquals(9, itemShadowLarge.srcH)
+
+        // 水泡形变同步阴影（Frame 4 压扁 / Frame 5 居中 / Frame 6 拉高）
+        assertEquals(35 to 21, sheet.frames[4].srcW to sheet.frames[4].srcH)
+        assertEquals(32 to 17, sheet.frames[5].srcW to sheet.frames[5].srcH)
+        assertEquals(28 to 14, sheet.frames[6].srcW to sheet.frames[6].srcH)
+    }
+
+    private fun countOpaquePixels(rgba: ByteArray): Int {
+        var count = 0
+        var i = 3
+        while (i < rgba.size) {
+            if ((rgba[i].toInt() and 0xFF) == 255) count++
+            i += 4
+        }
+        return count
+    }
+}
