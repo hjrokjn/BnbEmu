@@ -12,6 +12,7 @@ import bnbemu.server.bot.model.BotHazardModel
 import bnbemu.server.bot.nav.BotSippNavigator
 import bnbemu.server.bot.planner.TacticalActiveItemPlanner
 import bnbemu.server.bot.planner.TacticalBoxPushPlanner
+import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimKinematicCursor
 import kotlin.math.abs
 import kotlin.math.max
@@ -111,6 +112,8 @@ class TacticalBotBrain(
     private val enemyTrapped = BooleanArray(MAX_SESSION_SLOTS)
     private val enemyTrappedRemMs = LongArray(MAX_SESSION_SLOTS)
     private val enemySpeedLevel = IntArray(MAX_SESSION_SLOTS)
+    private val enemyCanDropSoon = BooleanArray(MAX_SESSION_SLOTS)
+    private val enemyCanPassBox = BooleanArray(MAX_SESSION_SLOTS)
     private val enemyReachBefore = IntArray(MAX_SESSION_SLOTS)
     private var enemyCount = 0
 
@@ -145,6 +148,8 @@ class TacticalBotBrain(
     private var blockedCell: Int = -1
     private var blockedDir: Int = -1
     private var blockedUntilMs: Long = 0L
+    private var activeSandwichBlockMask: Int = 0
+    private var lastEvaluatedSandwichMask: Int = 0
 
     override fun reset() {
         lastDirIdx = -1
@@ -168,6 +173,8 @@ class TacticalBotBrain(
         blockedCell = -1
         blockedDir = -1
         blockedUntilMs = 0L
+        activeSandwichBlockMask = 0
+        lastEvaluatedSandwichMask = 0
         pushPlanner.reset()
         activePlanner.reset()
         macroPlan.clearAll()
@@ -263,6 +270,26 @@ class TacticalBotBrain(
             macroPlan.secondWaypointCell < 0 &&
             onCurrentRail
 
+        val sandwichBlockMask = if (!selfUrgentDanger && invulnEndMs <= 0 && enemyCount > 0 && obs.bombCount > 0) {
+            computeCorridorSandwichBlockMask(
+                rows = rows,
+                cols = cols,
+                selfRow = selfRow,
+                selfCol = selfCol,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                speedLevel = speedLevel,
+                stepMs = stepMs,
+                canPassBox = canPassBox,
+            )
+        } else {
+            0
+        }
+        val plannedExitDir = if (sandwichBlockMask != 0) plannedExitDirFromSelf(selfRow, selfCol, cols) else -1
+        val planHitsNewSandwich = plannedExitDir in 0..3 &&
+            (sandwichBlockMask and (1 shl plannedExitDir)) != 0 &&
+            (lastEvaluatedSandwichMask and (1 shl plannedExitDir)) == 0
+
         val needReplan = nowMs - lastPlanAtMs >= params.replanIntervalMs ||
             selfCell != lastSelfCell ||
             obs.bombCount != lastBombCount ||
@@ -271,6 +298,7 @@ class TacticalBotBrain(
             obs.selfIsPoseOnFlame ||
             curFirstHitboxUnsafeMs <= dangerWakeupMs ||
             nextStepEntersDanger ||
+            planHitsNewSandwich ||
             reachedFinalWaypoint
 
         if (needReplan) {
@@ -296,6 +324,7 @@ class TacticalBotBrain(
                 invulnEndMs = invulnEndMs,
                 selfOnHazard = selfOnHazard,
                 selfUrgentDanger = selfUrgentDanger,
+                sandwichBlockMask = sandwichBlockMask,
                 nowMs = nowMs,
             )
         }
@@ -371,9 +400,11 @@ class TacticalBotBrain(
                 enemyCount = enemyCount,
                 fallbackRailDir = chosenDir,
             )
+            val effectiveSandwichBlock = activeSandwichBlockMask and sandwichBlockMask
             val mpcBlocked = !selfUrgentDanger && mpcDir in 0..3 && (
                 (nowMs < blockedUntilMs && blockedCell == selfCell && mpcDir == blockedDir) ||
-                    (nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell && mpcDir == oscBlockedDir && obs.bombCount == oscBlockedBombCount)
+                    (nowMs < oscBlockedUntilMs && oscBlockedCell == selfCell && mpcDir == oscBlockedDir && obs.bombCount == oscBlockedBombCount) ||
+                    ((effectiveSandwichBlock and (1 shl mpcDir)) != 0 && mpcDir != railDirBeforeMpc)
                 )
             if (mpcDir != NearFieldMpcController.NO_OVERRIDE && !mpcBlocked) {
                 chosenDir = mpcDir
@@ -491,6 +522,7 @@ class TacticalBotBrain(
         invulnEndMs: Int,
         selfOnHazard: Boolean,
         selfUrgentDanger: Boolean,
+        sandwichBlockMask: Int,
         nowMs: Long,
     ) {
         macroPlan.clearAll()
@@ -529,121 +561,59 @@ class TacticalBotBrain(
             buildStaticScores(hazard, obs.selfBombPower, farmNeed, boxSupply, canPlaceBomb)
         }
 
-        // 2) 连续时间 SIPP 基准寻路（含近场 32×15 同源运动学桥接）
+        // 2) 连续时间 SIPP 基准寻路（含近场 32×15 同源运动学桥接；巡航期软屏蔽会走入单行道反夹杀的方向，无解时自动放开）
         var effectiveDangerMode = selfUrgentDanger
         val activeDirectItems = if (!effectiveDangerMode) directItemValue else null
-        var baseFound = navigator.searchTacticalOrEscape(
-            hazard = hazard,
-            startCell = selfCell,
-            startMs = 0,
-            startPosX = selfPosX,
-            startPosY = selfPosY,
-            startRemSubPx = selfRemSubPx,
+        lastEvaluatedSandwichMask = sandwichBlockMask
+        var effectiveSandwichMask = if (!effectiveDangerMode) sandwichBlockMask else 0
+        var baseFound = searchBaseWithOverwriteFallback(
+            selfCell = selfCell,
+            selfPosX = selfPosX,
+            selfPosY = selfPosY,
+            selfRemSubPx = selfRemSubPx,
             speedLevel = speedLevel,
-            minEvalMs = 0,
-            maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
-            requireEscapeAtEnd = false,
-            scoringMode = true,
             inDangerMode = effectiveDangerMode,
             invulnEndMs = invulnEndMs,
             canPassBox = canPassBox,
-            avoidObstacles = !effectiveDangerMode,
-            cellStaticScore = if (!effectiveDangerMode) cellStaticScore else null,
-            safeDist = safeDist,
-            distToEnemy = distToEnemy,
-            localThreatDist = LOCAL_THREAT_DIST,
-            prevDirIdx = lastDirIdx,
-            dirInertiaBonus = params.dirInertiaBonus,
             startBlockedMask = blockMask,
-            avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
-            directItemValue = activeDirectItems,
+            originEdgeBlockedMask = effectiveSandwichMask,
+            activeDirectItems = activeDirectItems,
         )
-        if (!baseFound && hasAvoidOverwriteItems) {
-            baseFound = navigator.searchTacticalOrEscape(
-                hazard = hazard,
-                startCell = selfCell,
-                startMs = 0,
-                startPosX = selfPosX,
-                startPosY = selfPosY,
-                startRemSubPx = selfRemSubPx,
+        if (!baseFound && effectiveSandwichMask != 0) {
+            effectiveSandwichMask = 0
+            baseFound = searchBaseWithOverwriteFallback(
+                selfCell = selfCell,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                selfRemSubPx = selfRemSubPx,
                 speedLevel = speedLevel,
-                minEvalMs = 0,
-                maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
-                requireEscapeAtEnd = false,
-                scoringMode = true,
                 inDangerMode = effectiveDangerMode,
                 invulnEndMs = invulnEndMs,
                 canPassBox = canPassBox,
-                avoidObstacles = !effectiveDangerMode,
-                cellStaticScore = if (!effectiveDangerMode) cellStaticScore else null,
-                safeDist = safeDist,
-                distToEnemy = distToEnemy,
-                localThreatDist = LOCAL_THREAT_DIST,
-                prevDirIdx = lastDirIdx,
-                dirInertiaBonus = params.dirInertiaBonus,
                 startBlockedMask = blockMask,
-                avoidOverwrite = null,
-                directItemValue = activeDirectItems,
+                originEdgeBlockedMask = 0,
+                activeDirectItems = activeDirectItems,
             )
         }
         // 已站在长引信水柱上但巡航跨线余量/避障下找不到永久安全落点时，立即升级为纯逃生模式重新寻路
         if (!baseFound && selfOnHazard && !effectiveDangerMode) {
             effectiveDangerMode = true
-            baseFound = navigator.searchTacticalOrEscape(
-                hazard = hazard,
-                startCell = selfCell,
-                startMs = 0,
-                startPosX = selfPosX,
-                startPosY = selfPosY,
-                startRemSubPx = selfRemSubPx,
+            effectiveSandwichMask = 0
+            baseFound = searchBaseWithOverwriteFallback(
+                selfCell = selfCell,
+                selfPosX = selfPosX,
+                selfPosY = selfPosY,
+                selfRemSubPx = selfRemSubPx,
                 speedLevel = speedLevel,
-                minEvalMs = 0,
-                maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
-                requireEscapeAtEnd = false,
-                scoringMode = true,
                 inDangerMode = true,
                 invulnEndMs = invulnEndMs,
                 canPassBox = canPassBox,
-                avoidObstacles = false,
-                cellStaticScore = null,
-                safeDist = safeDist,
-                distToEnemy = distToEnemy,
-                localThreatDist = LOCAL_THREAT_DIST,
-                prevDirIdx = lastDirIdx,
-                dirInertiaBonus = params.dirInertiaBonus,
                 startBlockedMask = 0,
-                avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
-                directItemValue = null,
+                originEdgeBlockedMask = 0,
+                activeDirectItems = null,
             )
-            if (!baseFound && hasAvoidOverwriteItems) {
-                baseFound = navigator.searchTacticalOrEscape(
-                    hazard = hazard,
-                    startCell = selfCell,
-                    startMs = 0,
-                    startPosX = selfPosX,
-                    startPosY = selfPosY,
-                    startRemSubPx = selfRemSubPx,
-                    speedLevel = speedLevel,
-                    minEvalMs = 0,
-                    maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
-                    requireEscapeAtEnd = false,
-                    scoringMode = true,
-                    inDangerMode = true,
-                    invulnEndMs = invulnEndMs,
-                    canPassBox = canPassBox,
-                    avoidObstacles = false,
-                    cellStaticScore = null,
-                    safeDist = safeDist,
-                    distToEnemy = distToEnemy,
-                    localThreatDist = LOCAL_THREAT_DIST,
-                    prevDirIdx = lastDirIdx,
-                    dirInertiaBonus = params.dirInertiaBonus,
-                    startBlockedMask = 0,
-                    avoidOverwrite = null,
-                    directItemValue = null,
-                )
-            }
         }
+        activeSandwichBlockMask = effectiveSandwichMask
 
         val baseGoalCell = if (baseFound) navigator.outGoalCell else -1
         val baseGoalArriveMs = if (baseFound) navigator.outBestArriveMs else Int.MAX_VALUE
@@ -1789,10 +1759,325 @@ class TacticalBotBrain(
                 enemyPosY[enemyCount] = obs.slotPosY(slot)
                 enemyTrapped[enemyCount] = obs.slotIsTrapped(slot)
                 enemyTrappedRemMs[enemyCount] = obs.slotTrappedRemainingMs(slot)
-                enemySpeedLevel[enemyCount] = obs.slotSpeedLevel(slot)
+                val eSpeed = obs.slotSpeedLevel(slot)
+                enemySpeedLevel[enemyCount] = eSpeed
+                enemyCanPassBox[enemyCount] = obs.slotCanPassBox(slot)
+                var canDrop = !obs.slotIsTrapped(slot) &&
+                    !obs.slotIsSpringJumping(slot) &&
+                    obs.slotActiveBombs(slot) < obs.slotBombCapacity(slot)
+                if (!canDrop && !obs.slotIsTrapped(slot) && !obs.slotIsSpringJumping(slot) && obs.slotBombCapacity(slot) > 0) {
+                    val reloadWindowMs = BotHazardModel.stepTimeMs(eSpeed) * 2
+                    for (b in 0 until hazard.bombCount) {
+                        if (hazard.bombOwner[b] == slot && hazard.bombExplodeMs[b] <= reloadWindowMs) {
+                            canDrop = true
+                            break
+                        }
+                    }
+                }
+                enemyCanDropSoon[enemyCount] = canDrop
                 enemyCount++
             }
         }
+    }
+
+    private fun searchBaseWithOverwriteFallback(
+        selfCell: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        selfRemSubPx: Long,
+        speedLevel: Int,
+        inDangerMode: Boolean,
+        invulnEndMs: Int,
+        canPassBox: Boolean,
+        startBlockedMask: Int,
+        originEdgeBlockedMask: Int,
+        activeDirectItems: IntArray?,
+    ): Boolean {
+        val staticScores = if (!inDangerMode) cellStaticScore else null
+        val found = navigator.searchTacticalOrEscape(
+            hazard = hazard,
+            startCell = selfCell,
+            startMs = 0,
+            startPosX = selfPosX,
+            startPosY = selfPosY,
+            startRemSubPx = selfRemSubPx,
+            speedLevel = speedLevel,
+            minEvalMs = 0,
+            maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+            requireEscapeAtEnd = false,
+            scoringMode = true,
+            inDangerMode = inDangerMode,
+            invulnEndMs = invulnEndMs,
+            canPassBox = canPassBox,
+            avoidObstacles = !inDangerMode,
+            cellStaticScore = staticScores,
+            safeDist = safeDist,
+            distToEnemy = distToEnemy,
+            localThreatDist = LOCAL_THREAT_DIST,
+            prevDirIdx = lastDirIdx,
+            dirInertiaBonus = params.dirInertiaBonus,
+            startBlockedMask = startBlockedMask,
+            originEdgeBlockedMask = originEdgeBlockedMask,
+            avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+            directItemValue = activeDirectItems,
+        )
+        if (found || !hasAvoidOverwriteItems) return found
+        return navigator.searchTacticalOrEscape(
+            hazard = hazard,
+            startCell = selfCell,
+            startMs = 0,
+            startPosX = selfPosX,
+            startPosY = selfPosY,
+            startRemSubPx = selfRemSubPx,
+            speedLevel = speedLevel,
+            minEvalMs = 0,
+            maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+            requireEscapeAtEnd = false,
+            scoringMode = true,
+            inDangerMode = inDangerMode,
+            invulnEndMs = invulnEndMs,
+            canPassBox = canPassBox,
+            avoidObstacles = !inDangerMode,
+            cellStaticScore = staticScores,
+            safeDist = safeDist,
+            distToEnemy = distToEnemy,
+            localThreatDist = LOCAL_THREAT_DIST,
+            prevDirIdx = lastDirIdx,
+            dirInertiaBonus = params.dirInertiaBonus,
+            startBlockedMask = startBlockedMask,
+            originEdgeBlockedMask = originEdgeBlockedMask,
+            avoidOverwrite = null,
+            directItemValue = activeDirectItems,
+        )
+    }
+
+    private fun plannedExitDirFromSelf(selfRow: Int, selfCol: Int, cols: Int): Int {
+        if (macroPlan.mode != MacroPlan.Mode.RAIL_WAYPOINTS) return -1
+        val selfCell = selfRow * cols + selfCol
+        val nextCell = if (macroPlan.firstWaypointCell >= 0 && macroPlan.firstWaypointCell != selfCell) {
+            macroPlan.firstWaypointCell
+        } else {
+            macroPlan.secondWaypointCell
+        }
+        if (nextCell < 0) return -1
+        val dr = nextCell / cols - selfRow
+        val dc = nextCell % cols - selfCol
+        return when {
+            dr == 0 && dc == -1 -> 0
+            dr == -1 && dc == 0 -> 1
+            dr == 0 && dc == 1 -> 2
+            dr == 1 && dc == 0 -> 3
+            else -> -1
+        }
+    }
+
+    /**
+     * 非紧急巡航期单行道反夹杀风险掩码：
+     * 当角色正踩在/重叠一颗尚未爆炸的水泡（离开后背后立即固化成墙）时，若沿方向 `d` 跨出水泡会直接进入无侧向出口的单行道，
+     * 且在抵达首个侧向岔口前存在可立即（或极快恢复）放泡的活跃敌人能先于我方前缘探入而落泡封口，则屏蔽方向 `d` 的出边。
+     */
+    private fun computeCorridorSandwichBlockMask(
+        rows: Int,
+        cols: Int,
+        selfRow: Int,
+        selfCol: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        speedLevel: Int,
+        stepMs: Int,
+        canPassBox: Boolean,
+    ): Int {
+        val cellPx = SimConfig.CELL_PX
+        val hasPose = selfPosX != 0 || selfPosY != 0
+        val effX = if (hasPose) selfPosX else BotHazardModel.cellCenterX(selfCol)
+        val effY = if (hasPose) selfPosY else BotHazardModel.cellCenterY(selfRow)
+        val curMinCol = effX / cellPx
+        val curMaxCol = (effX + cellPx - 1) / cellPx
+        val curMinRow = (effY - (cellPx - 1)) / cellPx
+        val curMaxRow = effY / cellPx
+
+        var mask = 0
+        for (d in 0 until 4) {
+            if (isDirCorridorSandwichRisk(
+                    rows = rows,
+                    cols = cols,
+                    selfRow = selfRow,
+                    selfCol = selfCol,
+                    effX = effX,
+                    effY = effY,
+                    curMinRow = curMinRow,
+                    curMaxRow = curMaxRow,
+                    curMinCol = curMinCol,
+                    curMaxCol = curMaxCol,
+                    dirIdx = d,
+                    speedLevel = speedLevel,
+                    stepMs = stepMs,
+                    canPassBox = canPassBox,
+                )
+            ) {
+                mask = mask or (1 shl d)
+            }
+        }
+        return mask
+    }
+
+    private fun isDirCorridorSandwichRisk(
+        rows: Int,
+        cols: Int,
+        selfRow: Int,
+        selfCol: Int,
+        effX: Int,
+        effY: Int,
+        curMinRow: Int,
+        curMaxRow: Int,
+        curMinCol: Int,
+        curMaxCol: Int,
+        dirIdx: Int,
+        speedLevel: Int,
+        stepMs: Int,
+        canPassBox: Boolean,
+    ): Boolean {
+        val dr = BotHazardModel.DIR_DR[dirIdx]
+        val dc = BotHazardModel.DIR_DC[dirIdx]
+
+        fun hasAnchorBomb(r: Int, c: Int): Boolean {
+            if (r !in 0 until rows || c !in 0 until cols) return false
+            val bIdx = hazard.bombAtCell[r * cols + c]
+            return bIdx >= 0 && hazard.bombExplodeMs[bIdx] > stepMs
+        }
+
+        val fwdR = selfRow + dr
+        val fwdC = selfCol + dc
+        val backR = selfRow - dr
+        val backC = selfCol - dc
+        val bombRow: Int
+        val bombCol: Int
+        when {
+            fwdR in curMinRow..curMaxRow && fwdC in curMinCol..curMaxCol && hasAnchorBomb(fwdR, fwdC) -> {
+                bombRow = fwdR
+                bombCol = fwdC
+            }
+            hasAnchorBomb(selfRow, selfCol) -> {
+                bombRow = selfRow
+                bombCol = selfCol
+            }
+            backR in curMinRow..curMaxRow && backC in curMinCol..curMaxCol && hasAnchorBomb(backR, backC) -> {
+                bombRow = backR
+                bombCol = backC
+            }
+            else -> return false
+        }
+
+        val cellPx = SimConfig.CELL_PX
+        val p1 = (dirIdx + 1) and 3
+        val p2 = (dirIdx + 3) and 3
+        val p1r = BotHazardModel.DIR_DR[p1]
+        val p1c = BotHazardModel.DIR_DC[p1]
+        val p2r = BotHazardModel.DIR_DR[p2]
+        val p2c = BotHazardModel.DIR_DC[p2]
+
+        fun hasSideExit(r: Int, c: Int, atMs: Int): Boolean {
+            val r1 = r + p1r
+            val c1 = c + p1c
+            if (r1 in 0 until rows && c1 in 0 until cols &&
+                hazard.isPassableAt(r1 * cols + c1, atMs, canPassBox, avoidObstacles = false)
+            ) {
+                return true
+            }
+            val r2 = r + p2r
+            val c2 = c + p2c
+            return r2 in 0 until rows && c2 in 0 until cols &&
+                hazard.isPassableAt(r2 * cols + c2, atMs, canPassBox, avoidObstacles = false)
+        }
+
+        for (step in 1..MAX_CORRIDOR_SANDWICH_STEPS) {
+            val curR = bombRow + dr * step
+            val curC = bombCol + dc * step
+            if (curR !in 0 until rows || curC !in 0 until cols) return false
+            val curCell = curR * cols + curC
+            val targetLeft = curC * cellPx
+            val targetRight = targetLeft + cellPx - 1
+            val targetTop = curR * cellPx
+            val targetBottom = targetTop + cellPx - 1
+            val dx = when {
+                effX + cellPx - 1 < targetLeft -> targetLeft - (effX + cellPx - 1)
+                effX > targetRight -> effX - targetRight
+                else -> 0
+            }
+            val dy = when {
+                effY < targetTop -> targetTop - effY
+                effY - (cellPx - 1) > targetBottom -> (effY - (cellPx - 1)) - targetBottom
+                else -> 0
+            }
+            val distPx = dx + dy
+            val touchMs = if (distPx <= 0) 0 else BotHazardModel.pxToDurationMs(distPx, speedLevel, roundUp = true)
+            if (!hazard.isPassableAt(curCell, touchMs, canPassBox, avoidObstacles = false)) {
+                return false
+            }
+            val sideOpen = hasSideExit(curR, curC, touchMs)
+            if (step == 1 && sideOpen) return false
+            if (canArmedEnemySealCell(cols, curR, curC, touchMs + CORRIDOR_SEAL_MARGIN_MS)) {
+                return true
+            }
+            if (sideOpen) return false
+        }
+        return false
+    }
+
+    private fun canArmedEnemySealCell(cols: Int, targetR: Int, targetC: Int, deadlineMs: Int): Boolean {
+        val cellPx = SimConfig.CELL_PX
+        val halfPx = cellPx / 2
+        val targetLeft = targetC * cellPx
+        val targetRight = targetLeft + cellPx - 1
+        val targetTop = targetR * cellPx
+        val targetBottom = targetTop + cellPx - 1
+
+        for (i in 0 until enemyCount) {
+            if (!enemyCanDropSoon[i]) continue
+            val eCell = enemyCells[i]
+            val er = eCell / cols
+            val ec = eCell % cols
+            val drAbs = abs(er - targetR)
+            val dcAbs = abs(ec - targetC)
+            val manh = drAbs + dcAbs
+            if (manh > MAX_ENEMY_SEAL_MANH) continue
+            if (manh == 0) return true
+
+            val ePassBox = enemyCanPassBox[i]
+            val pathOpen = when {
+                manh == 1 -> true
+                drAbs == 0 || dcAbs == 0 -> {
+                    val midCell = ((er + targetR) / 2) * cols + ((ec + targetC) / 2)
+                    hazard.isPassableAt(midCell, 0, ePassBox, avoidObstacles = false)
+                }
+                else -> {
+                    hazard.isPassableAt(er * cols + targetC, 0, ePassBox, avoidObstacles = false) ||
+                        hazard.isPassableAt(targetR * cols + ec, 0, ePassBox, avoidObstacles = false)
+                }
+            }
+            if (!pathOpen) continue
+
+            val rawEx = enemyPosX[i]
+            val rawEy = enemyPosY[i]
+            val ex = if (rawEx != 0 || rawEy != 0) rawEx else BotHazardModel.cellCenterX(ec)
+            val ey = if (rawEx != 0 || rawEy != 0) rawEy else BotHazardModel.cellCenterY(er)
+            val anchorX = ex + halfPx
+            val anchorY = ey - (halfPx - 1)
+            val dx = when {
+                anchorX < targetLeft -> targetLeft - anchorX
+                anchorX > targetRight -> anchorX - targetRight
+                else -> 0
+            }
+            val dy = when {
+                anchorY < targetTop -> targetTop - anchorY
+                anchorY > targetBottom -> anchorY - targetBottom
+                else -> 0
+            }
+            val distPx = dx + dy
+            val dropMs = if (distPx <= 0) 0 else BotHazardModel.pxToDurationMs(distPx, enemySpeedLevel[i], roundUp = true)
+            if (dropMs <= deadlineMs) return true
+        }
+        return false
     }
 
     private fun computeEnemyDistBfs(cols: Int, cellCount: Int) {
@@ -2104,6 +2389,9 @@ class TacticalBotBrain(
         private const val OSC_CLEAR_DIST_PX = 18
         private const val OSC_FLIP_WINDOW_MS = 120L
         private const val OSC_BLOCK_MS = 320L
+        private const val MAX_CORRIDOR_SANDWICH_STEPS = 4
+        private const val MAX_ENEMY_SEAL_MANH = 2
+        private const val CORRIDOR_SEAL_MARGIN_MS = 60
         private const val INF_DIST = 1_000
         private const val INF_WALK_COST = 1_000
 

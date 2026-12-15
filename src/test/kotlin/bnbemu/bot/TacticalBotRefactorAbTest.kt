@@ -902,4 +902,107 @@ class TacticalBotRefactorAbTest {
             assertTrue(sim.slots[0].stats.needleCount >= 1, "火焰熄灭后应顺利跨过并拾取 (5,5) 针")
         }
     }
+
+    @Test
+    fun `cruise anti-sandwich guard avoids bomb-anchored one-tile corridor chase and relaxes when boxed in`() {
+        val w = 11
+        val h = 7
+        val needleType = BattleAttrCatalog.findItemType("Item/ItemNiddle")
+        fun buildCorridor(openEntrySide: Boolean = false, blockLeftExit: Boolean = false): Array<InitialCellTile> =
+            Array(h * w) { InitialCellTile.EMPTY }.apply {
+                for (c in 0 until w) {
+                    if (c != 3 && c != 7) {
+                        this[2 * w + c] = InitialCellTile(TileKind.WALL)
+                        this[4 * w + c] = InitialCellTile(TileKind.WALL)
+                    }
+                }
+                if (openEntrySide) {
+                    this[2 * w + 6] = InitialCellTile.EMPTY
+                }
+                if (blockLeftExit) {
+                    this[3 * w + 4] = InitialCellTile(TileKind.WALL)
+                }
+            }
+
+        val (_, sy) = px(3, 5)
+        val (ex, ey) = px(3, 7)
+
+        // 1) 三种水泡重叠相对位（偏左未过泡 175 / 正踩泡心 200 / 偏右仍重叠 225）：右侧 (3,6) 为无侧口单行道且 (3,7) 有待命放泡敌人，应一律撤向左侧
+        for (startX in listOf(175, 200, 225)) {
+            val sim = BattleSimulation(
+                width = w,
+                height = h,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            sim.reset(
+                initialTiles = buildCorridor(),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = startX, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 301, ownerSlotId = 0, row = 3, col = 5, power = 2, fuseMs = 2_800L)
+            val brain = TacticalBotBrain().apply { reset() }
+            var clearedRight = false
+            repeat(25) {
+                val intent = brain.decideBattle(sim.observationView(0))
+                sim.setIntent(0, intent)
+                sim.step(30L)
+                if (sim.slots[0].posX >= 240) clearedRight = true
+            }
+            assertFalse(clearedRight, "startX=$startX 不应越过 (3,5) 水泡钻入受 (3,7) 敌人封口的单行道 (3,6)")
+            assertTrue(
+                sim.slots[0].posX <= 160,
+                "startX=$startX 应主动向左侧安全口撤离 (posX=${sim.slots[0].posX})",
+            )
+        }
+
+        // 2) 对照：出口格 (3,6) 具备侧向岔口 (2,6) 时不构成单行道夹杀，允许正常右跨拾取 (3,6) 针
+        run {
+            val sim = BattleSimulation(
+                width = w,
+                height = h,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            sim.reset(
+                initialTiles = buildCorridor(openEntrySide = true),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = 200, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 302, ownerSlotId = 0, row = 3, col = 5, power = 1, fuseMs = 2_800L)
+            sim.board.addGroundItem(itemSeq = 302, row = 3, col = 6, itemType = needleType, nowMs = 0L)
+            val brain = TacticalBotBrain().apply { reset() }
+            repeat(20) {
+                sim.setIntent(0, brain.decideBattle(sim.observationView(0)))
+                sim.step(30L)
+                if (sim.slots[0].stats.needleCount >= 1) return@repeat
+            }
+            assertTrue(sim.slots[0].stats.needleCount >= 1, "(3,6) 存在侧口 (2,6) 时不应误拦右移拾取自救针")
+        }
+
+        // 3) 对照：左侧唯一退路 (3,4) 被墙封死时，反夹杀软屏蔽应自动放开并向右脱离水泡
+        run {
+            val sim = BattleSimulation(
+                width = w,
+                height = h,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            sim.reset(
+                initialTiles = buildCorridor(blockLeftExit = true),
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = 200, spawnPosY = sy),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = ex, spawnPosY = ey),
+                ),
+            )
+            sim.registerBomb(bombId = 303, ownerSlotId = 0, row = 3, col = 5, power = 1, fuseMs = 2_800L)
+            val brain = TacticalBotBrain().apply { reset() }
+            repeat(25) {
+                sim.setIntent(0, brain.decideBattle(sim.observationView(0)))
+                sim.step(30L)
+            }
+            assertTrue(sim.slots[0].posX >= 240, "左侧无退路时应自动放开软屏蔽并向右离开 (3,5) 水泡 (posX=${sim.slots[0].posX})")
+        }
+    }
 }

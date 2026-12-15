@@ -213,6 +213,7 @@ internal class BotSippNavigator {
         canPassBox: Boolean,
         avoidObstacles: Boolean,
         startBlockedMask: Int,
+        originEdgeBlockedMask: Int = 0,
         avoidOverwrite: BooleanArray?,
         cruiseBombRayMarginMs: Int = 0,
     ): Long {
@@ -262,7 +263,7 @@ internal class BotSippNavigator {
                     invulnEndMs = invulnEndMs,
                     canPassBox = canPassBox,
                     avoidObstacles = avoidObstacles,
-                    startBlockedMask = startBlockedMask,
+                    startBlockedMask = startBlockedMask or originEdgeBlockedMask,
                     avoidOverwrite = avoidOverwrite,
                 )
             }
@@ -358,6 +359,7 @@ internal class BotSippNavigator {
             0
         }
         for (d in 0 until 4) {
+            if ((originEdgeBlockedMask and (1 shl d)) != 0) continue
             val nr = selfR + BotHazardModel.DIR_DR[d]
             val nc = selfC + BotHazardModel.DIR_DC[d]
             if (nr !in 0 until hazard.rows || nc !in 0 until cols) continue
@@ -661,6 +663,7 @@ internal class BotSippNavigator {
         prevDirIdx: Int,
         dirInertiaBonus: Int,
         startBlockedMask: Int,
+        originEdgeBlockedMask: Int = 0,
         avoidOverwrite: BooleanArray? = null,
         directItemValue: IntArray? = null,
     ): Boolean {
@@ -705,6 +708,7 @@ internal class BotSippNavigator {
             canPassBox = canPassBox,
             avoidObstacles = avoidObstacles,
             startBlockedMask = startBlockedMask,
+            originEdgeBlockedMask = originEdgeBlockedMask,
             avoidOverwrite = avoidOverwrite,
             cruiseBombRayMarginMs = cruiseBombRayMarginMs,
         )
@@ -808,10 +812,11 @@ internal class BotSippNavigator {
             val c = cell % cols
             val isAlignedOrigin = cell == startCell && firstDir == -1
             val isOriginForBlockMask = isAlignedOrigin || (cell == startCell && firstWp == startCell && firstDir >= 0)
+            val effectiveOriginBlockMask = startBlockedMask or originEdgeBlockedMask
             val effSafeEndU = max(safeEnd, effInvuln)
 
             for (d in 0 until 4) {
-                if (isOriginForBlockMask && (startBlockedMask and (1 shl d)) != 0) continue
+                if (isOriginForBlockMask && (effectiveOriginBlockMask and (1 shl d)) != 0) continue
                 val nr = r + BotHazardModel.DIR_DR[d]
                 val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
