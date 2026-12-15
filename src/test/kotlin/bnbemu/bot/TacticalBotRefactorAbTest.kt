@@ -1005,4 +1005,88 @@ class TacticalBotRefactorAbTest {
             assertTrue(sim.slots[0].posX >= 240, "左侧无退路时应自动放开软屏蔽并向右离开 (3,5) 水泡 (posX=${sim.slots[0].posX})")
         }
     }
+
+    @Test
+    fun `safety shield blocks one-step entry into imminent hazard when straight rollout cannot escape`() {
+        val shield = KinematicSafetyShield()
+        val w = 7
+        val h = 7
+
+        // 1) 角色在 (2,1) 下边缘 (40,128)：当前脚底框未碰 (3,1)（hitMs = INF），但 (3,1) 有 750ms 待爆水柱且 (4,1) 是墙；
+        //    下一步 DOWN 会踏入 (3,1) 触发下帧 <900ms 回拉，护盾必须在门外直接拦截 DOWN，避免 DOWN<->UP 高频抽搐
+        run {
+            val tiles = Array(h * w) { InitialCellTile.EMPTY }.apply {
+                this[4 * w + 1] = InitialCellTile(TileKind.WALL)
+            }
+            val sim = BattleSimulation(
+                width = w,
+                height = h,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            sim.reset(
+                initialTiles = tiles,
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = 40, spawnPosY = 128),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = px(0, 6).first, spawnPosY = px(0, 6).second),
+                ),
+            )
+            // (3,3) power=2 -> 水平覆盖 (3,1..5)，不波及 (2,1)
+            sim.registerBomb(bombId = 401, ownerSlotId = 1, row = 3, col = 3, power = 2, fuseMs = 750L)
+            val obs = sim.observationView(0)
+            val haz = BotHazardModel().also { assertTrue(it.build(obs)) }
+            assertEquals(BotHazardModel.INF_TIME, haz.firstHitboxUnsafeMs(40, 128, 0, BotHazardModel.MAX_HORIZON_MS))
+
+            shield.filter(
+                obs = obs,
+                hazard = haz,
+                selfRow = obs.selfGridRow,
+                selfCol = obs.selfGridCol,
+                selfPosX = 40,
+                selfPosY = 128,
+                selfRemSubPx = 0L,
+                speedLevel = 5,
+                canPassBox = false,
+                invulnEndMs = 0,
+                proposedDirIdx = 3, // DOWN
+                proposedPlaceBomb = false,
+                alreadyUsingActiveItem = false,
+            )
+            assertNotEquals(3, shield.outDirIdx, "直线前瞻无法逃出 750ms 水柱时，护盾应在门外直接拒绝 DOWN 而非放行后下帧拽回")
+        }
+
+        // 2) 对照：去掉 (4,1) 墙后，直线前瞻在 9 帧内即可完全穿出 (3,1) 进入永久安全的 (4,1)，护盾应正常放行 DOWN
+        run {
+            val sim = BattleSimulation(
+                width = w,
+                height = h,
+                config = SimConfig(flameWindowMs = 570L, gameOverDelayMs = 0L, enableAutoOutcome = false),
+            )
+            sim.reset(
+                initialTiles = Array(h * w) { InitialCellTile.EMPTY },
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, bomberId = 10, spawnPosX = 40, spawnPosY = 128),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = px(0, 6).first, spawnPosY = px(0, 6).second),
+                ),
+            )
+            sim.registerBomb(bombId = 402, ownerSlotId = 1, row = 3, col = 3, power = 2, fuseMs = 750L)
+            val obs = sim.observationView(0)
+            val haz = BotHazardModel().also { assertTrue(it.build(obs)) }
+            shield.filter(
+                obs = obs,
+                hazard = haz,
+                selfRow = obs.selfGridRow,
+                selfCol = obs.selfGridCol,
+                selfPosX = 40,
+                selfPosY = 128,
+                selfRemSubPx = 0L,
+                speedLevel = 5,
+                canPassBox = false,
+                invulnEndMs = 0,
+                proposedDirIdx = 3, // DOWN
+                proposedPlaceBomb = false,
+                alreadyUsingActiveItem = false,
+            )
+            assertEquals(3, shield.outDirIdx, "直线前瞻可穿出 750ms 单格水柱到达永久安全格 (4,1) 时应正常放行 DOWN")
+        }
+    }
 }

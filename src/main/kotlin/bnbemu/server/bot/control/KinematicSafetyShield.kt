@@ -158,8 +158,10 @@ internal class KinematicSafetyShield {
         // 校验标准 33ms 连续前瞻
         cursor.set(startPosX, startPosY, startRemSubPx)
         var tMs = 0
-        val lookaheadTicks = if (curFirstUnsafeMs < PULLBACK_TRIGGER_MS) 8 else 3
-        for (tick in 1..lookaheadTicks) {
+        var lookaheadTicks = if (curFirstUnsafeMs < PULLBACK_TRIGGER_MS) 8 else 3
+        var enteredNearHazardMs = BotHazardModel.INF_TIME
+        var tick = 1
+        while (tick <= lookaheadTicks) {
             hazard.stepKinematics(cursor, dirEnum, speedLevel, NOMINAL_TICK_MS, tMs, canPassBox)
             val nextMs = tMs + NOMINAL_TICK_MS.toInt()
             val checkFrom = max(tMs, invulnEndMs)
@@ -168,16 +170,34 @@ internal class KinematicSafetyShield {
                     return false
                 }
             }
+            // 门控一致性：若当前仍在 >= PULLBACK_TRIGGER_MS 安全/长引信区，但迈出第一步就会落入下一帧会触发回拉的
+            // 近端必爆带（剩余 < PULLBACK_TRIGGER_MS），提前按同等 8 帧直线标准检验，避免“本帧放行→下帧拽回”高频抽搐
+            if (tick == 1 && !curOnFlameNow && curFirstUnsafeMs >= PULLBACK_TRIGGER_MS) {
+                val nextTriggerLimit = nextMs + PULLBACK_TRIGGER_MS - 1
+                val step1Unsafe = hazard.firstHitboxUnsafeMs(
+                    cursor.posX, cursor.posY, max(nextMs, invulnEndMs), nextTriggerLimit,
+                )
+                if (step1Unsafe != BotHazardModel.INF_TIME && step1Unsafe < curFirstUnsafeMs) {
+                    enteredNearHazardMs = step1Unsafe
+                    lookaheadTicks = 9
+                }
+            }
             tMs = nextMs
+            tick++
         }
 
         // 若当前脚底已悬在近端即将引爆的假安全带上（curFirstUnsafeMs < PULLBACK_TRIGGER_MS），
-        // 要求沿 proposedDir 走完前瞻后必须已经脱离危险或延长存活窗口，否则触发回拉重选！
-        if (curFirstUnsafeMs < PULLBACK_TRIGGER_MS) {
+        // 或第一步就会踏入近端必爆带，要求沿 proposedDir 走完前瞻后必须已经脱离危险或延长存活窗口，否则触发回拉/门外拦截！
+        val requiredAfterUnsafeMs = when {
+            curFirstUnsafeMs < PULLBACK_TRIGGER_MS -> curFirstUnsafeMs
+            enteredNearHazardMs != BotHazardModel.INF_TIME -> enteredNearHazardMs
+            else -> -1
+        }
+        if (requiredAfterUnsafeMs >= 0) {
             val afterUnsafe = hazard.firstHitboxUnsafeMs(
                 cursor.posX, cursor.posY, max(tMs, invulnEndMs), BotHazardModel.MAX_HORIZON_MS,
             )
-            if (afterUnsafe <= curFirstUnsafeMs) {
+            if (afterUnsafe <= requiredAfterUnsafeMs) {
                 return false
             }
         }
