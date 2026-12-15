@@ -51,6 +51,8 @@ data class TacticalParams(
     val obstaclePenalty: Int = 900,
     /** 延续上一步移动方向的防抖惯性加分。 */
     val dirInertiaBonus: Int = 16,
+    /** 是否启用龟速载具（慢乌龟/破飞艇等）主动自炸下马策略。 */
+    val enableSlowVehicleSelfBlast: Boolean = true,
 )
 
 /**
@@ -446,6 +448,11 @@ class TacticalBotBrain(
         }
 
         // 4) 最终不可绕过出口：同源物理前向安全护盾（拦截一切步入火线 / 拐角滑死 / 假安全带悬停 / 钉子落泡）
+        val allowHitCell = if (macroPlan.mode == MacroPlan.Mode.SELF_BLAST && macroPlan.allowHitOnStandCell) {
+            macroPlan.blastStandCell
+        } else {
+            -1
+        }
         safetyShield.filter(
             obs = obs,
             hazard = hazard,
@@ -460,9 +467,11 @@ class TacticalBotBrain(
             proposedDirIdx = chosenDir,
             proposedPlaceBomb = shouldPlaceBomb,
             alreadyUsingActiveItem = shouldUseActiveItem,
+            allowIntentionalHitAtCell = allowHitCell,
         )
         // 近端必爆撤离期（<= 900ms）内，若 MPC 覆盖了轨道方向却被安全护盾拦截成原地急停，回退再验一次轨道原方向避免白白停帧
-        if (curFirstHitboxUnsafeMs <= KinematicSafetyShield.PULLBACK_TRIGGER_MS &&
+        if (allowHitCell < 0 &&
+            curFirstHitboxUnsafeMs <= KinematicSafetyShield.PULLBACK_TRIGGER_MS &&
             chosenDir != railDirBeforeMpc &&
             railDirBeforeMpc in 0..3 &&
             safetyShield.outDirIdx !in 0..3
@@ -743,6 +752,31 @@ class TacticalBotBrain(
                     minY = navigator.urgentTouchMinY,
                     maxY = navigator.urgentTouchMaxY,
                 )
+                urgentAction = true
+            }
+        }
+
+        // 4.5) 龟速载具主动自炸下马（慢乌龟/破飞艇等骑上后体感龟速时，通过 MacroPlan.Mode.SELF_BLAST 安全吃火脱掉载具）
+        if (!urgentAction && shouldDismountSlowVehicle(obs)) {
+            if (planSlowVehicleDismount(
+                    obs = obs,
+                    rows = rows,
+                    cols = cols,
+                    selfRow = selfRow,
+                    selfCol = selfCol,
+                    selfCell = selfCell,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    selfRemSubPx = selfRemSubPx,
+                    speedLevel = speedLevel,
+                    stepMs = stepMs,
+                    canPassBox = canPassBox,
+                    invulnEndMs = invulnEndMs,
+                    selfOnHazard = selfOnHazard,
+                    canPlaceBomb = canPlaceBomb,
+                    blockMask = blockMask,
+                )
+            ) {
                 urgentAction = true
             }
         }
@@ -2376,8 +2410,331 @@ class TacticalBotBrain(
         return false
     }
 
+    /**
+     * 模仿真人玩家视角：不对地面未骑乘载具做上帝视角预判，仅在实际骑乘且上马动画结束、未开盾时，
+     * 感知当前坐骑速度为龟速（`<= 3`，覆盖慢乌龟 / 破飞艇 / 慢章鱼 / 轨道车等）且慢于下马后的步行速度时，触发主动炸坐骑下马。
+     */
+    private fun shouldDismountSlowVehicle(obs: BattleObservationView): Boolean {
+        if (!params.enableSlowVehicleSelfBlast) return false
+        if (!obs.selfIsRiding) return false
+        if (obs.selfRideAnimLockRemainingMs > 0L) return false
+        if (obs.slotShieldRemainingMs(obs.selfSlotId) > 0L) return false
+        val speedLevel = obs.selfSpeedLevel
+        val baseSpeedLevel = obs.selfBaseSpeedLevel
+        return speedLevel <= SLOW_VEHICLE_MAX_SPEED_LEVEL && speedLevel < baseSpeedLevel
+    }
+
+    /**
+     * 规划龟速载具的主动吃火下马动作，写入 `MacroPlan.Mode.SELF_BLAST (DISMOUNT_VEHICLE)`：
+     * 1. 优先复用当前格或相邻 1 格已有的安全水柱（涵盖自己上一帧刚放的自炸泡，实现零耗泡借火或持续原地等爆）；
+     * 2. 若周围无合适现成水柱且当前安全可放泡：在当前 walkable 空地模拟落泡并校验硬直解冻后安全，置位落泡并原地等爆；
+     * 3. 若当前停在不可步行格（如破飞艇浮在箱子上），先安全移动到最近 walkable 空地再落泡自炸。
+     */
+    private fun planSlowVehicleDismount(
+        obs: BattleObservationView,
+        rows: Int,
+        cols: Int,
+        selfRow: Int,
+        selfCol: Int,
+        selfCell: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        selfRemSubPx: Long,
+        speedLevel: Int,
+        stepMs: Int,
+        canPassBox: Boolean,
+        invulnEndMs: Int,
+        selfOnHazard: Boolean,
+        canPlaceBomb: Boolean,
+        blockMask: Int,
+    ): Boolean {
+        val baseSpeedLevel = obs.selfBaseSpeedLevel.coerceIn(1, 12)
+
+        // 分支 1a：当前格未来已有火焰（包括自己刚放的自炸泡），校验在此吃火下马且 1500ms 硬直解冻后完全安全
+        if (hazard.isCellUnsafeEver(selfCell) &&
+            isDismountStandSafe(
+                obs = obs,
+                evalHazard = hazard,
+                cols = cols,
+                standCell = selfCell,
+                invulnEndMs = invulnEndMs,
+                baseSpeedLevel = baseSpeedLevel,
+                checkNewBombIdx = -1,
+            )
+        ) {
+            macroPlan.pendingUseActiveItem = false
+            macroPlan.pendingActiveItemDirIdx = -1
+            macroPlan.setSelfBlast(
+                reason = MacroPlan.SelfBlastReason.DISMOUNT_VEHICLE,
+                firstDir = -1,
+                firstWp = selfCell,
+                standCell = selfCell,
+                allowHitOnStandCell = true,
+            )
+            return true
+        }
+
+        // 分支 1b：借相邻 1 格即将引爆的现成水柱下马（零耗泡）
+        if (!selfOnHazard) {
+            var bestDir = -1
+            var bestCell = -1
+            var bestWaitMs = Int.MAX_VALUE
+            for (d in 0 until 4) {
+                val nr = selfRow + BotHazardModel.DIR_DR[d]
+                val nc = selfCol + BotHazardModel.DIR_DC[d]
+                if (nr !in 0 until rows || nc !in 0 until cols) continue
+                val nCell = nr * cols + nc
+                if (!obs.tileKindAt(nr, nc).walkable || hazard.bombAtCell[nCell] >= 0 || hazard.isPinTile[nCell]) continue
+                if (!hazard.isCellUnsafeEver(nCell)) continue
+                val tHit = hazard.firstCellUnsafeMs(nCell, invulnEndMs, DISMOUNT_MAX_WAIT_MS)
+                // 需确保按当前龟速能在火焰引爆前完整走进目标格格心
+                if (tHit == BotHazardModel.INF_TIME || tHit <= stepMs + 150) continue
+                if (!isDismountStandSafe(
+                        obs = obs,
+                        evalHazard = hazard,
+                        cols = cols,
+                        standCell = nCell,
+                        invulnEndMs = invulnEndMs,
+                        baseSpeedLevel = baseSpeedLevel,
+                        checkNewBombIdx = -1,
+                    )
+                ) continue
+                if (tHit < bestWaitMs) {
+                    bestWaitMs = tHit
+                    bestDir = d
+                    bestCell = nCell
+                }
+            }
+            if (bestDir >= 0) {
+                macroPlan.pendingUseActiveItem = false
+                macroPlan.pendingActiveItemDirIdx = -1
+                macroPlan.setSelfBlast(
+                    reason = MacroPlan.SelfBlastReason.DISMOUNT_VEHICLE,
+                    firstDir = bestDir,
+                    firstWp = bestCell,
+                    standCell = bestCell,
+                    allowHitOnStandCell = false,
+                )
+                return true
+            }
+        }
+
+        // 分支 2：自放自炸（必须当前安全、可放泡且脚下无泡）
+        if (selfOnHazard || !canPlaceBomb) return false
+
+        val selfWalkable = obs.tileKindAt(selfRow, selfCol).walkable && !hazard.isPinTile[selfCell]
+        if (selfWalkable && hazard.bombAtCell[selfCell] < 0) {
+            val fuseMs = obs.bombFuseMs.toInt().coerceAtLeast(350)
+            val simOk = simHazard.build(
+                obs = obs,
+                extraCell1 = selfCell,
+                extraPower1 = obs.selfBombPower,
+                extraFuseMs1 = fuseMs,
+                extraOwner1 = obs.selfSlotId,
+            )
+            if (simOk && isDismountStandSafe(
+                    obs = obs,
+                    evalHazard = simHazard,
+                    cols = cols,
+                    standCell = selfCell,
+                    invulnEndMs = invulnEndMs,
+                    baseSpeedLevel = baseSpeedLevel,
+                    checkNewBombIdx = simHazard.bombCount - 1,
+                )
+            ) {
+                macroPlan.pendingPlaceBomb = true
+                macroPlan.pendingUseActiveItem = false
+                macroPlan.pendingActiveItemDirIdx = -1
+                macroPlan.setSelfBlast(
+                    reason = MacroPlan.SelfBlastReason.DISMOUNT_VEHICLE,
+                    firstDir = -1,
+                    firstWp = selfCell,
+                    standCell = selfCell,
+                    allowHitOnStandCell = true,
+                )
+                return true
+            }
+            return false
+        }
+
+        // 分支 3：当前站在不可步行格（如破飞艇浮在箱子上），先安全飞到最近的可步行安全空地再自炸
+        if (!selfWalkable) {
+            val reachableCount = navigator.computeSafeStandReachability(
+                hazard = hazard,
+                startCell = selfCell,
+                startPosX = selfPosX,
+                startPosY = selfPosY,
+                startRemSubPx = selfRemSubPx,
+                speedLevel = speedLevel,
+                maxDist = 4,
+                canPassBox = canPassBox,
+                avoidObstacles = true,
+                invulnEndMs = invulnEndMs,
+                startBlockedMask = blockMask,
+            )
+            if (reachableCount > 0) {
+                var bestTarget = -1
+                var bestArrive = Int.MAX_VALUE
+                for (cell in 0 until hazard.cellCount) {
+                    val arr = navigator.standArriveMs[cell]
+                    if (arr >= bestArrive || arr >= BotHazardModel.INF_TIME) continue
+                    val r = cell / cols
+                    val c = cell % cols
+                    if (!obs.tileKindAt(r, c).walkable || hazard.bombAtCell[cell] >= 0 || hazard.isPinTile[cell]) continue
+                    if (hazard.isCellUnsafeEver(cell)) continue
+                    bestArrive = arr
+                    bestTarget = cell
+                }
+                if (bestTarget >= 0) {
+                    val fDir = navigator.standFirstDir[bestTarget]
+                    val fWp = navigator.standFirstWaypoint[bestTarget]
+                    if (fDir in 0..3) {
+                        macroPlan.pendingUseActiveItem = false
+                        macroPlan.pendingActiveItemDirIdx = -1
+                        macroPlan.setSelfBlast(
+                            reason = MacroPlan.SelfBlastReason.DISMOUNT_VEHICLE,
+                            firstDir = fDir,
+                            firstWp = fWp,
+                            standCell = bestTarget,
+                            allowHitOnStandCell = false,
+                        )
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * 校验在 `standCell` 吃火下马（经历 `1,500ms` 无敌 + `1,500ms` 硬直锁定）是否满足全部安全护栏：
+     * 1. 目标格可步行、非钉子，且在 `DISMOUNT_MAX_WAIT_MS` 内确能吃到火触发下马；
+     * 2. 解冻时刻 `tUnlock = tDismount + 1500ms` 起至少 `450ms` 内目标格无连锁二次火焰；若后续仍有危险，步行速度可安全逃生；
+     * 3. 无存活未受困敌人能在硬直解冻前贴脸抵达相邻格封口；
+     * 4. 若为自放新泡（`checkNewBombIdx >= 0`），不坑死任何队友。
+     */
+    private fun isDismountStandSafe(
+        obs: BattleObservationView,
+        evalHazard: BotHazardModel,
+        cols: Int,
+        standCell: Int,
+        invulnEndMs: Int,
+        baseSpeedLevel: Int,
+        checkNewBombIdx: Int,
+    ): Boolean {
+        if (standCell !in 0 until evalHazard.cellCount) return false
+        val sr = standCell / cols
+        val sc = standCell % cols
+        if (!obs.tileKindAt(sr, sc).walkable || evalHazard.isPinTile[standCell]) return false
+
+        val tDismount = evalHazard.firstCellUnsafeMs(standCell, invulnEndMs, DISMOUNT_MAX_WAIT_MS)
+        if (tDismount == BotHazardModel.INF_TIME) return false
+
+        val dismountLockMs = SimConfig.DEFAULT_DISMOUNT_LOCK_MS.toInt()
+        val tUnlock = tDismount + dismountLockMs
+        if (tUnlock >= BotHazardModel.MAX_HORIZON_MS) return true
+
+        val postCheckEnd = min(tUnlock + DISMOUNT_POST_UNLOCK_MARGIN_MS, BotHazardModel.MAX_HORIZON_MS)
+        if (evalHazard.isCellUnsafeMsRange(standCell, tUnlock, postCheckEnd)) return false
+
+        val k = evalHazard.findSafeIntervalContaining(standCell, tUnlock)
+        if (k < 0) return false
+        val safeEnd = evalHazard.safeEndFlat[standCell * BotHazardModel.MAX_SAFE_INTERVALS_PER_CELL + k]
+        if (safeEnd < BotHazardModel.INF_TIME) {
+            val walkEscapeOk = navigator.searchTacticalOrEscape(
+                hazard = evalHazard,
+                startCell = standCell,
+                startMs = tUnlock,
+                startPosX = BotHazardModel.cellCenterX(sc),
+                startPosY = BotHazardModel.cellCenterY(sr),
+                startRemSubPx = 0L,
+                speedLevel = baseSpeedLevel,
+                minEvalMs = 0,
+                maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+                requireEscapeAtEnd = true,
+                scoringMode = false,
+                inDangerMode = true,
+                invulnEndMs = tUnlock,
+                canPassBox = false,
+                avoidObstacles = false,
+                cellStaticScore = null,
+                safeDist = null,
+                distToEnemy = null,
+                localThreatDist = 0,
+                prevDirIdx = -1,
+                dirInertiaBonus = 0,
+                startBlockedMask = 0,
+            )
+            if (!walkEscapeOk) return false
+        }
+
+        // 防敌方贴脸封口：仅当与存活未受困敌人存在空地连通时检查其到达相邻格的最短时间
+        if (distToEnemy[standCell] < INF_DIST) {
+            val enemyOpenDist = distToEnemy[standCell]
+            for (i in 0 until enemyCount) {
+                if (enemyTrapped[i]) continue
+                val er = enemyCells[i] / cols
+                val ec = enemyCells[i] % cols
+                val manh = abs(er - sr) + abs(ec - sc)
+                val effectiveCells = max(manh, enemyOpenDist)
+                val approachCells = (effectiveCells - 1).coerceAtLeast(0)
+                val enemyStepMs = BotHazardModel.stepTimeMs(enemySpeedLevel[i])
+                val enemyEtaMs = approachCells * enemyStepMs
+                if (enemyEtaMs <= tUnlock + DISMOUNT_ENEMY_MARGIN_MS) {
+                    return false
+                }
+            }
+        }
+
+        // 若是自放新泡，确保不会坑死队友
+        if (checkNewBombIdx >= 0) {
+            val fullHorizonMs = (obs.bombFuseMs.toInt() + obs.flameWindowMs.toInt() + 100)
+                .coerceAtMost(BotHazardModel.MAX_HORIZON_MS)
+            for (i in 0 until allyCount) {
+                val aCell = allyCells[i]
+                val ax = allyPosX[i]
+                val ay = allyPosY[i]
+                val hitByNew = isAffectedByNewBomb(hazard, evalHazard, aCell, checkNewBombIdx) ||
+                    ((ax > 0 || ay > 0) && !hazard.isHitboxUnsafeEver(ax, ay) && evalHazard.isHitboxUnsafeEver(ax, ay))
+                if (!hitByNew) continue
+                if (allyTrapped[i]) return false
+                val allyOk = navigator.searchTacticalOrEscape(
+                    hazard = evalHazard,
+                    startCell = aCell,
+                    startMs = 0,
+                    startPosX = ax,
+                    startPosY = ay,
+                    startRemSubPx = 0L,
+                    speedLevel = DEFAULT_ALLY_SPEED_LEVEL,
+                    minEvalMs = fullHorizonMs,
+                    maxSearchMs = BotHazardModel.MAX_HORIZON_MS,
+                    requireEscapeAtEnd = true,
+                    scoringMode = false,
+                    inDangerMode = true,
+                    invulnEndMs = 0,
+                    canPassBox = false,
+                    avoidObstacles = false,
+                    cellStaticScore = null,
+                    safeDist = null,
+                    distToEnemy = null,
+                    localThreatDist = 0,
+                    prevDirIdx = -1,
+                    dirInertiaBonus = 0,
+                    startBlockedMask = 0,
+                )
+                if (!allyOk) return false
+            }
+        }
+
+        return true
+    }
+
     companion object {
         const val BRAIN_ID = "tactical"
+        private const val SLOW_VEHICLE_MAX_SPEED_LEVEL = 3
+        private const val DISMOUNT_MAX_WAIT_MS = 4_000
+        private const val DISMOUNT_POST_UNLOCK_MARGIN_MS = 450
+        private const val DISMOUNT_ENEMY_MARGIN_MS = 300
         private const val LOCAL_THREAT_DIST = 6
         private const val MAX_BOMB_SITE_DIST = 6
         private const val TOP_BOMB_CANDIDATES = 4

@@ -12,6 +12,16 @@ internal class MacroPlan {
         RAIL_WAYPOINTS,
         TOUCH_RECT,
         PUSH_BOX,
+        /** 主动吃火模式：当前用于炸掉龟速载具下马，并预留给 2v2 队友掩护下自杀式换命袭击。 */
+        SELF_BLAST,
+    }
+
+    enum class SelfBlastReason {
+        NONE,
+        /** 骑上龟速载具（慢乌龟/破飞艇等）后主动吃火下马恢复步行移速。 */
+        DISMOUNT_VEHICLE,
+        /** 预留语义：2v2 队友掩护下对落单敌人发动自杀式封杀，由队友营救或自救针脱困。 */
+        SACRIFICE_ATTACK,
     }
 
     var mode: Mode = Mode.IDLE
@@ -31,12 +41,19 @@ internal class MacroPlan {
     var pushStandCell: Int = -1
     var pushDirIdx: Int = -1
 
+    // SELF_BLAST 模式参数（主动吃火站位、动机与护盾放行闸门）
+    var selfBlastReason: SelfBlastReason = SelfBlastReason.NONE
+    var blastStandCell: Int = -1
+    var blastTargetSlotId: Int = -1
+    var blastRescuerSlotId: Int = -1
+    var allowHitOnStandCell: Boolean = false
+
     // 单次消费的瞬发动作（仅在重规划当帧置位，派发后立即清零，绝不在节流帧重复误发）
     var pendingPlaceBomb: Boolean = false
     var pendingUseActiveItem: Boolean = false
     var pendingActiveItemDirIdx: Int = -1
 
-    /** 是否处于逃生、救人/补刀、破锁推箱或战略跨网等高优紧迫态（为 true 时跳过常规巡航防抖压制）。 */
+    /** 是否处于逃生、救人/补刀、破锁推箱、主动吃火或战略跨网等高优紧迫态（为 true 时跳过常规巡航防抖压制）。 */
     var isUrgentOrDanger: Boolean = false
 
     fun clearAll() {
@@ -52,6 +69,11 @@ internal class MacroPlan {
         rectMaxY = 0
         pushStandCell = -1
         pushDirIdx = -1
+        selfBlastReason = SelfBlastReason.NONE
+        blastStandCell = -1
+        blastTargetSlotId = -1
+        blastRescuerSlotId = -1
+        allowHitOnStandCell = false
         pendingPlaceBomb = false
         pendingUseActiveItem = false
         pendingActiveItemDirIdx = -1
@@ -123,5 +145,28 @@ internal class MacroPlan {
         this.pushStandCell = standCell
         this.pushDirIdx = pushDirIdx
         isUrgentOrDanger = mustBreakout || standCell >= 0
+    }
+
+    fun setSelfBlast(
+        reason: SelfBlastReason,
+        firstDir: Int,
+        firstWp: Int,
+        secondWp: Int = -1,
+        standCell: Int,
+        allowHitOnStandCell: Boolean,
+        targetSlotId: Int = -1,
+        rescuerSlotId: Int = -1,
+    ) {
+        mode = Mode.SELF_BLAST
+        preferredFirstDir = firstDir
+        firstWaypointCell = firstWp
+        secondWaypointCell = secondWp
+        goalCell = standCell
+        this.selfBlastReason = reason
+        this.blastStandCell = standCell
+        this.blastTargetSlotId = targetSlotId
+        this.blastRescuerSlotId = rescuerSlotId
+        this.allowHitOnStandCell = allowHitOnStandCell
+        isUrgentOrDanger = true
     }
 }

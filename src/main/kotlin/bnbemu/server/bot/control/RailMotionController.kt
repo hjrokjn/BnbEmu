@@ -45,7 +45,54 @@ internal class RailMotionController {
             MacroPlan.Mode.RAIL_WAYPOINTS -> trackRailWaypoints(
                 plan, hazard, selfCell, selfPosX, selfPosY, selfRemSubPx, speedLevel, canPassBox, invulnEndMs,
             )
+            MacroPlan.Mode.SELF_BLAST -> trackSelfBlast(
+                plan, hazard, selfCell, selfPosX, selfPosY, selfRemSubPx, speedLevel, canPassBox, invulnEndMs,
+            )
         }
+    }
+
+    private fun trackSelfBlast(
+        plan: MacroPlan,
+        hazard: BotHazardModel,
+        selfCell: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        selfRemSubPx: Long,
+        speedLevel: Int,
+        canPassBox: Boolean,
+        invulnEndMs: Int,
+    ): Int {
+        val standCell = plan.blastStandCell
+        if (standCell !in 0 until hazard.cellCount) return -1
+        if (selfCell == standCell) {
+            // 站在目标吃火格内：尽量向格心收敛，确保 32×15 脚底框稳稳落在水柱覆盖区内（>= 320 px²）
+            val cols = hazard.cols
+            val sr = standCell / cols
+            val sc = standCell % cols
+            val cx = BotHazardModel.cellCenterX(sc)
+            val cy = BotHazardModel.cellCenterY(sr)
+            val dx = cx - selfPosX
+            val dy = cy - selfPosY
+            if (abs(dx) <= 2 && abs(dy) <= 2) return -1
+            val primaryDir = if (abs(dx) >= abs(dy)) {
+                if (dx < 0) 0 else 2
+            } else {
+                if (dy < 0) 1 else 3
+            }
+            cursor.set(selfPosX, selfPosY, selfRemSubPx)
+            hazard.stepKinematics(cursor, BotHazardModel.DIR_ENUMS[primaryDir], speedLevel, 30L, 0, canPassBox)
+            if (cursor.moved &&
+                SimConfig.pixelToGridRow(cursor.posY, hazard.rows) == sr &&
+                SimConfig.pixelToGridCol(cursor.posX, cols) == sc &&
+                abs(cursor.posX - cx) + abs(cursor.posY - cy) < abs(dx) + abs(dy)
+            ) {
+                return primaryDir
+            }
+            return -1
+        }
+        return trackRailWaypoints(
+            plan, hazard, selfCell, selfPosX, selfPosY, selfRemSubPx, speedLevel, canPassBox, invulnEndMs,
+        )
     }
 
     private fun trackPushBox(

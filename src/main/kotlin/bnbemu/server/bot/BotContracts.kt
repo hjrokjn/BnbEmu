@@ -174,6 +174,7 @@ interface BattleObservationView {
     fun slotBombPower(slotId: Int): Int
     fun slotMaxBombPower(slotId: Int): Int = slotBombPower(slotId)
     fun slotSpeedLevel(slotId: Int): Int = 5
+    fun slotBaseSpeedLevel(slotId: Int): Int = slotSpeedLevel(slotId)
     fun slotMaxSpeedLevel(slotId: Int): Int = slotSpeedLevel(slotId)
     fun slotSpeedPxPerSec(slotId: Int): Long
     fun slotIsRiding(slotId: Int): Boolean = false
@@ -262,6 +263,7 @@ interface BattleObservationView {
     val selfBombPower: Int get() = slotBombPower(selfSlotId)
     val selfMaxBombPower: Int get() = slotMaxBombPower(selfSlotId)
     val selfSpeedLevel: Int get() = slotSpeedLevel(selfSlotId)
+    val selfBaseSpeedLevel: Int get() = slotBaseSpeedLevel(selfSlotId)
     val selfMaxSpeedLevel: Int get() = slotMaxSpeedLevel(selfSlotId)
     val selfSpeedPxPerSec: Long get() = slotSpeedPxPerSec(selfSlotId)
     val selfIsRiding: Boolean get() = slotIsRiding(selfSlotId)

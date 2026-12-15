@@ -45,19 +45,41 @@ internal class KinematicSafetyShield {
         proposedDirIdx: Int,
         proposedPlaceBomb: Boolean,
         alreadyUsingActiveItem: Boolean,
+        allowIntentionalHitAtCell: Int = -1,
     ) {
         outForceShield = false
         outPlaceBomb = proposedPlaceBomb
 
+        val selfCell = selfRow * hazard.cols + selfCol
+
         // 1) 放泡硬护栏：严禁在固定钉子格或当前活跃火焰格无保护落泡自杀
         if (outPlaceBomb) {
-            val selfCell = selfRow * hazard.cols + selfCol
             if (selfCell !in 0 until hazard.cellCount ||
                 (hazard.isPinTile[selfCell] && invulnEndMs < 650) ||
                 (hazard.cellFlameRemMs[selfCell] > 0 && invulnEndMs <= hazard.cellFlameRemMs[selfCell])
             ) {
                 outPlaceBomb = false
             }
+        }
+
+        // 1.5) 主动吃火模式（MacroPlan.Mode.SELF_BLAST）受控放行：
+        //      规划层已校验硬直后/团队安全，当角色位于允许吃火的目标格内时，放行原地等爆或格内微调归心，且禁止自动开盾抵消下马
+        if (allowIntentionalHitAtCell >= 0 && selfCell == allowIntentionalHitAtCell) {
+            if (proposedDirIdx !in 0..3) {
+                outDirIdx = -1
+                return
+            }
+            val dirEnum = BotHazardModel.DIR_ENUMS[proposedDirIdx]
+            cursor.set(selfPosX, selfPosY, selfRemSubPx)
+            hazard.stepKinematics(cursor, dirEnum, speedLevel, NOMINAL_TICK_MS, 0, canPassBox)
+            val nextR = bnbemu.server.sim.SimConfig.pixelToGridRow(cursor.posY, hazard.rows)
+            val nextC = bnbemu.server.sim.SimConfig.pixelToGridCol(cursor.posX, hazard.cols)
+            if (nextR * hazard.cols + nextC == allowIntentionalHitAtCell) {
+                outDirIdx = proposedDirIdx
+                return
+            }
+            outDirIdx = -1
+            return
         }
 
         val checkNow = max(0, invulnEndMs)

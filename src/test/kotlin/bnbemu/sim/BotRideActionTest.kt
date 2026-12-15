@@ -620,4 +620,147 @@ class BotRideActionTest {
             if (ch.isOpen) ch.finishAndReleaseAll()
         }
     }
+
+    @Test
+    fun `tactical Bot 骑上慢乌龟在安全空地主动放泡自炸下马并恢复步行移速`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(mountLockMs = 0L, dismountLockMs = 1_500L, dismountInvulnMs = 1_500L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 3)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        val baseSpeedLevel = sim.observationView(0).selfBaseSpeedLevel
+        assertTrue(baseSpeedLevel > 2, "测试前提：角色原步行移速应高于慢乌龟")
+
+        // 模拟骑上慢乌龟 (itemType=27, speedLevel=2)
+        sim.applyItemToSlot(0, 27)
+        assertTrue(sim.isRiding(0))
+        assertEquals(2, sim.observationView(0).selfSpeedLevel)
+
+        val brain = BotBrainRegistry.create("tactical")
+        var dismounted = false
+        repeat(180) { // ~5.4s，覆盖落泡 + 3s 引爆 + 下马
+            val obs = sim.observationView(0)
+            val intent = brain.decideBattle(obs)
+            sim.setIntent(0, intent.move, intent.placeBomb, intent.useActiveItem, intent.activeItemDir)
+            sim.step(30L)
+            if (!sim.isRiding(0)) {
+                dismounted = true
+            }
+            assertFalse(sim.slot(0)!!.isTrapped, "自炸下马期间绝不能被困气泡")
+        }
+        assertTrue(dismounted, "tactical Bot 骑上慢乌龟后应主动落泡并原地等爆脱掉坐骑")
+        assertFalse(sim.isRiding(0))
+        assertEquals(baseSpeedLevel, sim.observationView(0).selfSpeedLevel, "下马后应恢复原步行移速")
+    }
+
+    @Test
+    fun `tactical Bot 骑上破飞艇浮在箱子上时先飞到空地再自炸下马`() {
+        val grid = openGrid().also { g ->
+            g[3 * 7 + 3] = InitialCellTile(TileKind.BOX, durability = 1)
+        }
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(mountLockMs = 0L, dismountLockMs = 1_500L, dismountInvulnMs = 1_500L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 3)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        val baseSpeedLevel = sim.observationView(0).selfBaseSpeedLevel
+
+        // 骑上破飞艇 (itemType=29, speedLevel=2, canPassBox=true) 且正停在箱子格 (3,3)
+        sim.applyItemToSlot(0, 29)
+        assertTrue(sim.isRiding(0))
+        assertEquals(2, sim.observationView(0).selfSpeedLevel)
+        assertTrue(sim.observationView(0).selfCanPassBox)
+
+        val brain = BotBrainRegistry.create("tactical")
+        var dismounted = false
+        repeat(240) { // ~7.2s，留足从箱子飞到相邻空地再自炸下马的时间
+            val obs = sim.observationView(0)
+            val intent = brain.decideBattle(obs)
+            sim.setIntent(0, intent.move, intent.placeBomb, intent.useActiveItem, intent.activeItemDir)
+            sim.step(30L)
+            if (!sim.isRiding(0)) {
+                dismounted = true
+            }
+            assertFalse(sim.slot(0)!!.isTrapped, "破飞艇自炸下马不应进泡")
+        }
+        assertTrue(dismounted, "骑上破飞艇后应先离开箱子格飞至空地再自炸下马")
+        val s = sim.slot(0)!!
+        assertTrue(sim.board.tileKindAt(s.gridRow, s.gridCol).walkable, "下马后必须位于可步行空地而非卡在箱子内")
+        assertEquals(baseSpeedLevel, sim.observationView(0).selfSpeedLevel)
+    }
+
+    @Test
+    fun `tactical Bot 骑上高速载具（真飞艇）不会自炸下马`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(mountLockMs = 0L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 3)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        sim.applyItemToSlot(0, 25) // 真飞艇 speedLevel=10
+        val brain = BotBrainRegistry.create("tactical")
+        repeat(150) {
+            val obs = sim.observationView(0)
+            val intent = brain.decideBattle(obs)
+            sim.setIntent(0, intent.move, intent.placeBomb, intent.useActiveItem, intent.activeItemDir)
+            sim.step(30L)
+        }
+        assertTrue(sim.isRiding(0), "真飞艇（高速载具）不应触发自炸下马")
+    }
+
+    @Test
+    fun `tactical Bot 骑慢乌龟但敌方近距离威胁时拒绝原地自炸`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(mountLockMs = 0L, dismountLockMs = 1_500L, dismountInvulnMs = 1_500L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 2)
+        val (e0x, e0y) = px(3, 4) // 仅距 2 格，在硬直解冻前即可贴脸封口
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, spawnPosX = e0x, spawnPosY = e0y),
+            ),
+        )
+        sim.applyItemToSlot(0, 27) // 慢乌龟
+        val brain = BotBrainRegistry.create("tactical")
+        val intent = brain.decideBattle(sim.observationView(0))
+        // 若真触发原地自炸，会 placeBomb=true 且 move=NONE 原地等爆；有近距离敌人时不得原地自炸等硬直
+        assertFalse(intent.placeBomb && intent.move == BotMoveDirection.NONE, "敌方贴近时不应触发原地自炸下马")
+    }
+
+    @Test
+    fun `tactical Bot 骑慢乌龟但正处于护盾生效期时不会主动踩火破盾下马`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(mountLockMs = 0L, enableAutoOutcome = false),
+        )
+        val (p0x, p0y) = px(3, 3)
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = p0x, spawnPosY = p0y)),
+        )
+        sim.applyItemToSlot(0, 27) // 慢乌龟
+        sim.slot(0)!!.shieldUntilMs = sim.nowMs + 5_000L
+        val brain = BotBrainRegistry.create("tactical")
+        val intent = brain.decideBattle(sim.observationView(0))
+        assertFalse(intent.placeBomb, "开盾期间踩火只会破盾不会下马，不应触发自炸")
+    }
 }

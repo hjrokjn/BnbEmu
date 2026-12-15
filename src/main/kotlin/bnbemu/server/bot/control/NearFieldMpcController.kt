@@ -48,6 +48,7 @@ internal class NearFieldMpcController {
         enemyCount: Int,
     ): Boolean {
         if (plan.mode == MacroPlan.Mode.PUSH_BOX) return false
+        if (plan.mode == MacroPlan.Mode.SELF_BLAST && plan.allowHitOnStandCell) return false
 
         // 1) 近距存在受困队友或受困敌人（<= 72px，覆盖同格及相邻格边缘跨界碰触）
         for (i in 0 until allyCount) {

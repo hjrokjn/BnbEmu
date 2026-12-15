@@ -2075,6 +2075,7 @@ class BattleSimulation(
         override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
         override fun slotMaxBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombPower ?: 1
         override fun slotSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.effectiveSpeedLevel ?: 5
+        override fun slotBaseSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.speedLevel ?: 5
         override fun slotMaxSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxSpeedLevel ?: 5
         override fun slotSpeedPxPerSec(slotId: Int): Long =
             slots.getOrNull(slotId)?.stats?.speedPxPerSec ?: DEFAULT_FALLBACK_SPEED_PX_PER_SEC
