@@ -316,6 +316,27 @@ class BotActiveItemTest {
             val brainB = factory().also { it.reset() }
             val intent = brainB.decideBattle(simAlly.observationView(0))
             assertFalse(intent.useActiveItem, "$name 队友位于水柱范围内时不得射飞镖坑队友")
+
+            // 场景 C：远处敌人正站在无关残留火焰中（如刚下马无敌），不得误判命中而射爆身旁无关水泡
+            val simFlame = BattleSimulation(width = 8, height = 5, config = SimConfig(flameWindowMs = 570L, enableAutoOutcome = false))
+            simFlame.reset(
+                initialTiles = Array(5 * 8) { InitialCellTile.EMPTY },
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = px(2, 1).first, spawnPosY = px(2, 1).second),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = px(0, 6).first, spawnPosY = px(0, 6).second),
+                ),
+            )
+            simFlame.applyItemToSlot(0, dartItemType)
+            // 敌人身旁一颗水泡刚引爆，在 (0,6) 留下 570ms 残留火焰（敌人非模拟/无敌未受困）
+            simFlame.registerBomb(bombId = 2001, ownerSlotId = 1, row = 0, col = 7, power = 1, fuseMs = 30L)
+            // Bot 身旁 (4,1) 有颗与敌人毫无关系的远端水泡
+            simFlame.registerBomb(bombId = 2002, ownerSlotId = 0, row = 4, col = 1, power = 1, fuseMs = 2_500L)
+            simFlame.step(30L)
+            assertTrue(simFlame.board.flameRemainingMsAt(0, 6, simFlame.nowMs) > 300L)
+
+            val brainC = factory().also { it.reset() }
+            val intentC = brainC.decideBattle(simFlame.observationView(0))
+            assertFalse(intentC.useActiveItem, "$name 远处敌人处于无关残留火焰中时，不得误射身旁无关水泡")
         }
     }
 

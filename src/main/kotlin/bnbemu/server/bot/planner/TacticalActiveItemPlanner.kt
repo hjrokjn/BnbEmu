@@ -548,7 +548,7 @@ internal class TacticalActiveItemPlanner {
             }
             if (hurtsAlly) continue
 
-            // 3) 评估对未受困敌人的瞬爆命中（含敌人脚底探入水柱）
+            // 3) 评估对未受困敌人的瞬爆命中（含敌人脚底探入水柱；排除敌人原本在基础危险场内已受威胁的伪命中）
             var hitEnemies = 0
             var bonus = 0
             for (e in 0 until enemyCount) {
@@ -559,6 +559,9 @@ internal class TacticalActiveItemPlanner {
                 val hitsEnemy = simHazard.isCellUnsafeMsRange(eCell, delayMs, delayMs + 150) ||
                     ((ex > 0 || ey > 0) && simHazard.isHitboxUnsafeMsRange(ex, ey, delayMs, delayMs + 150))
                 if (hitsEnemy) {
+                    val baseAlreadyHit = hazard.isCellUnsafeMsRange(eCell, delayMs, delayMs + 150) ||
+                        ((ex > 0 || ey > 0) && hazard.isHitboxUnsafeMsRange(ex, ey, delayMs, delayMs + 150))
+                    if (baseAlreadyHit) continue
                     hitEnemies++
                     val eEscapes = simHazard.countEscapeDirsAtMs(eCell, delayMs, stepMs, false, false)
                     if (eEscapes <= 2) bonus += 500

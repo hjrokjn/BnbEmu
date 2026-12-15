@@ -573,14 +573,16 @@ internal class BotActiveItemPlanner {
             }
             if (hurtsAlly) continue
 
-            // 3) 评估对未受困敌人的瞬爆命中收益
+            // 3) 评估对未受困敌人的瞬爆命中收益（排除敌人原本在基础危险场内已受威胁的伪命中）
             var hitEnemies = 0
             var bonus = 0
             for (e in 0 until enemyCount) {
                 if (enemyTrapped[e]) continue
                 val eCell = enemyCells[e]
                 // 命中窗口覆盖敌人当前格（水柱在 delayMs 爆发，持续 flameMs）
-                if (simGrid.isUnsafeMsRange(eCell, delayMs, delayMs + 150)) {
+                if (simGrid.isUnsafeMsRange(eCell, delayMs, delayMs + 150) &&
+                    !grid.isUnsafeMsRange(eCell, delayMs, delayMs + 150)
+                ) {
                     hitEnemies++
                     val eEscapes = simGrid.countEscapeDirs(eCell, delayMs / BotSpaceTimeGrid.BUCKET_MS, false, false)
                     if (eEscapes <= 2) bonus += 500
