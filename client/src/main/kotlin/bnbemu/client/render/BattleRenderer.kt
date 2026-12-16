@@ -6,6 +6,7 @@ import bnbemu.client.bridge.FlameCellAnim
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.bridge.VisualEffect
 import bnbemu.client.driver.BattleDriver
+import bnbemu.client.driver.LocalPlayDriver
 import bnbemu.data.ActiveItemKind
 import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
@@ -138,11 +139,17 @@ class BattleRenderer : Disposable {
             (boardH + FRAME_PAD * 2).toFloat(),
         )
         // 顶部状态文字直接绘制在蓝色背景层上（先于实体绘制，不会盖住最上行角色的头顶）
-        val stateTag = if (paused) "PAUSED" else "PLAY ${formatSpeed(playbackSpeed)}"
+        val stateTag = if (paused) "PAUSED" else if (driver is LocalPlayDriver) "LIVE" else "PLAY ${formatSpeed(playbackSpeed)}"
         val gfxTag = if (useSprites) "BIN" else "GEO"
-        val sec = sim.elapsedMs / 1000.0
-        val headerText =
+        val headerText = if (driver is LocalPlayDriver) {
+            val remainSec = ((driver.matchTimeoutMs - sim.elapsedMs).coerceAtLeast(0L) / 1000L).toInt()
+            val mm = remainSec / 60
+            val ss = remainSec % 60
+            "${driver.modeLabel} | TIME ${String.format("%02d:%02d", mm, ss)} | $stateTag [$gfxTag]"
+        } else {
+            val sec = sim.elapsedMs / 1000.0
             "${driver.modeLabel} | tick ${driver.currentTick}/${driver.totalTicks ?: "-"} (${String.format("%.1fs", sec)}) | $stateTag [$gfxTag]"
+        }
         font.setColor(0f, 0.14f, 0.34f, 0.85f)
         font.draw(batch, headerText, 15f, 10f)
         font.setColor(Color.WHITE)
@@ -927,15 +934,17 @@ class BattleRenderer : Disposable {
             cardY += 80f
         }
 
-        // 底部回放进度条（位于地图圆角边框下方）
+        // 底部栏：回放模式显示可拖拽进度条，本地模式显示操作提示栏
         shape.setColor(0.03f, 0.24f, 0.52f, 1f)
         shape.rect(timelineRect.x - 1f, timelineRect.y - 1f, timelineRect.width + 2f, timelineRect.height + 2f)
         shape.setColor(0.02f, 0.19f, 0.42f, 1f)
         shape.rect(timelineRect.x, timelineRect.y, timelineRect.width, timelineRect.height)
-        shape.setColor(0.24f, 0.72f, 1.0f, 1f)
-        shape.rect(timelineRect.x, timelineRect.y, timelineRect.width * progress, timelineRect.height)
-        shape.setColor(Color.WHITE)
-        shape.rect(timelineRect.x + timelineRect.width * progress - 2f, timelineRect.y - 2f, 4f, timelineRect.height + 4f)
+        if (driver.isSeekable) {
+            shape.setColor(0.24f, 0.72f, 1.0f, 1f)
+            shape.rect(timelineRect.x, timelineRect.y, timelineRect.width * progress, timelineRect.height)
+            shape.setColor(Color.WHITE)
+            shape.rect(timelineRect.x + timelineRect.width * progress - 2f, timelineRect.y - 2f, 4f, timelineRect.height + 4f)
+        }
 
         val outcome = sim.outcome ?: sim.pendingOutcome
         if (outcome != null) {
@@ -984,13 +993,23 @@ class BattleRenderer : Disposable {
             }
         }
 
+        if (!driver.isSeekable) {
+            smallFont.setColor(0.86f, 0.94f, 1f, 1f)
+            smallFont.draw(
+                batch,
+                "Move: Arrows/WASD   Bomb: Space/Z   Item: Ctrl/Shift/X   Pause: P   Restart: R",
+                timelineRect.x + 8f,
+                timelineRect.y + 2f,
+            )
+        }
+
         smallFont.setColor(0.86f, 0.93f, 1f, 1f)
-        smallFont.draw(
-            batch,
-            "Space:Play ,/.:Step [/]:Spd R:Reset F1-F3:Dbg F4:Gfx",
-            636f,
-            576f,
-        )
+        val hotkeyHint = if (driver.isSeekable) {
+            "Space:Play ,/.:Step [/]:Spd R:Reset F1-F3:Dbg F4:Gfx"
+        } else {
+            "P:Pause R:Restart F1-F3:Dbg F4:Gfx"
+        }
+        smallFont.draw(batch, hotkeyHint, 636f, 576f)
 
         if (outcome != null) {
             val title = when (outcome) {
@@ -1000,12 +1019,12 @@ class BattleRenderer : Disposable {
             font.setColor(1f, 0.92f, 0.35f, 1f)
             font.draw(batch, title, boardX + 215f, boardY + 236f)
             smallFont.setColor(Color.WHITE)
-            smallFont.draw(
-                batch,
-                "Press R to replay or drag timeline below",
-                boardX + 185f,
-                boardY + 266f,
-            )
+            val endHint = if (driver.isSeekable) {
+                "Press R to replay or drag timeline below"
+            } else {
+                "Press R to play again"
+            }
+            smallFont.draw(batch, endHint, boardX + 185f, boardY + 266f)
         }
         batch.end()
     }

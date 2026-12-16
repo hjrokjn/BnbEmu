@@ -3,8 +3,10 @@ package bnbemu.client.screen
 import bnbemu.client.assets.SpriteRepository
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.driver.BattleDriver
+import bnbemu.client.driver.LocalPlayDriver
 import bnbemu.client.render.BattleRenderer
 import bnbemu.client.render.RenderDebugOptions
+import bnbemu.server.bot.BotMoveDirection
 import com.badlogic.gdx.Gdx
 import com.badlogic.gdx.Input
 import com.badlogic.gdx.ScreenAdapter
@@ -40,6 +42,7 @@ class BattleScreen(
     private var accumulatorMs = 0f
     private var animTimeSec = 0f
     private var draggingTimeline = false
+    private val heldDirections = ArrayList<BotMoveDirection>(4)
 
     init {
         bridge.syncImmediate(driver.sim)
@@ -113,14 +116,26 @@ class BattleScreen(
             Gdx.app.exit()
             return
         }
-        if (Gdx.input.isKeyJustPressed(Input.Keys.SPACE)) {
-            paused = !paused
-        }
         if (Gdx.input.isKeyJustPressed(Input.Keys.R)) {
             driver.reset()
             bridge.syncImmediate(driver.sim)
             accumulatorMs = 0f
             paused = false
+            heldDirections.clear()
+        }
+        if (Gdx.input.isKeyJustPressed(Input.Keys.F1)) debug.showGrid = !debug.showGrid
+        if (Gdx.input.isKeyJustPressed(Input.Keys.F2)) debug.showDangerMap = !debug.showDangerMap
+        if (Gdx.input.isKeyJustPressed(Input.Keys.F3)) debug.showHitboxes = !debug.showHitboxes
+        if (Gdx.input.isKeyJustPressed(Input.Keys.F4)) debug.useRealSprites = !debug.useRealSprites
+
+        val localDriver = driver as? LocalPlayDriver
+        if (localDriver != null) {
+            handleLocalPlayInput(localDriver)
+            return
+        }
+
+        if (Gdx.input.isKeyJustPressed(Input.Keys.SPACE)) {
+            paused = !paused
         }
         if (Gdx.input.isKeyJustPressed(Input.Keys.LEFT_BRACKET)) {
             speedIndex = (speedIndex - 1).coerceAtLeast(0)
@@ -140,10 +155,50 @@ class BattleScreen(
             paused = true
             seekTo((driver.currentTick - 1).coerceAtLeast(0))
         }
-        if (Gdx.input.isKeyJustPressed(Input.Keys.F1)) debug.showGrid = !debug.showGrid
-        if (Gdx.input.isKeyJustPressed(Input.Keys.F2)) debug.showDangerMap = !debug.showDangerMap
-        if (Gdx.input.isKeyJustPressed(Input.Keys.F3)) debug.showHitboxes = !debug.showHitboxes
-        if (Gdx.input.isKeyJustPressed(Input.Keys.F4)) debug.useRealSprites = !debug.useRealSprites
+    }
+
+    private fun handleLocalPlayInput(localDriver: LocalPlayDriver) {
+        if (Gdx.input.isKeyJustPressed(Input.Keys.P)) {
+            paused = !paused
+        }
+        if (paused) {
+            localDriver.setMoveDirection(BotMoveDirection.NONE)
+            return
+        }
+
+        // 方向键 / WASD：后按优先栈，转弯时无需先松开原方向键
+        updateHeldDirection(BotMoveDirection.LEFT, Input.Keys.LEFT, Input.Keys.A)
+        updateHeldDirection(BotMoveDirection.RIGHT, Input.Keys.RIGHT, Input.Keys.D)
+        updateHeldDirection(BotMoveDirection.UP, Input.Keys.UP, Input.Keys.W)
+        updateHeldDirection(BotMoveDirection.DOWN, Input.Keys.DOWN, Input.Keys.S)
+        val activeDir = heldDirections.lastOrNull() ?: BotMoveDirection.NONE
+        localDriver.setMoveDirection(activeDir)
+
+        if (Gdx.input.isKeyJustPressed(Input.Keys.SPACE) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.Z) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.J)
+        ) {
+            localDriver.queuePlaceBomb()
+        }
+        if (Gdx.input.isKeyJustPressed(Input.Keys.CONTROL_LEFT) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.CONTROL_RIGHT) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.SHIFT_LEFT) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.X) ||
+            Gdx.input.isKeyJustPressed(Input.Keys.K)
+        ) {
+            localDriver.queueUseActiveItem(activeDir)
+        }
+    }
+
+    private fun updateHeldDirection(dir: BotMoveDirection, primaryKey: Int, secondaryKey: Int) {
+        val pressed = Gdx.input.isKeyPressed(primaryKey) || Gdx.input.isKeyPressed(secondaryKey)
+        val justPressed = Gdx.input.isKeyJustPressed(primaryKey) || Gdx.input.isKeyJustPressed(secondaryKey)
+        if (!pressed) {
+            heldDirections.remove(dir)
+        } else if (justPressed || dir !in heldDirections) {
+            heldDirections.remove(dir)
+            heldDirections.add(dir)
+        }
     }
 
     private fun handleTimelineDrag() {
