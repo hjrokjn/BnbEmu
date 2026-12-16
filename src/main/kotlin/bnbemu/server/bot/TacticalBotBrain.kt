@@ -1922,13 +1922,14 @@ class TacticalBotBrain(
         canPassBox: Boolean,
     ): Int {
         val cellPx = SimConfig.CELL_PX
+        val inset = SimConfig.BOMB_COLLISION_INSET_PX
         val hasPose = selfPosX != 0 || selfPosY != 0
         val effX = if (hasPose) selfPosX else BotHazardModel.cellCenterX(selfCol)
         val effY = if (hasPose) selfPosY else BotHazardModel.cellCenterY(selfRow)
-        val curMinCol = effX / cellPx
-        val curMaxCol = (effX + cellPx - 1) / cellPx
-        val curMinRow = (effY - (cellPx - 1)) / cellPx
-        val curMaxRow = effY / cellPx
+        val curMinCol = (effX + inset) / cellPx
+        val curMaxCol = (effX + cellPx - 1 - inset) / cellPx
+        val curMinRow = (effY - (cellPx - 1) + inset) / cellPx
+        val curMaxRow = (effY - inset) / cellPx
 
         var mask = 0
         for (d in 0 until 4) {

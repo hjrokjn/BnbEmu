@@ -179,7 +179,6 @@ class BattleSimulation(
             s.pushTargetCell = -1
             s.pushDir = BotMoveDirection.NONE
             s.pushHoldMs = 0L
-            s.lastBombAtMs = startNowMs - config.minBombCooldownMs
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
             s.intentUseActiveItem = false
@@ -1344,13 +1343,8 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return -1
         if (phase == SimPhase.FINISHED || !s.hasSeat || !s.isAlive || s.isTrapped) return -1
         if (s.isRideAnimLocked(nowMs)) return -1
-        if (nowMs - s.lastBombAtMs < config.minBombCooldownMs) return -1
         if (activeBombsBySlot[slotId] >= s.stats.bombCapacity) return -1
-        val token = placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
-        if (token >= 0) {
-            s.lastBombAtMs = nowMs
-        }
-        return token
+        return placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
     }
 
     fun placeBotBomb(
@@ -2029,7 +2023,6 @@ class BattleSimulation(
         override val boardCols: Int get() = this@BattleSimulation.width
         override val bombFuseMs: Long get() = this@BattleSimulation.config.bombFuseMs
         override val flameWindowMs: Long get() = this@BattleSimulation.board.flameWindowMs
-        override val minBombCooldownMs: Long get() = this@BattleSimulation.config.minBombCooldownMs
         override val boxPushHoldMs: Long get() = this@BattleSimulation.config.boxPushHoldMs
 
         override fun tileKindAt(row: Int, col: Int): TileKind = board.tileKindAt(row, col)
@@ -2129,12 +2122,6 @@ class BattleSimulation(
             val s = slots.getOrNull(slotId) ?: return 0L
             if (!s.isTrapped || s.trappedUntilMs <= 0L) return 0L
             return (s.trappedUntilMs - this@BattleSimulation.nowMs).coerceAtLeast(0L)
-        }
-
-        override fun slotBombCooldownRemainingMs(slotId: Int): Long {
-            val s = slots.getOrNull(slotId) ?: return 0L
-            return (s.lastBombAtMs + this@BattleSimulation.config.minBombCooldownMs - this@BattleSimulation.nowMs)
-                .coerceAtLeast(0L)
         }
 
         override fun slotFacingDir(slotId: Int): BotMoveDirection =

@@ -616,6 +616,22 @@ internal class BotPixelGoal {
                     if (grid.bombAtCell[cell] >= 0 && !alreadyIn) return false
                 }
             }
+            val inset = SimConfig.BOMB_COLLISION_INSET_PX
+            val curBombMinCol = Math.floorDiv(curX + inset, cellPx)
+            val curBombMaxCol = Math.floorDiv(curX + cellPx - 1 - inset, cellPx)
+            val curBombMinRow = Math.floorDiv(curY - (cellPx - 1) + inset, cellPx)
+            val curBombMaxRow = Math.floorDiv(curY - inset, cellPx)
+            val nextBombMinCol = (nextLeft + inset) / cellPx
+            val nextBombMaxCol = (nextRight - inset) / cellPx
+            val nextBombMinRow = (nextTop + inset) / cellPx
+            val nextBombMaxRow = (nextBottom - inset) / cellPx
+            for (r in nextBombMinRow..nextBombMaxRow) {
+                val rowBase = r * cols
+                for (c in nextBombMinCol..nextBombMaxCol) {
+                    val alreadyInBomb = r in curBombMinRow..curBombMaxRow && c in curBombMinCol..curBombMaxCol
+                    if (grid.bombAtCell[rowBase + c] >= 0 && !alreadyInBomb) return false
+                }
+            }
             return true
         }
     }

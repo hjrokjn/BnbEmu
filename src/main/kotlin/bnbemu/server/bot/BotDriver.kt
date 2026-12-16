@@ -187,7 +187,6 @@ class BotBattleRunner(
                 }
                 simSlot.lastMoveDir = BotMoveDirection.DOWN
                 simSlot.moveRemainderSubPx = 0L
-                simSlot.lastBombAtMs = nowMs - sim.config.minBombCooldownMs
             }
 
             bots[state.slotId] = OnlineBotBinding(

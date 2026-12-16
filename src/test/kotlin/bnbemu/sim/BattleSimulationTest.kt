@@ -316,7 +316,6 @@ class BattleSimulationTest {
         val customConfig = SimConfig(
             bombFuseMs = 2_400L,
             flameWindowMs = 600L,
-            minBombCooldownMs = 400L,
             trappedTimeoutMs = 5_000L,
             dismountInvulnMs = 1_500L,
         )
@@ -335,7 +334,6 @@ class BattleSimulationTest {
         // 1) 仿真时序常量与 reset 同步更新 board.flameWindowMs
         assertEquals(2_400L, view.bombFuseMs)
         assertEquals(600L, view.flameWindowMs)
-        assertEquals(400L, view.minBombCooldownMs)
         assertEquals(600L, sim.board.flameWindowMs)
 
         // 2) 方块耐久、地面陷阱与穿箱载具通行判定
@@ -358,14 +356,14 @@ class BattleSimulationTest {
         assertTrue(view.isPassableForSlot(0, 2, 3))
         assertFalse(view.isPassableForSlot(0, 2, 4), "穿箱载具仍不可穿不可破坏墙体")
 
-        // 下马触发无敌保护窗口（本用例聚焦无敌窗口与放泡冷却联动，显式设 lockMs=0）
+        // 下马触发无敌保护窗口（本用例聚焦无敌窗口，显式设 lockMs=0）
         assertTrue(sim.dismountActor(0, lockMs = 0L))
         assertFalse(view.selfIsRiding)
         assertEquals(1_500L, view.selfInvulnRemainingMs)
         assertEquals(1_500L, view.slotInvulnRemainingMs(0))
         assertEquals(0L, view.selfRideAnimLockRemainingMs)
 
-        // 3) 角色属性上限、被动能力、朝向与放泡冷却
+        // 3) 角色属性上限、被动能力、朝向与放泡可用态
         val baseStats = BattleAttrCatalog.bomberStats(0)
         assertEquals(baseStats.maxBomb, view.selfMaxBombCapacity)
         assertEquals(baseStats.maxPower, view.selfMaxBombPower)
@@ -373,13 +371,11 @@ class BattleSimulationTest {
         assertEquals(baseStats.maxSpeed, view.selfMaxSpeedLevel)
         assertEquals(BotMoveDirection.DOWN, view.selfFacingDir)
         assertTrue(view.selfCanPlaceBombNow)
-        assertEquals(0L, view.selfBombCooldownRemainingMs)
 
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
         sim.step(100L)
         assertEquals(BotMoveDirection.RIGHT, view.selfFacingDir)
         assertEquals(1_400L, view.selfInvulnRemainingMs)
-        assertEquals(400L, view.selfBombCooldownRemainingMs)
         assertFalse(view.selfCanPlaceBombNow)
         assertEquals(1, view.bombCount)
         assertFalse(view.bombIsMovingAt(0))
@@ -401,7 +397,6 @@ class BattleSimulationTest {
         sim.syncClock(sim.nowMs + 250L)
         assertEquals(350, view.flameRemainingMsAt(0, 0))
         assertEquals(4_750L, view.slotTrappedRemainingMs(1))
-        assertEquals(150L, view.selfBombCooldownRemainingMs)
     }
 
     @Test
@@ -1139,5 +1134,130 @@ class BattleSimulationTest {
         // 4) 情侣针 rescueActor(grantInvuln = true) 同样赋予 990ms 无敌
         assertTrue(needleSim.rescueActor(0, saverSlotId = 0, x = 80, y = 119, grantInvuln = true))
         assertEquals(990L, needleSim.observationView(0).slotInvulnRemainingMs(0))
+    }
+
+    @Test
+    fun `bomb collision uses CA_exe dual-layer box (40x40 solid outside + 15px inset no-reverse)`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        // 水泡放在 (2, 3)：格范围 x=[120,159], y=[80,119]
+        // 1) 完全在泡泡外（四向靠近）时，水泡按 40×40 完整方块阻挡，1px 都不能探入
+        sim.reset(
+            initialTiles = openGrid(7, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 120, spawnPosY = 179),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        sim.registerBomb(bombId = 401, ownerSlotId = 1, row = 2, col = 3, power = 1, fuseMs = 10_000L)
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(120, sim.slots[0].posX)
+        assertEquals(159, sim.slots[0].posY, "外部向上靠近水泡 (2,3) 应停在格线 posY = 159（同普通方块）")
+
+        // 从上方 (1, 3) 向下靠近水泡 (2, 3)，应停在格线 posY = 79
+        sim.slots[0].posX = 120
+        sim.slots[0].posY = 59
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(79, sim.slots[0].posY, "外部向下靠近水泡 (2,3) 应停在格线 posY = 79（同普通方块）")
+
+        // 从右侧 (2, 4) 向左靠近水泡 (2, 3)，应停在格线 posX = 160
+        sim.slots[0].posX = 180
+        sim.slots[0].posY = 119
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.LEFT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(160, sim.slots[0].posX, "外部向左靠近水泡 (2,3) 应停在格线 posX = 160（同普通方块）")
+
+        // 从左侧 (2, 2) 向右靠近水泡 (2, 3)，应停在格线 posX = 80
+        sim.slots[0].posX = 60
+        sim.slots[0].posY = 119
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(80, sim.slots[0].posX, "外部向右靠近水泡 (2,3) 应停在格线 posX = 80（同普通方块）")
+
+        // 2) 从水泡内 (2,3) 向下走出至完全离开（posY=159）后掉头向上，被挡死在格线 posY=159
+        sim.slots[0].posX = 120
+        sim.slots[0].posY = 119
+        repeat(12) {
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+        }
+        assertTrue(sim.slots[0].posY >= 159)
+        repeat(12) {
+            sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(159, sim.slots[0].posY, "完全走出水泡后折返应挡在格线 posY = 159")
+
+        // 3) 走出 25~39px（posY = 154，40x40 盒仍重叠 5px，但 10x10 中心盒已脱离 row 2）再折返，最多退到 posY = 144，禁止穿回水泡
+        sim.slots[0].posX = 120
+        sim.slots[0].posY = 154
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(144, sim.slots[0].posY, "中心盒已脱离但 40x40 仍重叠时折返应被第二段碰撞挡在 posY = 144")
+
+        // 4) 仅走出 <= 24px（posY = 143，中心盒仍在 row 2）时允许回走
+        sim.slots[0].posX = 120
+        sim.slots[0].posY = 143
+        sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+        sim.step(30L)
+        assertTrue(sim.slots[0].posY < 143, "中心盒仍与水泡重叠时（posY=143）允许继续回走")
+
+        // 5) 贴水泡边缘拐角滑移：位于 (140, 159)，上方 (2,3) 有水泡、(2,4) 空地，按 UP 应向右滑齐绕过水泡
+        sim.slots[0].posX = 140
+        sim.slots[0].posY = 159
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+            sim.step(30L)
+        }
+        assertTrue(sim.slots[0].posX >= 160 && sim.slots[0].posY < 159, "贴水泡边按 UP 应拐角滑齐并绕入空地 (2,4)")
+    }
+
+    @Test
+    fun `default config has no bomb placement cooldown and allows immediate placement on adjacent cells`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = openGrid(7, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        sim.slots[0].stats.bombCapacity = 3
+        sim.slots[0].stats.speedLevel = 10
+
+        // 第 1 颗泡放在 (2, 2)
+        assertTrue(sim.tryPlaceBotBomb(0) >= 0)
+        assertEquals(1, sim.activeBombCountForSlot(0))
+        // 同格不能重复放
+        assertEquals(-1, sim.tryPlaceBotBomb(0))
+
+        // 仅前进 2 tick（60ms < 原先 350ms 冷却）切到 (2, 3)，容量允许时应立即可以放第 2 颗泡
+        repeat(2) {
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(3, sim.slots[0].gridCol)
+        assertTrue(sim.observationView(0).selfCanPlaceBombNow, "默认无冷却，跨格后应立即允许放泡")
+        assertTrue(sim.tryPlaceBotBomb(0) >= 0, "60ms 后在邻格应能立即连放第 2 颗泡")
+        assertEquals(2, sim.activeBombCountForSlot(0))
     }
 }

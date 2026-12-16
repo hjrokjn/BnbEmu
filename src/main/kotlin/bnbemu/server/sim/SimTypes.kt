@@ -44,8 +44,6 @@ data class SimConfig(
     val dismountInvulnMs: Long = 1_500L,
     /** 骑乘受击下马动画硬直时长（ms，对齐 CA.exe `sub_460A4A` `m_nShipRideCount = -50` 帧 × 30ms；期间角色禁止移动/放泡，客户端亦拦截 UDP Move）。 */
     val dismountLockMs: Long = DEFAULT_DISMOUNT_LOCK_MS,
-    /** 同一槽位两次放泡的最小冷却间隔（ms）。 */
-    val minBombCooldownMs: Long = 350L,
     /** 同一槽位两次投掷飞镖的最小冷却间隔（ms，对齐 CA.exe `sub_53961A` 200ms 队列节流）。 */
     val dartCooldownMs: Long = DEFAULT_DART_COOLDOWN_MS,
     /** 持续顶住可移动箱子触发推动的蓄力时长（ms，对齐 CA.exe `sub_5393C2` 6 帧 × 30ms = 180ms）。 */
@@ -95,6 +93,15 @@ data class SimConfig(
         const val MAX_SUBSTEP_PX = 16
         const val MIN_POS_X = 0
         const val MIN_POS_Y = CELL_PX - 1
+
+        /**
+         * 水泡第二段碰撞四边内缩像素（对齐 CA.exe `sub_4636D2`）：
+         * - 第一段（`sub_56133D`/`sub_560803`）：砖块、可毁块与水泡共用完整 `40×40` 盒，完全离开水泡格或从外部靠近时
+         *   水泡等同于普通实心方块，不允许探入；
+         * - 第二段（`sub_53447C`）：针对尚未完全脱离 `40×40` 盒、但四边内缩 15px 的 `10×10` 中心盒
+         *   （`x ∈ [posX + 15, posX + 24]`、`y ∈ [posY - 24, posY - 15]`）已离开水泡格的情况，禁止折返穿回水泡。
+         */
+        const val BOMB_COLLISION_INSET_PX = 15
 
         /**
          * 角色受火脚底包围盒偏移与尺寸（对齐 CA.exe `sub_45BD2E`：`(posX + 4, posY - 15, 32, 15)`）。
@@ -396,7 +403,6 @@ class SimSlotState(val slotId: Int) {
     var pushDir: BotMoveDirection = BotMoveDirection.NONE
     /** 已连续顶住该箱子的累计蓄力时长（ms）。 */
     var pushHoldMs: Long = 0L
-    var lastBombAtMs: Long = Long.MIN_VALUE / 4
     var stats: ActorBattleStats = ActorBattleStats.fromBase()
 
     val isRiding: Boolean
@@ -511,7 +517,6 @@ class SimSlotState(val slotId: Int) {
         pushTargetCell = -1
         pushDir = BotMoveDirection.NONE
         pushHoldMs = 0L
-        lastBombAtMs = Long.MIN_VALUE / 4
         stats = ActorBattleStats.fromBase()
         intentMove = BotMoveDirection.NONE
         intentPlaceBomb = false

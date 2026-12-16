@@ -97,11 +97,11 @@
   - `useActiveItem: Boolean`
   - `activeItemDir: BotMoveDirection`（飞镖/弹簧鞋等方向型道具的目标方向；`NONE` 时回退至 `move` 或当前朝向）
 - **核心只读观测视图 `BattleObservationView`**：
-  - **时序配置**：`bombFuseMs`、`flameWindowMs`、`minBombCooldownMs` 透传 `SimConfig`，消除硬编码。
+  - **时序配置**：`bombFuseMs`、`flameWindowMs` 透传 `SimConfig`，消除硬编码。
   - **火焰与危险**：`dangerAt(r, c)`、`flameRemainingMsAt(r, c)`（`> 0 ⇔ isCellOnFlame`）与 `selfIsPoseOnFlame`。
   - **地形与交互物**：`tileKindAt`、`tileHpAt`、`obstacleTypeAt`（地雷/香蕉皮/图钉等）、`isPassableForSlot`、可移动箱子与铁丝网障碍状态。
   - **槽位属性与上限**：`slotBombCapacity/Max`、`slotBombPower/Max`、`slotSpeedLevel/Max`、`slotCanPassBox`、`slotCannotEatItem`、`slotCanKick/Punch/HasShield/NeedleCount` 与装备中的主动道具类型/数量。
-  - **实时计时与动作可用态**：`selfMoveRemainderSubPx`、`slotInvulnRemainingMs`、`slotTrappedRemainingMs`、`slotBombCooldownRemainingMs`、`selfIsSpringJumping`、`selfRideAnimLockRemainingMs`、`selfCanPlaceBombNow`，以及 `selfCanUseNeedleNow`、`selfCanUseShieldNow`、`selfCanUseDartNow`。
+  - **实时计时与动作可用态**：`selfMoveRemainderSubPx`、`slotInvulnRemainingMs`、`slotTrappedRemainingMs`、`selfIsSpringJumping`、`selfRideAnimLockRemainingMs`、`selfCanPlaceBombNow`，以及 `selfCanUseNeedleNow`、`selfCanUseShieldNow`、`selfCanUseDartNow`。
   - **水泡扩展态**：`bombIsMovingAt`（滑行泡按 `remainingMs + landingFuseMs` 估算）、`bombLandingFuseMsAt`、`bombIsRemoteAt`（遥控泡保守按 `min(rem, 500ms)` 估算）。
 
 ---

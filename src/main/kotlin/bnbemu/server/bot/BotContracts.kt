@@ -67,9 +67,6 @@ interface BattleObservationView {
     /** 单次爆炸水柱伤害持续窗口（ms）。 */
     val flameWindowMs: Long get() = 570L
 
-    /** 同一槽位两次放泡最小冷却间隔（ms）。 */
-    val minBombCooldownMs: Long get() = 350L
-
     /** 持续顶住可移动箱子触发推动所需蓄力时长（ms）。 */
     val boxPushHoldMs: Long get() = 180L
 
@@ -210,9 +207,6 @@ interface BattleObservationView {
     /** 受困爆泡倒计时剩余毫秒（`0` 表示未受困或已到期）。 */
     fun slotTrappedRemainingMs(slotId: Int): Long = 0L
 
-    /** 距下次允许放泡的冷却剩余毫秒（`0` 表示冷却已就绪）。 */
-    fun slotBombCooldownRemainingMs(slotId: Int): Long = 0L
-
     /** 角色当前朝向（对应最近一次移动/待机方向）。 */
     fun slotFacingDir(slotId: Int): BotMoveDirection = BotMoveDirection.DOWN
 
@@ -285,7 +279,6 @@ interface BattleObservationView {
     val selfInvulnRemainingMs: Long get() = slotInvulnRemainingMs(selfSlotId)
     val selfRideAnimLockRemainingMs: Long get() = slotRideAnimLockRemainingMs(selfSlotId)
     val selfTrappedRemainingMs: Long get() = slotTrappedRemainingMs(selfSlotId)
-    val selfBombCooldownRemainingMs: Long get() = slotBombCooldownRemainingMs(selfSlotId)
     val selfFacingDir: BotMoveDirection get() = slotFacingDir(selfSlotId)
     val selfMoveRemainderSubPx: Long get() = slotMoveRemainderSubPx(selfSlotId)
     val selfIsPoseOnFlame: Boolean get() = isPoseOnFlame(selfPosX, selfPosY)
@@ -320,7 +313,6 @@ interface BattleObservationView {
             !selfIsSpringJumping &&
             selfRideAnimLockRemainingMs <= 0L &&
             selfActiveBombs < selfBombCapacity &&
-            selfBombCooldownRemainingMs <= 0L &&
             inBounds(selfGridRow, selfGridCol) &&
             tileKindAt(selfGridRow, selfGridCol).walkable &&
             !hasBombAt(selfGridRow, selfGridCol)

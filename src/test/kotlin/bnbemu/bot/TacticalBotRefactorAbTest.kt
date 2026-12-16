@@ -927,8 +927,8 @@ class TacticalBotRefactorAbTest {
         val (_, sy) = px(3, 5)
         val (ex, ey) = px(3, 7)
 
-        // 1) 三种水泡重叠相对位（偏左未过泡 175 / 正踩泡心 200 / 偏右仍重叠 225）：右侧 (3,6) 为无侧口单行道且 (3,7) 有待命放泡敌人，应一律撤向左侧
-        for (startX in listOf(175, 200, 225)) {
+        // 1) 三种水泡重叠相对位（偏左未过泡 176 / 正踩泡心 200 / 偏右仍重叠 224，对齐 CA.exe 内缩 15px 水泡盒）：右侧 (3,6) 为无侧口单行道且 (3,7) 有待命放泡敌人，应一律撤向左侧
+        for (startX in listOf(176, 200, 224)) {
             val sim = BattleSimulation(
                 width = w,
                 height = h,
