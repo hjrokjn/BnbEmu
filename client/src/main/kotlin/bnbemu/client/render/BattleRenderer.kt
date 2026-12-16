@@ -108,6 +108,7 @@ class BattleRenderer : Disposable {
         playbackSpeed: Float,
         debug: RenderDebugOptions,
         animTimeSec: Float,
+        muted: Boolean = false,
     ) {
         val sim = driver.sim
         val tpl = driver.mapTemplate
@@ -141,14 +142,15 @@ class BattleRenderer : Disposable {
         // 顶部状态文字直接绘制在蓝色背景层上（先于实体绘制，不会盖住最上行角色的头顶）
         val stateTag = if (paused) "PAUSED" else if (driver is LocalPlayDriver) "LIVE" else "PLAY ${formatSpeed(playbackSpeed)}"
         val gfxTag = if (useSprites) "BIN" else "GEO"
+        val muteTag = if (muted) " [MUTE]" else ""
         val headerText = if (driver is LocalPlayDriver) {
             val remainSec = ((driver.matchTimeoutMs - sim.elapsedMs).coerceAtLeast(0L) / 1000L).toInt()
             val mm = remainSec / 60
             val ss = remainSec % 60
-            "${driver.modeLabel} | TIME ${String.format("%02d:%02d", mm, ss)} | $stateTag [$gfxTag]"
+            "${driver.modeLabel} | TIME ${String.format("%02d:%02d", mm, ss)} | $stateTag [$gfxTag]$muteTag"
         } else {
             val sec = sim.elapsedMs / 1000.0
-            "${driver.modeLabel} | tick ${driver.currentTick}/${driver.totalTicks ?: "-"} (${String.format("%.1fs", sec)}) | $stateTag [$gfxTag]"
+            "${driver.modeLabel} | tick ${driver.currentTick}/${driver.totalTicks ?: "-"} (${String.format("%.1fs", sec)}) | $stateTag [$gfxTag]$muteTag"
         }
         font.setColor(0f, 0.14f, 0.34f, 0.85f)
         font.draw(batch, headerText, 15f, 10f)
@@ -429,6 +431,8 @@ class BattleRenderer : Disposable {
         shape.begin(ShapeRenderer.ShapeType.Filled)
         for (fx in bridge.effects) {
             if (fx is VisualEffect.BoxBreak) {
+                // 原版精灵模式下若该方块具备专用的炸毁动画资源，已在 Layer 2b 按 Y-Sort 绘制（含闪烁空帧），此处仅做占位/缺失资源兜底
+                if (useSprites && sprites.hasBoxBreakAnim(fx.blockTileId)) continue
                 val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
                 val cx = boardX + fx.col * cellPx + cellPx * 0.5f
                 val cy = boardY + fx.row * cellPx + cellPx * 0.5f
@@ -560,6 +564,18 @@ class BattleRenderer : Disposable {
                         batch.setColor(Color.WHITE)
                     }
                 }
+            }
+        }
+
+        // 方块炸毁动画（按原版 ObjectTable.bin Broken 动作播放，置于同格块层以保持正确 Y-Sort 遮挡关系）
+        for (fx in bridge.effects) {
+            if (fx !is VisualEffect.BoxBreak) continue
+            val frame = sprites.boxBreakFrame(fx.blockTileId, fx.elapsedMs) ?: continue
+            val anchorX = boardX + fx.col * cellPx
+            val anchorY = boardY + fx.row * cellPx + (cellPx - 1f)
+            sortQueue += SortItem(sortRow = fx.row, layer = 0, sortY = anchorY, tieBreaker = fx.col) {
+                batch.setColor(Color.WHITE)
+                drawSpriteFrame(frame, anchorX, anchorY)
             }
         }
 
@@ -1005,9 +1021,9 @@ class BattleRenderer : Disposable {
 
         smallFont.setColor(0.86f, 0.93f, 1f, 1f)
         val hotkeyHint = if (driver.isSeekable) {
-            "Space:Play ,/.:Step [/]:Spd R:Reset F1-F3:Dbg F4:Gfx"
+            "Space:Play ,/.:Step [/]:Spd R:Reset M:Mute F4:Gfx"
         } else {
-            "P:Pause R:Restart F1-F3:Dbg F4:Gfx"
+            "P:Pause R:Restart M:Mute F1-3:Dbg F4:Gfx"
         }
         smallFont.draw(batch, hotkeyHint, 636f, 576f)
 

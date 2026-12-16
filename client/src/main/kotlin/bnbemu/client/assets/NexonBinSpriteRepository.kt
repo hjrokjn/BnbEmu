@@ -24,7 +24,8 @@ class NexonBinSpriteRepository(
     override val usesRealSprites: Boolean = true
 
     private class LoadedAnim(
-        val frames: List<SpriteFrame>,
+        /** 与 `.bin` 原始帧下标 1:1 对齐；`null` 代表刻意留空的闪烁帧（如箱子碎裂尾帧）。 */
+        val frames: List<SpriteFrame?>,
         val textures: List<Texture>,
     )
 
@@ -36,17 +37,49 @@ class NexonBinSpriteRepository(
     private val fireAnim: LoadedAnim? by lazy { loadAnim("Bomb/Fire00.bin") }
     private val shadowAnim: LoadedAnim? by lazy { loadAnim("Shadow/Shadow.bin", isShadowMask = true) }
     private val flameTable: FlameAnimTable? by lazy { FlameAnimTable.load(fxRoot) }
+    private val tileAnimTable: TileAnimTable? by lazy { TileAnimTable.load(fxRoot) }
 
     override fun groundFrame(groundTileId: Int, animTimeSec: Float): SpriteFrame? {
         if (groundTileId < 0) return null
+        resolveDefaultTileFrame(groundTileId, animTimeSec)?.let { return it }
         val anim = loadTileAnim(groundTileId) ?: return null
         return selectFrame(anim, animTimeSec, fps = 4f)
     }
 
     override fun blockFrame(blockTileId: Int, animTimeSec: Float): SpriteFrame? {
         if (blockTileId < 0) return null
+        resolveDefaultTileFrame(blockTileId, animTimeSec)?.let { return it }
         val anim = loadTileAnim(blockTileId) ?: return null
         return selectFrame(anim, animTimeSec, fps = 5f)
+    }
+
+    override fun hasBoxBreakAnim(blockTileId: Int): Boolean {
+        if (blockTileId < 0) return false
+        val action = tileAnimTable?.brokenAction(blockTileId) ?: return false
+        return loadAnim("${action.resource}.bin") != null
+    }
+
+    override fun boxBreakDurationMs(blockTileId: Int): Float {
+        if (blockTileId < 0) return 0f
+        val action = tileAnimTable?.brokenAction(blockTileId) ?: return 0f
+        return action.durationMs()
+    }
+
+    override fun boxBreakFrame(blockTileId: Int, elapsedMs: Float): SpriteFrame? {
+        if (blockTileId < 0) return null
+        val action = tileAnimTable?.brokenAction(blockTileId) ?: return null
+        val fid = action.frameIdAtElapsedMs(elapsedMs, loop = false)
+        if (fid < 0) return null
+        val anim = loadAnim("${action.resource}.bin") ?: return null
+        return anim.frames.getOrNull(fid)
+    }
+
+    private fun resolveDefaultTileFrame(tileId: Int, animTimeSec: Float): SpriteFrame? {
+        val action = tileAnimTable?.defaultAction(tileId) ?: return null
+        val anim = loadAnim("${action.resource}.bin") ?: return null
+        val fid = action.frameIdAtElapsedMs(animTimeSec * 1000f, loop = true)
+        if (fid < 0) return null
+        return anim.frames.getOrNull(fid)
     }
 
     override fun itemFrame(itemType: Int, animTimeSec: Float): SpriteFrame? {
@@ -217,9 +250,9 @@ class NexonBinSpriteRepository(
                 tex
             }
 
-            val frames = sheet.frames.mapNotNull { f ->
-                val tex = surfaceTextures.getOrNull(f.surfaceIndex) ?: return@mapNotNull null
-                if (f.srcW <= 0 || f.srcH <= 0) return@mapNotNull null
+            val frames = sheet.frames.map { f ->
+                val tex = surfaceTextures.getOrNull(f.surfaceIndex) ?: return@map null
+                if (f.srcW <= 0 || f.srcH <= 0) return@map null
                 val region = TextureRegion(tex, f.srcX, f.srcY, f.srcW, f.srcH)
                 // Y-Down 相机下需要垂直翻转 TextureRegion 以正向显示
                 region.flip(false, true)
@@ -231,7 +264,7 @@ class NexonBinSpriteRepository(
                     height = f.srcH,
                 )
             }
-            if (frames.isEmpty()) {
+            if (frames.none { it != null }) {
                 textures.forEach { it.dispose() }
                 null
             } else {

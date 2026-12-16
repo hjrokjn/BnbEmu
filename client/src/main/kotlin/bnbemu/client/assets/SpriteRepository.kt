@@ -30,6 +30,9 @@ interface SpriteRepository : Disposable {
 
     fun groundFrame(groundTileId: Int, animTimeSec: Float): SpriteFrame? = null
     fun blockFrame(blockTileId: Int, animTimeSec: Float): SpriteFrame? = null
+    fun hasBoxBreakAnim(blockTileId: Int): Boolean = false
+    fun boxBreakDurationMs(blockTileId: Int): Float = 0f
+    fun boxBreakFrame(blockTileId: Int, elapsedMs: Float): SpriteFrame? = null
     fun itemFrame(itemType: Int, animTimeSec: Float): SpriteFrame? = null
     fun bombFrame(animTimeSec: Float): SpriteFrame? = null
     fun bombFrameAt(frameIndex: Int): SpriteFrame? = null

@@ -1,6 +1,9 @@
 package bnbemu.client.bridge
 
+import bnbemu.client.audio.BattleAudio
+import bnbemu.client.audio.NoOpBattleAudio
 import bnbemu.data.BattleAttrCatalog
+import bnbemu.data.BattleItemCategory
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
@@ -16,8 +19,9 @@ sealed interface VisualEffect {
     data class BoxBreak(
         val row: Int,
         val col: Int,
+        val blockTileId: Int = -1,
         override var elapsedMs: Float = 0f,
-        override val durationMs: Float = 280f,
+        override val durationMs: Float = PresentationBridge.DEFAULT_BOX_BREAK_MS,
     ) : VisualEffect
 
     data class RingPulse(
@@ -85,12 +89,19 @@ data class FlameCellAnim(
  * - 接收 [BattleEventSink] 瞬态事件，驱动特效池与事件流日志；
  * - 后续 M2 接入原版动画/音效时，只需在此扩展回调即可。
  */
-class PresentationBridge : BattleEventSink {
+class PresentationBridge(
+    private val boxBreakDurationMsProvider: (blockTileId: Int) -> Float = { DEFAULT_BOX_BREAK_MS },
+    private val audio: BattleAudio = NoOpBattleAudio,
+) : BattleEventSink {
 
     private val prevPosX = IntArray(MAX_SESSION_SLOTS)
     private val prevPosY = IntArray(MAX_SESSION_SLOTS)
     private val currPosX = IntArray(MAX_SESSION_SLOTS)
     private val currPosY = IntArray(MAX_SESSION_SLOTS)
+
+    private var boardWidth: Int = 0
+    private var boardHeight: Int = 0
+    private var prevBlockTileIds = IntArray(0)
 
     private val _effects = mutableListOf<VisualEffect>()
     val effects: List<VisualEffect> get() = _effects
@@ -121,6 +132,7 @@ class PresentationBridge : BattleEventSink {
             currPosX[i] = s.posX
             currPosY[i] = s.posY
         }
+        snapshotBoardBlocks(sim)
         _effects.clear()
         _flames.clear()
         _eventLog.clear()
@@ -138,6 +150,30 @@ class PresentationBridge : BattleEventSink {
             prevPosX[i] = s.posX
             prevPosY[i] = s.posY
         }
+        snapshotBoardBlocks(sim)
+    }
+
+    private fun snapshotBoardBlocks(sim: BattleSimulation) {
+        val w = sim.width
+        val h = sim.height
+        val total = w * h
+        if (boardWidth != w || boardHeight != h || prevBlockTileIds.size != total) {
+            boardWidth = w
+            boardHeight = h
+            prevBlockTileIds = IntArray(total) { -1 }
+        }
+        val board = sim.board
+        var idx = 0
+        for (r in 0 until h) {
+            for (c in 0 until w) {
+                prevBlockTileIds[idx++] = board.blockTileIdAt(r, c)
+            }
+        }
+    }
+
+    private fun previousBlockTileIdAt(row: Int, col: Int): Int {
+        if (row !in 0 until boardHeight || col !in 0 until boardWidth) return -1
+        return prevBlockTileIds[row * boardWidth + col]
     }
 
     fun capturePostStep(sim: BattleSimulation) {
@@ -218,10 +254,12 @@ class PresentationBridge : BattleEventSink {
 
     override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
         totalBombsPlaced++
+        audio.playBombPlace()
     }
 
     override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
         totalBombsExploded++
+        audio.playBombExplode(multi = false)
         val board = boundSim?.board ?: return
         val effPower = power.coerceAtLeast(1)
         val centerAction = (effPower.coerceIn(1, 15) - 1)
@@ -257,23 +295,46 @@ class PresentationBridge : BattleEventSink {
 
     override fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {
         totalBoxesDestroyed++
-        _effects += VisualEffect.BoxBreak(row = row, col = col)
+        val destroyedBlockId = previousBlockTileIdAt(row, col)
+        if (row in 0 until boardHeight && col in 0 until boardWidth) {
+            prevBlockTileIds[row * boardWidth + col] = -1
+        }
+        val durationMs = boxBreakDurationMsProvider(destroyedBlockId).let {
+            if (it > 0f) it else DEFAULT_BOX_BREAK_MS
+        }
+        _effects += VisualEffect.BoxBreak(
+            row = row,
+            col = col,
+            blockTileId = destroyedBlockId,
+            durationMs = durationMs,
+        )
         if (revealedItemSeq >= 0) {
             _effects += VisualEffect.ItemPopIn(row = row, col = col, itemSeq = revealedItemSeq)
         }
     }
 
     override fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
+        if (fromRow in 0 until boardHeight && fromCol in 0 until boardWidth &&
+            toRow in 0 until boardHeight && toCol in 0 until boardWidth
+        ) {
+            val fromIdx = fromRow * boardWidth + fromCol
+            val toIdx = toRow * boardWidth + toCol
+            prevBlockTileIds[toIdx] = prevBlockTileIds[fromIdx]
+            prevBlockTileIds[fromIdx] = -1
+        }
         _effects += VisualEffect.BoxSlide(fromRow = fromRow, fromCol = fromCol, toRow = toRow, toCol = toCol)
         pushLog("${slotTag(slotId)} pushed box ($fromRow,$fromCol)->($toRow,$toCol)")
     }
 
     override fun onItemPicked(slotId: Int, row: Int, col: Int, itemSeq: Int, itemType: Int) {
+        val isCoin = BattleAttrCatalog.itemCategory(itemType) == BattleItemCategory.LUCCI
+        audio.playItemPick(isCoin = isCoin)
         val name = BattleAttrCatalog.itemSpec(itemType)?.name?.removePrefix("Item/") ?: "#$itemType"
         pushLog("${slotTag(slotId)} picked $name")
     }
 
     override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
+        audio.playActorTrapped()
         _effects += VisualEffect.RingPulse(
             worldX = posX + 20f,
             worldY = posY - 14f,
@@ -341,6 +402,7 @@ class PresentationBridge : BattleEventSink {
     }
 
     override fun onActorDied(slotId: Int, killerSlotId: Int) {
+        audio.playActorDied()
         _effects += VisualEffect.RingPulse(
             worldX = currPosX[slotId] + 20f,
             worldY = currPosY[slotId] - 14f,
@@ -365,6 +427,7 @@ class PresentationBridge : BattleEventSink {
     companion object {
         private const val MAX_LOG_LINES = 6
         private const val FLAME_ARM_FRAME_COUNT = 19
+        const val DEFAULT_BOX_BREAK_MS = 280f
         const val ITEM_POP_IN_MS = 150f // 对齐 CA.exe CGOItem_Init: 5 tick × 30ms
         private val FLAME_DIR_DR = intArrayOf(0, -1, 0, 1) // Left, Up, Right, Down
         private val FLAME_DIR_DC = intArrayOf(-1, 0, 1, 0)

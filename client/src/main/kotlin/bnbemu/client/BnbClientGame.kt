@@ -1,6 +1,7 @@
 package bnbemu.client
 
 import bnbemu.client.assets.NexonBinSpriteRepository
+import bnbemu.client.audio.GdxBattleAudio
 import bnbemu.client.driver.BattleDriver
 import bnbemu.client.driver.DuelReplayDriver
 import bnbemu.client.driver.LocalPlayDriver
@@ -41,7 +42,8 @@ class BnbClientGame(
             is ClientLaunchMode.Replay -> DuelReplayDriver.fromFile(launchMode.replayFile)
         }
         val sprites = NexonBinSpriteRepository()
-        setScreen(BattleScreen(driver = driver, sprites = sprites))
+        val audio = GdxBattleAudio()
+        setScreen(BattleScreen(driver = driver, sprites = sprites, audio = audio))
     }
 
     override fun dispose() {

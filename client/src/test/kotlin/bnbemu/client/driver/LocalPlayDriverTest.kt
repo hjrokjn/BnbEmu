@@ -1,9 +1,14 @@
 package bnbemu.client.driver
 
+import bnbemu.client.assets.NexonBinSpriteRepository
+import bnbemu.client.assets.TileAnimTable
+import bnbemu.client.bridge.PresentationBridge
+import bnbemu.client.bridge.VisualEffect
 import bnbemu.server.bot.BotMoveDirection
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -55,5 +60,47 @@ class LocalPlayDriverTest {
         val firstSeed = driver.activeSeed
         driver.reset()
         assertNotEquals(firstSeed, driver.activeSeed)
+    }
+
+    @Test
+    fun `presentation bridge captures destroyed blockTileId and per-tile break duration`() {
+        val table = TileAnimTable.load(NexonBinSpriteRepository.resolveFxRoot())
+        assertNotNull(table)
+
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val bridge = PresentationBridge(
+            boxBreakDurationMsProvider = { id ->
+                table!!.brokenAction(id)?.durationMs() ?: PresentationBridge.DEFAULT_BOX_BREAK_MS
+            },
+        )
+        bridge.syncImmediate(driver.sim)
+
+        // 记录初始盘面上每个箱子的 blockTileId，放泡等待其炸毁周边箱子
+        val initialBlocks = HashMap<Pair<Int, Int>, Int>()
+        for (r in 0 until driver.sim.height) {
+            for (c in 0 until driver.sim.width) {
+                val bid = driver.sim.board.blockTileIdAt(r, c)
+                if (bid >= 0) initialBlocks[r to c] = bid
+            }
+        }
+
+        driver.queuePlaceBomb()
+        var foundBreak: VisualEffect.BoxBreak? = null
+        repeat(120) {
+            bridge.capturePreStep(driver.sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(driver.sim)
+            val hit = bridge.effects.filterIsInstance<VisualEffect.BoxBreak>().firstOrNull()
+            if (hit != null && foundBreak == null) {
+                foundBreak = hit
+            }
+            bridge.updateEffects(driver.tickDtMs.toFloat())
+        }
+
+        val breakFx = requireNotNull(foundBreak) { "Expected bomb explosion to destroy at least one box" }
+        val expectedBlockId = initialBlocks[breakFx.row to breakFx.col]
+        assertEquals(expectedBlockId, breakFx.blockTileId, "BoxBreak should preserve destroyed blockTileId")
+        val expectedDuration = table!!.brokenAction(breakFx.blockTileId)!!.durationMs()
+        assertEquals(expectedDuration, breakFx.durationMs, "BoxBreak duration should match ObjectTable Broken action")
     }
 }

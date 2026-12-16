@@ -146,6 +146,53 @@ class BnbSpriteDecoderTest {
         assertEquals(28 to 14, sheet.frames[6].srcW to sheet.frames[6].srcH)
     }
 
+    @Test
+    fun `parses per-tile Broken and Default actions from ObjectTable and decodes Box break sprites`() {
+        val fxRoot = fxFile("Tile04/Box03break.bin").parentFile.parentFile
+        val table = TileAnimTable.load(fxRoot)
+        assertNotNull(table, "Expected ObjectTable/ObjectTable.bin TileAnimTable to load")
+
+        // Patrit14 四种箱子：472..475 -> Tile04/Box00break .. Box03break
+        val patritBoxes = listOf(
+            Triple(472, "Tile04/Box00break", 13),
+            Triple(473, "Tile04/Box01break", 13),
+            Triple(474, "Tile04/Box02break", 13),
+            Triple(475, "Tile04/Box03break", 9),
+        )
+        for ((tileId, expectedRes, expectedTicks) in patritBoxes) {
+            val broken = table!!.brokenAction(tileId)
+            assertNotNull(broken, "Missing Broken action for tileId=$tileId")
+            assertEquals(expectedRes, broken!!.resource)
+            assertEquals(expectedTicks, broken.totalTicks)
+            assertEquals(expectedTicks * 30f, broken.durationMs())
+
+            val sheet = BnbSpriteDecoder.decode(fxFile("$expectedRes.bin"))
+            assertTrue(sheet.frames.isNotEmpty(), "No frames decoded from $expectedRes.bin")
+            var visibleFrames = 0
+            for (fid in broken.frameIds.distinct()) {
+                val frame = sheet.frames.getOrNull(fid)
+                assertNotNull(frame, "Frame $fid out of range in $expectedRes.bin")
+                val surf = sheet.surfaces.getOrNull(frame!!.surfaceIndex)
+                if (surf != null && frame.srcW > 0 && frame.srcH > 0) {
+                    visibleFrames++
+                }
+            }
+            assertTrue(visibleFrames >= 6, "Expected >= 6 visible break frames in $expectedRes.bin, got $visibleFrames")
+            assertEquals(broken.frameIds[0], broken.frameIdAtElapsedMs(0f, loop = false))
+            assertEquals(-1, broken.frameIdAtElapsedMs(broken.durationMs(), loop = false))
+        }
+
+        // 同文件多帧型箱子（如 Tile00_Box/BoxGray = 307）：Default 仅取第 0 帧，Broken 取 1..7 帧
+        val boxGrayDefault = table!!.defaultAction(307)
+        val boxGrayBroken = table.brokenAction(307)
+        assertNotNull(boxGrayDefault)
+        assertNotNull(boxGrayBroken)
+        assertEquals("Tile00/BoxGray", boxGrayDefault!!.resource)
+        assertEquals(listOf(0), boxGrayDefault.frameIds.toList())
+        assertEquals("Tile00/BoxGray", boxGrayBroken!!.resource)
+        assertEquals(listOf(1, 2, 3, 4, 5, 6, 7), boxGrayBroken.frameIds.toList())
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

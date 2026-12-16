@@ -1,6 +1,8 @@
 package bnbemu.client.screen
 
 import bnbemu.client.assets.SpriteRepository
+import bnbemu.client.audio.BattleAudio
+import bnbemu.client.audio.NoOpBattleAudio
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.driver.BattleDriver
 import bnbemu.client.driver.LocalPlayDriver
@@ -23,10 +25,17 @@ import com.badlogic.gdx.utils.viewport.FitViewport
 class BattleScreen(
     private val driver: BattleDriver,
     private val sprites: SpriteRepository,
+    private val audio: BattleAudio = NoOpBattleAudio,
 ) : ScreenAdapter() {
 
     private val renderer = BattleRenderer()
-    private val bridge = PresentationBridge()
+    private val bridge = PresentationBridge(
+        boxBreakDurationMsProvider = { blockTileId ->
+            val ms = sprites.boxBreakDurationMs(blockTileId)
+            if (ms > 0f) ms else PresentationBridge.DEFAULT_BOX_BREAK_MS
+        },
+        audio = audio,
+    )
     private val debug = RenderDebugOptions()
 
     private val camera = OrthographicCamera().apply {
@@ -46,6 +55,7 @@ class BattleScreen(
 
     init {
         bridge.syncImmediate(driver.sim)
+        audio.startMapBgm(driver.mapTemplate)
     }
 
     override fun resize(width: Int, height: Int) {
@@ -60,6 +70,7 @@ class BattleScreen(
 
         handleInput()
         handleTimelineDrag()
+        audio.setBgmPaused(paused || draggingTimeline)
 
         val speed = speeds[speedIndex]
         val tickDt = driver.tickDtMs.toFloat()
@@ -95,6 +106,7 @@ class BattleScreen(
             playbackSpeed = speed,
             debug = debug,
             animTimeSec = animTimeSec,
+            muted = audio.muted,
         )
     }
 
@@ -122,6 +134,11 @@ class BattleScreen(
             accumulatorMs = 0f
             paused = false
             heldDirections.clear()
+            audio.setBgmPaused(false)
+            audio.restartBgm()
+        }
+        if (Gdx.input.isKeyJustPressed(Input.Keys.M)) {
+            audio.muted = !audio.muted
         }
         if (Gdx.input.isKeyJustPressed(Input.Keys.F1)) debug.showGrid = !debug.showGrid
         if (Gdx.input.isKeyJustPressed(Input.Keys.F2)) debug.showDangerMap = !debug.showDangerMap
@@ -225,6 +242,7 @@ class BattleScreen(
     }
 
     override fun dispose() {
+        audio.dispose()
         renderer.dispose()
         sprites.dispose()
     }
