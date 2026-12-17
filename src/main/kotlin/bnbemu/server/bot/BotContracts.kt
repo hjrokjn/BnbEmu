@@ -34,15 +34,22 @@ enum class BotMoveDirection(
     fun idleActionFor(riding: Boolean): Int =
         (if (riding) RIDE_IDLE_BASE else WALK_IDLE_BASE) + dirIndex
 
+    fun trappedAction(): Int =
+        if (this == NONE) LOCKED_IN_STOP else LOCKED_IN_MOVE_BASE + dirIndex
+
     companion object {
         const val RIDE_MOVE_BASE = 4
         const val RIDE_IDLE_BASE = 8
         const val WALK_IDLE_BASE = 12
         const val WALK_MOVE_BASE = 20
+        const val LOCKED_IN_MOVE_BASE = 52
+        const val LOCKED_IN_STOP = 56
 
         fun isRideAction(action: Int): Boolean = action in 4..11
 
         fun isWalkAction(action: Int): Boolean = action in 12..15 || action in 20..23
+
+        fun isTrappedMoveAction(action: Int): Boolean = action in 52..55
     }
 }
 

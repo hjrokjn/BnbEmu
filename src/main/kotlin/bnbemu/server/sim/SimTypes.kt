@@ -72,6 +72,8 @@ data class SimConfig(
 ) {
     companion object {
         const val CLIENT_TICK_MS = 30L
+        /** 受困水泡内极慢移动步进周期（对齐 CA.exe `0x469728` case 52..55：每 2 tick = 60ms 移动 1px ≈ 16.67 px/s）。 */
+        const val TRAPPED_MOVE_TICK_MS = CLIENT_TICK_MS * 2L
         const val DEFAULT_TICK_MS = CLIENT_TICK_MS
         const val DEFAULT_MATCH_TIMEOUT_MS = 180_000L
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L

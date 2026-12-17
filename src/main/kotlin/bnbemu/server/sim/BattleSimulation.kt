@@ -733,7 +733,10 @@ class BattleSimulation(
         if (slot.isTrapped) {
             if (slot.intentUseActiveItem && slot.stats.activeItemKind == ActiveItemKind.NEEDLE) {
                 tryUseNeedle(slot.slotId, sink)
+                if (!slot.isTrapped) return
             }
+            val clampedDt = dtMs.coerceIn(1L, 200L)
+            applyTrappedMovement(slot, slot.intentMove, clampedDt, sink)
             return
         }
         if (slot.isRideAnimLocked(nowMs)) {
@@ -832,6 +835,59 @@ class BattleSimulation(
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
         slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
         sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
+    }
+
+    /**
+     * 受困水泡内极慢移动（对齐 CA.exe `0x469728` case 52..55：`++*(a1+10672) == 2` 时调用 `sub_46876E(dir, 1)`，
+     * 即每 2 tick = 60ms 移动 1px ≈ 16.67 px/s；不推箱、不吃道具、不放泡）。
+     */
+    private fun applyTrappedMovement(
+        slot: SimSlotState,
+        dir: BotMoveDirection,
+        dtMs: Long,
+        sink: BattleEventSink?,
+    ) {
+        var moved = false
+        var actualDir = dir
+        if (dir != BotMoveDirection.NONE) {
+            slot.lastMoveDir = dir
+            kinematicCursor.set(slot.posX, slot.posY, slot.moveRemainderSubPx)
+            SimKinematics.step(
+                cursor = kinematicCursor,
+                dir = dir,
+                effectiveSpeedLevel = 1,
+                dtMs = dtMs,
+                width = width,
+                height = height,
+                canPassBox = false,
+                isWalkable = { r, c -> board.isWalkable(r, c) },
+                isDestructible = { r, c -> board.isDestructible(r, c) },
+                hasActiveBomb = { r, c -> hasActiveBombAt(r, c) },
+                tickDivisorMs = SimConfig.TRAPPED_MOVE_TICK_MS,
+            )
+            slot.posX = kinematicCursor.posX
+            slot.posY = kinematicCursor.posY
+            slot.moveRemainderSubPx = if (kinematicCursor.attemptedStepPx > 0 && !kinematicCursor.moved) {
+                0L
+            } else {
+                kinematicCursor.moveRemainderSubPx
+            }
+            moved = kinematicCursor.moved
+            actualDir = kinematicCursor.actualDir
+            if (moved) {
+                slot.lastMoveDir = actualDir
+            }
+        } else {
+            slot.moveRemainderSubPx = 0L
+        }
+
+        val action = (if (moved) actualDir else dir).trappedAction()
+        slot.action = action
+        slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
+        slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)
+        if (moved) {
+            sink?.onActorMoved(slot.slotId, slot.posX, slot.posY, action)
+        }
     }
 
     /**
@@ -1726,6 +1782,9 @@ class BattleSimulation(
         s.dismountInvulnUntilMs = 0L
         s.rescueInvulnUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
+        s.moveRemainderSubPx = 0L
+        s.intentMove = BotMoveDirection.NONE
+        s.action = BotMoveDirection.LOCKED_IN_STOP
         s.clearShield()
         s.clearSpringJump()
         resetPushState(s)
@@ -1749,6 +1808,7 @@ class BattleSimulation(
         s.isTrapped = false
         s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
+        s.moveRemainderSubPx = 0L
         s.rescueInvulnUntilMs = if (grantInvuln && config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
         val rx = if (x >= 0) x else s.posX
         val ry = if (y >= 0) y else s.posY

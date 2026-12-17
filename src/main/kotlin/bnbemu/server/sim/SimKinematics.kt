@@ -11,6 +11,7 @@ class SimKinematicCursor {
     var moveRemainderSubPx: Long = 0L
     var actualDir: BotMoveDirection = BotMoveDirection.NONE
     var moved: Boolean = false
+    var attemptedStepPx: Int = 0
 
     fun set(posX: Int, posY: Int, moveRemainderSubPx: Long = 0L) {
         this.posX = posX
@@ -18,6 +19,7 @@ class SimKinematicCursor {
         this.moveRemainderSubPx = moveRemainderSubPx
         this.actualDir = BotMoveDirection.NONE
         this.moved = false
+        this.attemptedStepPx = 0
     }
 
     fun copyFrom(other: SimKinematicCursor) {
@@ -26,6 +28,7 @@ class SimKinematicCursor {
         this.moveRemainderSubPx = other.moveRemainderSubPx
         this.actualDir = other.actualDir
         this.moved = other.moved
+        this.attemptedStepPx = other.attemptedStepPx
     }
 }
 
@@ -53,9 +56,11 @@ object SimKinematics {
         isDestructible: (row: Int, col: Int) -> Boolean,
         hasActiveBomb: (row: Int, col: Int) -> Boolean,
         canAlignMovableBox: (boxRow: Int, boxCol: Int, dir: BotMoveDirection) -> Boolean = { _, _, _ -> false },
+        tickDivisorMs: Long = SimConfig.CLIENT_TICK_MS,
     ) {
         cursor.actualDir = dir
         cursor.moved = false
+        cursor.attemptedStepPx = 0
 
         if (dir == BotMoveDirection.NONE) {
             cursor.moveRemainderSubPx = 0L
@@ -63,10 +68,12 @@ object SimKinematics {
         }
 
         val clampedDt = dtMs.coerceIn(1L, 200L)
+        val divisor = tickDivisorMs.coerceAtLeast(1L)
         val pxPerClientTick = effectiveSpeedLevel.coerceIn(1, 12).toLong()
         val totalSubPx = cursor.moveRemainderSubPx + pxPerClientTick * clampedDt
-        cursor.moveRemainderSubPx = totalSubPx % SimConfig.CLIENT_TICK_MS
-        val stepPx = (totalSubPx / SimConfig.CLIENT_TICK_MS).toInt()
+        cursor.moveRemainderSubPx = totalSubPx % divisor
+        val stepPx = (totalSubPx / divisor).toInt()
+        cursor.attemptedStepPx = stepPx
 
         val cell = SimConfig.CELL_PX
         val maxPosX = (width - 1) * cell
@@ -127,7 +134,7 @@ object SimKinematics {
             }
         }
 
-        if (!cursor.moved) {
+        if (stepPx > 0 && !cursor.moved) {
             cursor.moveRemainderSubPx = 0L
         }
     }
