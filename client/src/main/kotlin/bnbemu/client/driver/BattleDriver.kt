@@ -22,6 +22,9 @@ interface BattleDriver {
     val currentIntentDir: BotMoveDirection get() = BotMoveDirection.NONE
     val currentSegmentSummary: String get() = ""
 
+    /** 对齐原版 `CA.exe` 角色头顶显示名（本地玩家为 `Player`，AI 槽位为 `Bot1`, `Bot2`, ...）。 */
+    fun slotDisplayName(slotId: Int): String = if (slotId == 0) "Player" else "Bot$slotId"
+
     /** 推进一个确定性仿真 tick；若已结束或无更多输入则返回 false。 */
     fun stepOneTick(sink: BattleEventSink? = null): Boolean
 

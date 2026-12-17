@@ -1,6 +1,7 @@
 package bnbemu.client.render
 
 import bnbemu.client.assets.NexonBinSpriteRepository
+import bnbemu.client.assets.NexonPixelFontRenderer
 import bnbemu.client.assets.SpriteFrame
 import bnbemu.client.assets.SpriteRepository
 import bnbemu.client.bridge.FlameCellAnim
@@ -22,6 +23,7 @@ import com.badlogic.gdx.graphics.OrthographicCamera
 import com.badlogic.gdx.graphics.Pixmap
 import com.badlogic.gdx.graphics.Texture
 import com.badlogic.gdx.graphics.g2d.BitmapFont
+import com.badlogic.gdx.graphics.g2d.GlyphLayout
 import com.badlogic.gdx.graphics.g2d.SpriteBatch
 import com.badlogic.gdx.graphics.glutils.ShapeRenderer
 import com.badlogic.gdx.math.Rectangle
@@ -74,6 +76,9 @@ class BattleRenderer : Disposable {
     private val smallFont = BitmapFont(true).apply {
         data.setScale(0.78f)
     }
+    private val glyphLayout = GlyphLayout()
+    // 对齐原版 CA.exe CGOIdTag (CFontMan fontFamily=1, style=2)：加载 CxUniGulim.fft 12x12 点阵像素字体 + 1px 描边
+    private val pixelNameFont: NexonPixelFontRenderer? = NexonPixelFontRenderer.loadDefault()
 
     /**
      * 对齐原版 `CA.exe CPlayMap` 逐行分桶渲染顺序：
@@ -523,10 +528,17 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
-            val lx = boardX + bridge.interpPosX(slotId, alpha) + 10f
-            val ly = boardY + bridge.interpPosY(slotId, alpha) - (if (useSprites) 58f else 42f)
-            smallFont.setColor(sprites.slotColor(slotId))
-            smallFont.draw(batch, if (slotId == 0) "P0" else "B$slotId", lx, ly)
+            val px = boardX + bridge.interpPosX(slotId, alpha)
+            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val rideLift = if (s.isRiding) NAME_TAG_RIDE_LIFT else 0f
+            val jumpLift = if (s.isSpringJumping(sim.nowMs)) 16f else 0f
+            val trapBobY = if (s.isTrapped) trappedSwayBob(bridge.trappedElapsedMs(slotId)).second else 0f
+            val centerX = px + cellPx * 0.5f
+            val baseOffsetY = if (useSprites) NAME_TAG_OFFSET_Y else 48f
+            val drawY = py - baseOffsetY - rideLift - jumpLift + trapBobY
+            val name = driver.slotDisplayName(slotId)
+            val textColor = if (slotId == 0) SELF_NAME_COLOR else OTHER_NAME_COLOR
+            drawCharacterNameTag(name, centerX, drawY, textColor)
         }
         batch.end()
 
@@ -1241,6 +1253,26 @@ class BattleRenderer : Disposable {
     private fun rgba8888(r: Int, g: Int, b: Int, a: Int): Int =
         ((r and 0xFF) shl 24) or ((g and 0xFF) shl 16) or ((b and 0xFF) shl 8) or (a and 0xFF)
 
+    private fun drawCharacterNameTag(name: String, centerX: Float, y: Float, textColor: Color) {
+        val pixFont = pixelNameFont
+        if (pixFont != null) {
+            val textW = pixFont.measureWidth(name)
+            val drawX = floor(centerX - textW * 0.5f)
+            pixFont.drawOutlined(batch, name, drawX, floor(y), textColor, Color.BLACK)
+        } else {
+            glyphLayout.setText(smallFont, name)
+            val drawX = floor(centerX - glyphLayout.width * 0.5f)
+            val drawY = floor(y)
+            smallFont.setColor(Color.BLACK)
+            smallFont.draw(batch, name, drawX - 1f, drawY)
+            smallFont.draw(batch, name, drawX + 1f, drawY)
+            smallFont.draw(batch, name, drawX, drawY - 1f)
+            smallFont.draw(batch, name, drawX, drawY + 1f)
+            smallFont.setColor(textColor)
+            smallFont.draw(batch, name, drawX, drawY)
+        }
+    }
+
     private fun formatSpeed(speed: Float): String =
         if (speed >= 1f && speed == speed.toInt().toFloat()) "${speed.toInt()}x" else "${speed}x"
 
@@ -1252,6 +1284,7 @@ class BattleRenderer : Disposable {
         boardFrameTex = null
         font.dispose()
         smallFont.dispose()
+        pixelNameFont?.dispose()
     }
 
     companion object {
@@ -1262,5 +1295,11 @@ class BattleRenderer : Disposable {
         // 对齐 CA.exe CGOBomber_DrawTrappedBubble (85%) 与 CGOBubble_Render (196/256)
         private const val TRAPPED_CHAR_SCALE = 0.85f
         private const val BUBBLE_POP_ALPHA = 196f / 256f
+        // 对齐 CA.exe CGOIdTag (sub_45D7F4 / sub_692E90 / sub_692D0B)：
+        // 锚点 Y 向上偏移 75 - (-3) = 72px，骑乘再抬高 25px；本地玩家黄色 (dword_A37960)，其他角色/Bot 白色 (dword_A37958)
+        private const val NAME_TAG_OFFSET_Y = 72f
+        private const val NAME_TAG_RIDE_LIFT = 25f
+        private val SELF_NAME_COLOR = Color(1f, 1f, 0f, 1f)
+        private val OTHER_NAME_COLOR = Color(1f, 1f, 1f, 1f)
     }
 }
