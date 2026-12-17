@@ -91,6 +91,7 @@ class TacticalBotBrain(
     private var bufCells = 0
     private var itemField = IntArray(0)
     private var directItemValue = IntArray(0)
+    private var rawItemValue = IntArray(0)
     private var avoidOverwriteItem = BooleanArray(0)
     private var hasAvoidOverwriteItems = false
     private var preferWireBreakout = false
@@ -101,13 +102,15 @@ class TacticalBotBrain(
     private var walkVisited = BooleanArray(0)
     private var safeDist = IntArray(0)
     private var cellStaticScore = IntArray(0)
+    private var allyCrowdPenalty = IntArray(0)
+    private var dangerCrowdPenalty = IntArray(0)
     private var bfsQueue = IntArray(0)
     private var bfsInQueue = BooleanArray(0)
     private var enemyBfsDist = IntArray(0)
     private val topCandCells = IntArray(TOP_BOMB_CANDIDATES)
     private val topCandPriorities = IntArray(TOP_BOMB_CANDIDATES)
 
-    // 敌友实时快照
+    // 敌友实时快照与同队协同分流缓冲
     private val enemyCells = IntArray(MAX_SESSION_SLOTS)
     private val enemyPosX = IntArray(MAX_SESSION_SLOTS)
     private val enemyPosY = IntArray(MAX_SESSION_SLOTS)
@@ -117,14 +120,33 @@ class TacticalBotBrain(
     private val enemyCanDropSoon = BooleanArray(MAX_SESSION_SLOTS)
     private val enemyCanPassBox = BooleanArray(MAX_SESSION_SLOTS)
     private val enemyReachBefore = IntArray(MAX_SESSION_SLOTS)
+    private val enemyTargetOffset = IntArray(MAX_SESSION_SLOTS)
     private var enemyCount = 0
 
+    private val allySlotIds = IntArray(MAX_SESSION_SLOTS)
     private val allyCells = IntArray(MAX_SESSION_SLOTS)
     private val allyPosX = IntArray(MAX_SESSION_SLOTS)
     private val allyPosY = IntArray(MAX_SESSION_SLOTS)
     private val allyTrapped = BooleanArray(MAX_SESSION_SLOTS)
     private val allyTrappedRemMs = LongArray(MAX_SESSION_SLOTS)
+    private val allyFacingDirIdx = IntArray(MAX_SESSION_SLOTS)
+    private val allyMovingDirIdx = IntArray(MAX_SESSION_SLOTS)
+    private val allyCannotEatItem = BooleanArray(MAX_SESSION_SLOTS)
     private var allyCount = 0
+    private var untrappedAllyCount = 0
+    private var selfTeamRank = 0
+    private var hasCloseUntrappedAlly = false
+
+    private val prevSlotPosX = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
+    private val prevSlotPosY = IntArray(MAX_SESSION_SLOTS) { Int.MIN_VALUE }
+    private val prevSlotDirIdx = IntArray(MAX_SESSION_SLOTS) { -1 }
+    private val prevSlotMovedAtMs = LongArray(MAX_SESSION_SLOTS) { Long.MIN_VALUE / 4 }
+
+    private val teamFirstDirPenalty = IntArray(5)
+    private val dangerFirstDirPenalty = IntArray(5)
+    private val filteredTrappedFlags = BooleanArray(MAX_SESSION_SLOTS)
+    private val teamOrderedSlots = IntArray(MAX_SESSION_SLOTS)
+    private val teamOrderedCells = IntArray(MAX_SESSION_SLOTS)
 
     // 节流、防卡死与巡航防抖状态
     private var lastDirIdx: Int = -1
@@ -152,6 +174,9 @@ class TacticalBotBrain(
     private var blockedUntilMs: Long = 0L
     private var activeSandwichBlockMask: Int = 0
     private var lastEvaluatedSandwichMask: Int = 0
+    private var spacingYieldActive: Boolean = false
+    private var spacingYieldSinceMs: Long = 0L
+    private var spacingCooldownUntilMs: Long = 0L
 
     override fun reset() {
         lastDirIdx = -1
@@ -177,6 +202,13 @@ class TacticalBotBrain(
         blockedUntilMs = 0L
         activeSandwichBlockMask = 0
         lastEvaluatedSandwichMask = 0
+        spacingYieldActive = false
+        spacingYieldSinceMs = 0L
+        spacingCooldownUntilMs = 0L
+        prevSlotPosX.fill(Int.MIN_VALUE)
+        prevSlotPosY.fill(Int.MIN_VALUE)
+        prevSlotDirIdx.fill(-1)
+        prevSlotMovedAtMs.fill(Long.MIN_VALUE / 4)
         pushPlanner.reset()
         activePlanner.reset()
         macroPlan.clearAll()
@@ -413,6 +445,26 @@ class TacticalBotBrain(
             }
         }
 
+        // 2.5) 单行道跟车防重叠礼让：仅在完全安全巡航态下，若无侧向分岔导致僚机仍与前锋同向重叠，短暂松油门拉开 >1 格纵深队形
+        if (!macroPlan.isUrgentOrDanger && !selfUrgentDanger && !selfOnHazard &&
+            !shouldPlaceBomb && !shouldUseActiveItem &&
+            invulnEndMs <= 0 && untrappedAllyCount > 0 && chosenDir in 0..3
+        ) {
+            if (shouldYieldSingleFileOverlap(
+                    selfSlotId = obs.selfSlotId,
+                    selfPosX = selfPosX,
+                    selfPosY = selfPosY,
+                    chosenDir = chosenDir,
+                    cols = cols,
+                    nowMs = nowMs,
+                )
+            ) {
+                chosenDir = -1
+            }
+        } else {
+            spacingYieldActive = false
+        }
+
         // 3) 巡航防抖阻尼：在非紧迫巡航态（!selfUrgentDanger）下介入，避免长引信评分期跨格来回翻转；进入紧急阈值后立即让位给逃生与护盾
         if (!macroPlan.isUrgentOrDanger && !selfUrgentDanger && !shouldPlaceBomb && !shouldUseActiveItem &&
             chosenDir in 0..3 && lastDirIdx in 0..3 &&
@@ -549,7 +601,18 @@ class TacticalBotBrain(
             blockMask = blockMask or (1 shl oscBlockedDir)
         }
 
-        // 1) 构建战术势场
+        // 1) 构建同队协同分流场与战术势场
+        computeTeamCoordinationFields(
+            selfSlotId = obs.selfSlotId,
+            selfRow = selfRow,
+            selfCol = selfCol,
+            selfCell = selfCell,
+            selfPosX = selfPosX,
+            selfPosY = selfPosY,
+            rows = rows,
+            cols = cols,
+            cellCount = cellCount,
+        )
         computeEnemyDistBfs(cols, cellCount)
         computeWalkCostDijkstra(hazard, cols, cellCount, allowBarbedWire = false)
         val separatedByBarrier = enemyCount > 0 && walkCost[selfCell] >= INF_WALK_COST
@@ -563,11 +626,11 @@ class TacticalBotBrain(
         buildMarginalItemField(obs, cols, cellCount, stepMs, separatedByBarrier)
         computeSafeDistBfs(hazard, cols, cellCount, canPassBox, stepMs)
         buildBoxYieldField(obs, cols, cellCount, farmNeed, stepMs, canPassBox)
-        buildEnemyInterceptField(cols, cellCount, stepMs)
+        buildEnemyInterceptField(obs.selfSlotId, selfRow, selfCol, cols, cellCount, stepMs)
         val boxSupply = computeBoxSupply(hazard, cellCount)
         val canPlaceBomb = obs.selfCanPlaceBombNow
         if (!selfUrgentDanger) {
-            buildStaticScores(hazard, obs.selfBombPower, farmNeed, boxSupply, canPlaceBomb)
+            buildStaticScores(hazard, obs.selfSlotId, obs.selfBombPower, farmNeed, boxSupply, canPlaceBomb)
         }
 
         // 2) 连续时间 SIPP 基准寻路（含近场 32×15 同源运动学桥接；巡航期软屏蔽会走入单行道反夹杀的方向，无解时自动放开）
@@ -582,6 +645,7 @@ class TacticalBotBrain(
             selfRemSubPx = selfRemSubPx,
             speedLevel = speedLevel,
             inDangerMode = effectiveDangerMode,
+            selfOnHazard = selfOnHazard,
             invulnEndMs = invulnEndMs,
             canPassBox = canPassBox,
             startBlockedMask = blockMask,
@@ -597,6 +661,7 @@ class TacticalBotBrain(
                 selfRemSubPx = selfRemSubPx,
                 speedLevel = speedLevel,
                 inDangerMode = effectiveDangerMode,
+                selfOnHazard = selfOnHazard,
                 invulnEndMs = invulnEndMs,
                 canPassBox = canPassBox,
                 startBlockedMask = blockMask,
@@ -615,6 +680,7 @@ class TacticalBotBrain(
                 selfRemSubPx = selfRemSubPx,
                 speedLevel = speedLevel,
                 inDangerMode = true,
+                selfOnHazard = selfOnHazard,
                 invulnEndMs = invulnEndMs,
                 canPassBox = canPassBox,
                 startBlockedMask = 0,
@@ -694,10 +760,20 @@ class TacticalBotBrain(
             macroPlan.pendingActiveItemDirIdx = -1
         }
 
-        // 4) 紧急受困交互：优先安全救队友，其次冲刺补刀受困敌人（支持同格 & 隔格边缘 32px 探身碰触）
+        // 4) 紧急受困交互：优先安全救队友，其次冲刺补刀受困敌人（支持同格 & 隔格边缘 32px 探身碰触；队友已贴脸处理时避免全队远距扎堆）
         var urgentAction = false
         if (baseFound && !obs.selfIsPoseOnFlame) {
-            if (navigator.searchUrgentTrappedTarget(
+            val anyAllyResponderTarget = filterUrgentTargetsForTeam(
+                selfSlotId = obs.selfSlotId,
+                selfRow = selfRow,
+                selfCol = selfCol,
+                cols = cols,
+                targetCells = allyCells,
+                targetTrapped = allyTrapped,
+                targetCount = allyCount,
+                isAllyRescue = true,
+            )
+            if (anyAllyResponderTarget && navigator.searchUrgentTrappedTarget(
                     hazard = hazard,
                     startCell = selfCell,
                     startPosX = selfPosX,
@@ -710,7 +786,7 @@ class TacticalBotBrain(
                     targetCells = allyCells,
                     targetPosX = allyPosX,
                     targetPosY = allyPosY,
-                    targetTrapped = allyTrapped,
+                    targetTrapped = filteredTrappedFlags,
                     targetTrappedRemMs = allyTrappedRemMs,
                     targetCount = allyCount,
                 )
@@ -725,34 +801,46 @@ class TacticalBotBrain(
                     maxY = navigator.urgentTouchMaxY,
                 )
                 urgentAction = true
-            } else if (navigator.searchUrgentTrappedTarget(
-                    hazard = hazard,
-                    startCell = selfCell,
-                    startPosX = selfPosX,
-                    startPosY = selfPosY,
-                    startRemSubPx = selfRemSubPx,
-                    speedLevel = speedLevel,
-                    canPassBox = canPassBox,
-                    invulnEndMs = invulnEndMs,
-                    startBlockedMask = blockMask,
+            } else {
+                val anyEnemyResponderTarget = filterUrgentTargetsForTeam(
+                    selfSlotId = obs.selfSlotId,
+                    selfRow = selfRow,
+                    selfCol = selfCol,
+                    cols = cols,
                     targetCells = enemyCells,
-                    targetPosX = enemyPosX,
-                    targetPosY = enemyPosY,
                     targetTrapped = enemyTrapped,
-                    targetTrappedRemMs = enemyTrappedRemMs,
                     targetCount = enemyCount,
+                    isAllyRescue = false,
                 )
-            ) {
-                macroPlan.setTouchRect(
-                    firstDir = navigator.urgentFirstDir,
-                    firstWp = navigator.urgentFirstWaypointCell,
-                    approachCell = navigator.urgentApproachCell,
-                    minX = navigator.urgentTouchMinX,
-                    maxX = navigator.urgentTouchMaxX,
-                    minY = navigator.urgentTouchMinY,
-                    maxY = navigator.urgentTouchMaxY,
-                )
-                urgentAction = true
+                if (anyEnemyResponderTarget && navigator.searchUrgentTrappedTarget(
+                        hazard = hazard,
+                        startCell = selfCell,
+                        startPosX = selfPosX,
+                        startPosY = selfPosY,
+                        startRemSubPx = selfRemSubPx,
+                        speedLevel = speedLevel,
+                        canPassBox = canPassBox,
+                        invulnEndMs = invulnEndMs,
+                        startBlockedMask = blockMask,
+                        targetCells = enemyCells,
+                        targetPosX = enemyPosX,
+                        targetPosY = enemyPosY,
+                        targetTrapped = filteredTrappedFlags,
+                        targetTrappedRemMs = enemyTrappedRemMs,
+                        targetCount = enemyCount,
+                    )
+                ) {
+                    macroPlan.setTouchRect(
+                        firstDir = navigator.urgentFirstDir,
+                        firstWp = navigator.urgentFirstWaypointCell,
+                        approachCell = navigator.urgentApproachCell,
+                        minX = navigator.urgentTouchMinX,
+                        maxX = navigator.urgentTouchMaxX,
+                        minY = navigator.urgentTouchMinY,
+                        maxY = navigator.urgentTouchMaxY,
+                    )
+                    urgentAction = true
+                }
             }
         }
 
@@ -852,6 +940,7 @@ class TacticalBotBrain(
                 }
 
                 if (!hurtsAlly) {
+                    val activeDangerCrowd = if (untrappedAllyCount > 0) dangerCrowdPenalty else null
                     val selfCanEscape = navigator.searchTacticalOrEscape(
                         hazard = simHazard,
                         startCell = selfCell,
@@ -876,6 +965,8 @@ class TacticalBotBrain(
                         dirInertiaBonus = params.dirInertiaBonus,
                         startBlockedMask = blockMask,
                         avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+                        dangerCrowdPenalty = activeDangerCrowd,
+                        dirOrderSalt = -1,
                     )
                     if (selfCanEscape) {
                         val escapeDir = navigator.outBestDir
@@ -1105,14 +1196,23 @@ class TacticalBotBrain(
                         hasChosenMove = chosenDir >= 0,
                     )
                 ) {
-                    macroPlan.setPushBox(
-                        firstDir = pushPlanner.outFirstDir,
-                        firstWp = pushPlanner.outFirstWaypointCell,
-                        standCell = pushPlanner.outStandCell,
-                        pushDirIdx = pushPlanner.outPushDirIdx,
-                        mustBreakout = pushPlanner.outIsMustBreakout,
-                    )
-                    chosenDir = pushPlanner.outFirstDir
+                    var standClaimedByLeadAlly = false
+                    for (a in 0 until allyCount) {
+                        if (!allyTrapped[a] && allySlotIds[a] < obs.selfSlotId && allyCells[a] == pushPlanner.outStandCell) {
+                            standClaimedByLeadAlly = true
+                            break
+                        }
+                    }
+                    if (!standClaimedByLeadAlly) {
+                        macroPlan.setPushBox(
+                            firstDir = pushPlanner.outFirstDir,
+                            firstWp = pushPlanner.outFirstWaypointCell,
+                            standCell = pushPlanner.outStandCell,
+                            pushDirIdx = pushPlanner.outPushDirIdx,
+                            mustBreakout = pushPlanner.outIsMustBreakout,
+                        )
+                        chosenDir = pushPlanner.outFirstDir
+                    }
                 }
             }
         }
@@ -1209,6 +1309,11 @@ class TacticalBotBrain(
     ): Boolean {
         val cols = hazard.cols
         val cellCount = hazard.cellCount
+        val selfRow = selfCell / cols
+        val selfCol = selfCell % cols
+        val selfSlotId = obs.selfSlotId
+        val navDirSalt = if (untrappedAllyCount > 0) (selfTeamRank and 3) else -1
+        val activeDangerCrowd = if (untrappedAllyCount > 0) dangerCrowdPenalty else null
         val power = obs.selfBombPower
         val fuseMs = (obs.bombFuseMs.toInt() - 150).coerceAtLeast(350)
         val maxEscapeSteps = ((fuseMs - 250) / stepMs.coerceAtLeast(100)).coerceIn(2, 10)
@@ -1226,6 +1331,7 @@ class TacticalBotBrain(
             invulnEndMs = invulnEndMs,
             startBlockedMask = blockMask,
             avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+            dirOrderSalt = navDirSalt,
         )
         if (standCnt == 0) return false
 
@@ -1238,7 +1344,13 @@ class TacticalBotBrain(
             if (hits <= 0 || !hazard.hasLocalEscapeForBomb(cur, power, maxEscapeSteps, canPassBox, avoidObstacles = false)) {
                 continue
             }
-            val prio = hits * 280 - d * 150
+            val cr = cur / cols
+            val cc = cur % cols
+            val selfManh = abs(cr - selfRow) + abs(cc - selfCol)
+            var prio = hits * 280 - d * 150
+            if (isBoxSiteClaimedByAlly(cr, cc, selfManh, selfSlotId, cols)) {
+                prio -= 320
+            }
             if (candCount < TOP_BOMB_CANDIDATES) {
                 var pos = candCount
                 while (pos > 0 && prio > topCandPriorities[pos - 1]) {
@@ -1353,6 +1465,8 @@ class TacticalBotBrain(
                 dirInertiaBonus = 0,
                 startBlockedMask = 0,
                 avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
+                dangerCrowdPenalty = activeDangerCrowd,
+                dirOrderSalt = -1,
             )
             if (!selfCanEscape) continue
             val escapeFreedom = navigator.outBestEscapeDirs
@@ -1381,7 +1495,12 @@ class TacticalBotBrain(
             val minThreshold = if (escapeFreedom <= 1 && distToEnemy[cand] <= LOCAL_THREAT_DIST) 420 else 120
             if (boxValue < minThreshold) continue
 
-            val candScore = 1000 + boxValue - dist * 130
+            val cr = cand / cols
+            val cc = cand % cols
+            var candScore = 1000 + boxValue - dist * 130 - allyCrowdPenalty[cand]
+            if (isBoxSiteClaimedByAlly(cr, cc, abs(cr - selfRow) + abs(cc - selfCol), selfSlotId, cols)) {
+                candScore -= 380
+            }
             if (candScore > bestScore) {
                 bestScore = candScore
                 bestCand = cand
@@ -1406,6 +1525,7 @@ class TacticalBotBrain(
         bufCells = cellCount
         itemField = IntArray(cellCount)
         directItemValue = IntArray(cellCount)
+        rawItemValue = IntArray(cellCount)
         avoidOverwriteItem = BooleanArray(cellCount)
         boxField = IntArray(cellCount)
         interceptField = IntArray(cellCount)
@@ -1414,6 +1534,8 @@ class TacticalBotBrain(
         walkVisited = BooleanArray(cellCount)
         safeDist = IntArray(cellCount)
         cellStaticScore = IntArray(cellCount)
+        allyCrowdPenalty = IntArray(cellCount)
+        dangerCrowdPenalty = IntArray(cellCount)
         bfsQueue = IntArray(cellCount)
         bfsInQueue = BooleanArray(cellCount)
         enemyBfsDist = IntArray(cellCount)
@@ -1575,9 +1697,13 @@ class TacticalBotBrain(
     ) {
         itemField.fill(0, 0, cellCount)
         directItemValue.fill(0, 0, cellCount)
+        rawItemValue.fill(0, 0, cellCount)
         avoidOverwriteItem.fill(false, 0, cellCount)
         hasAvoidOverwriteItems = false
         if (obs.selfCannotEatItem) return
+        val selfRow = obs.selfGridRow
+        val selfCol = obs.selfGridCol
+        val selfSlotId = obs.selfSlotId
         val heldKind = obs.selfActiveItemKind
         val heldCount = obs.selfActiveItemCount
         bfsInQueue.fill(false, 0, cellCount)
@@ -1604,7 +1730,32 @@ class TacticalBotBrain(
                 hasAvoidOverwriteItems = true
                 continue
             }
-            val value = marginalItemValue(obs, cat, itemType, separatedByBarrier)
+            val rawVal = marginalItemValue(obs, cat, itemType, separatedByBarrier)
+            if (rawVal <= 0) continue
+            if (!hazard.isCellUnsafeEver(cell) && rawVal > rawItemValue[cell]) {
+                rawItemValue[cell] = rawVal
+            }
+            var value = rawVal
+            if (untrappedAllyCount > 0) {
+                val selfManh = abs(r - selfRow) + abs(c - selfCol)
+                var closerAllyDist = INF_DIST
+                for (a in 0 until allyCount) {
+                    if (allyTrapped[a] || allyCannotEatItem[a]) continue
+                    val ac = allyCells[a]
+                    val dAlly = abs(r - ac / cols) + abs(c - ac % cols)
+                    val allyPriority = dAlly < selfManh || (dAlly == selfManh && allySlotIds[a] < selfSlotId)
+                    if (allyPriority && dAlly < closerAllyDist) {
+                        closerAllyDist = dAlly
+                    }
+                }
+                if (closerAllyDist < INF_DIST) {
+                    value = when {
+                        closerAllyDist <= 2 && selfManh > closerAllyDist -> (value * 20) / 100
+                        closerAllyDist <= 2 -> (value * 30) / 100
+                        else -> (value * 40) / 100
+                    }
+                }
+            }
             if (value <= 0) continue
             if (!hazard.isCellUnsafeEver(cell) && value > directItemValue[cell]) {
                 directItemValue[cell] = value
@@ -1665,6 +1816,9 @@ class TacticalBotBrain(
         if (obs.selfActiveBombs >= obs.selfBombCapacity) return
         bfsInQueue.fill(false, 0, cellCount)
         val power = obs.selfBombPower
+        val selfRow = obs.selfGridRow
+        val selfCol = obs.selfGridCol
+        val selfSlotId = obs.selfSlotId
         val fuseMs = (obs.bombFuseMs.toInt() - 150).coerceAtLeast(350)
         val maxEscapeSteps = ((fuseMs - 250) / stepMs.coerceAtLeast(100)).coerceIn(2, 10)
         val scale = (0.35f + 0.95f * farmNeed) * (params.boxFarmWeightPct / 100f)
@@ -1682,7 +1836,14 @@ class TacticalBotBrain(
                 3 -> 1420
                 else -> 1820
             }
-            val score = (base * scale).toInt()
+            var score = (base * scale).toInt()
+            if (untrappedAllyCount > 0) {
+                val r = cell / cols
+                val c = cell % cols
+                if (isBoxSiteClaimedByAlly(r, c, abs(r - selfRow) + abs(c - selfCol), selfSlotId, cols)) {
+                    score = (score * 45) / 100
+                }
+            }
             if (score > boxField[cell]) {
                 boxField[cell] = score
                 if (!bfsInQueue[cell]) {
@@ -1724,12 +1885,39 @@ class TacticalBotBrain(
         }
     }
 
-    private fun buildEnemyInterceptField(cols: Int, cellCount: Int, stepMs: Int) {
+    private fun buildEnemyInterceptField(
+        selfSlotId: Int,
+        selfRow: Int,
+        selfCol: Int,
+        cols: Int,
+        cellCount: Int,
+        stepMs: Int,
+    ) {
         interceptField.fill(0, 0, cellCount)
         val rows = hazard.rows
+        val maxBfsDepth = if (untrappedAllyCount > 0) 6 else 5
+        val maxScoreDist = if (untrappedAllyCount > 0) 5 else 4
         for (i in 0 until enemyCount) {
             if (enemyTrapped[i]) continue
             val ec = enemyCells[i]
+            val er = ec / cols
+            val ecol = ec % cols
+
+            // 找到距离该敌人最近的存活未受困队友，用于构造对侧钳形包夹势场
+            var refAllyIdx = -1
+            if (untrappedAllyCount > 0) {
+                var bestAllyDist = Int.MAX_VALUE
+                for (a in 0 until allyCount) {
+                    if (allyTrapped[a]) continue
+                    val ac = allyCells[a]
+                    val d = abs(ac / cols - er) + abs(ac % cols - ecol)
+                    if (d < bestAllyDist) {
+                        bestAllyDist = d
+                        refAllyIdx = a
+                    }
+                }
+            }
+
             enemyBfsDist.fill(INF_DIST, 0, cellCount)
             enemyBfsDist[ec] = 0
             var head = 0
@@ -1738,7 +1926,7 @@ class TacticalBotBrain(
             while (head < tail) {
                 val cur = bfsQueue[head++]
                 val dist = enemyBfsDist[cur]
-                if (dist >= 5) continue
+                if (dist >= maxBfsDepth) continue
                 val r = cur / cols
                 val c = cur % cols
                 for (d in 0 until 4) {
@@ -1756,11 +1944,55 @@ class TacticalBotBrain(
             for (k in 1 until tail) {
                 val cell = bfsQueue[k]
                 val d = enemyBfsDist[cell]
-                if (d !in 1..4) continue
+                if (d !in 1..maxScoreDist) continue
                 val exits = hazard.countEscapeDirsAtMs(cell, 0, stepMs, canPassBox = false, avoidObstacles = false)
-                var bonus = params.interceptBonus - d * 75
-                if (exits in 1..2) {
+                var bonus = if (d <= 4) (params.interceptBonus - d * 75) else 90
+                if (d <= 4 && exits in 1..2) {
                     bonus += params.chokepointBonus
+                }
+                if (refAllyIdx >= 0) {
+                    val ar = allyCells[refAllyIdx] / cols
+                    val ac = allyCells[refAllyIdx] % cols
+                    val isWingman = selfSlotId > allySlotIds[refAllyIdx]
+                    val r = cell / cols
+                    val c = cell % cols
+                    val vcr = r - er
+                    val vcc = c - ecol
+                    val vay = ar - er
+                    val vax = ac - ecol
+                    if (vay != 0 || vax != 0) {
+                        val dot = vay * vcr + vax * vcc
+                        val cross = vay * vcc - vax * vcr
+                        val cellSafe = !hazard.isCellUnsafeEver(cell)
+                        when {
+                            dot < 0 -> if (d >= 2 && cellSafe) bonus += PINCER_OPPOSITE_BONUS
+                            dot == 0 -> if (d >= 2 && cellSafe) bonus += PINCER_FLANK_BONUS
+                            else -> {
+                                val allyNearSelf = abs(selfRow - ar) + abs(selfCol - ac) <= 3
+                                val cellNearAlly = abs(r - ar) + abs(c - ac) <= 2
+                                if (allyNearSelf) {
+                                    val preferPosCross = (selfTeamRank and 1) == 1
+                                    if ((preferPosCross && cross > 0) || (!preferPosCross && cross < 0)) {
+                                        if (cellSafe) bonus += 130
+                                    } else if (cross == 0 && isWingman) {
+                                        bonus = 0
+                                    } else if (isWingman) {
+                                        bonus = (bonus - 160).coerceAtLeast(0)
+                                    }
+                                } else if (cellNearAlly && isWingman) {
+                                    bonus = (bonus - 200).coerceAtLeast(0)
+                                }
+                            }
+                        }
+                    } else {
+                        val prefHoriz = (selfTeamRank and 1) == 0
+                        if ((prefHoriz && abs(vcc) >= abs(vcr)) || (!prefHoriz && abs(vcr) > abs(vcc))) {
+                            if (!hazard.isCellUnsafeEver(cell)) bonus += 80
+                        }
+                    }
+                    if (enemyTargetOffset[i] > 0) {
+                        bonus /= 2
+                    }
                 }
                 if (bonus > interceptField[cell]) {
                     interceptField[cell] = bonus
@@ -1772,6 +2004,8 @@ class TacticalBotBrain(
     private fun collectEntities(obs: BattleObservationView, cols: Int) {
         enemyCount = 0
         allyCount = 0
+        untrappedAllyCount = 0
+        selfTeamRank = 0
         val selfSlot = obs.selfSlotId
         val selfTeam = obs.selfTeamId
         for (slot in 0 until MAX_SESSION_SLOTS) {
@@ -1781,11 +2015,41 @@ class TacticalBotBrain(
             if (!obs.inBounds(r, c)) continue
             val cell = r * cols + c
             if (obs.slotTeamId(slot) == selfTeam) {
+                val trapped = obs.slotIsTrapped(slot)
+                val px = obs.slotPosX(slot)
+                val py = obs.slotPosY(slot)
+                val prevX = prevSlotPosX[slot]
+                val prevY = prevSlotPosY[slot]
+                var moveDir = -1
+                if (prevX != Int.MIN_VALUE && (px != prevX || py != prevY)) {
+                    val dpx = px - prevX
+                    val dpy = py - prevY
+                    moveDir = if (abs(dpx) >= abs(dpy)) {
+                        if (dpx < 0) 0 else 2
+                    } else {
+                        if (dpy < 0) 1 else 3
+                    }
+                    prevSlotDirIdx[slot] = moveDir
+                    prevSlotMovedAtMs[slot] = obs.nowMs
+                } else if (obs.nowMs - prevSlotMovedAtMs[slot] <= 70L) {
+                    moveDir = prevSlotDirIdx[slot]
+                }
+                prevSlotPosX[slot] = px
+                prevSlotPosY[slot] = py
+
+                allySlotIds[allyCount] = slot
                 allyCells[allyCount] = cell
-                allyPosX[allyCount] = obs.slotPosX(slot)
-                allyPosY[allyCount] = obs.slotPosY(slot)
-                allyTrapped[allyCount] = obs.slotIsTrapped(slot)
+                allyPosX[allyCount] = px
+                allyPosY[allyCount] = py
+                allyTrapped[allyCount] = trapped
                 allyTrappedRemMs[allyCount] = obs.slotTrappedRemainingMs(slot)
+                allyFacingDirIdx[allyCount] = BotHazardModel.dirToIndex(obs.slotFacingDir(slot))
+                allyMovingDirIdx[allyCount] = moveDir
+                allyCannotEatItem[allyCount] = obs.slotCannotEatItem(slot)
+                if (!trapped) {
+                    untrappedAllyCount++
+                    if (slot < selfSlot) selfTeamRank++
+                }
                 allyCount++
             } else {
                 enemyCells[enemyCount] = cell
@@ -1821,6 +2085,7 @@ class TacticalBotBrain(
         selfRemSubPx: Long,
         speedLevel: Int,
         inDangerMode: Boolean,
+        selfOnHazard: Boolean,
         invulnEndMs: Int,
         canPassBox: Boolean,
         startBlockedMask: Int,
@@ -1828,6 +2093,13 @@ class TacticalBotBrain(
         activeDirectItems: IntArray?,
     ): Boolean {
         val staticScores = if (!inDangerMode) cellStaticScore else null
+        val activeFirstDirPen = when {
+            untrappedAllyCount <= 0 -> null
+            inDangerMode -> dangerFirstDirPenalty
+            else -> teamFirstDirPenalty
+        }
+        val activeDangerCrowd = if (untrappedAllyCount > 0) dangerCrowdPenalty else null
+        val navDirSalt = if (untrappedAllyCount > 0 && (!inDangerMode || hasCloseUntrappedAlly)) (selfTeamRank and 3) else -1
         val found = navigator.searchTacticalOrEscape(
             hazard = hazard,
             startCell = selfCell,
@@ -1854,6 +2126,9 @@ class TacticalBotBrain(
             originEdgeBlockedMask = originEdgeBlockedMask,
             avoidOverwrite = if (hasAvoidOverwriteItems) avoidOverwriteItem else null,
             directItemValue = activeDirectItems,
+            firstDirPenalty = activeFirstDirPen,
+            dangerCrowdPenalty = activeDangerCrowd,
+            dirOrderSalt = navDirSalt,
         )
         if (found || !hasAvoidOverwriteItems) return found
         return navigator.searchTacticalOrEscape(
@@ -1882,6 +2157,9 @@ class TacticalBotBrain(
             originEdgeBlockedMask = originEdgeBlockedMask,
             avoidOverwrite = null,
             directItemValue = activeDirectItems,
+            firstDirPenalty = activeFirstDirPen,
+            dangerCrowdPenalty = activeDangerCrowd,
+            dirOrderSalt = navDirSalt,
         )
     }
 
@@ -2115,19 +2393,369 @@ class TacticalBotBrain(
         return false
     }
 
+    private fun computeTeamCoordinationFields(
+        selfSlotId: Int,
+        selfRow: Int,
+        selfCol: Int,
+        selfCell: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        rows: Int,
+        cols: Int,
+        cellCount: Int,
+    ) {
+        enemyTargetOffset.fill(0, 0, enemyCount)
+        hasCloseUntrappedAlly = false
+        if (allyCount == 0) return
+
+        allyCrowdPenalty.fill(0, 0, cellCount)
+        dangerCrowdPenalty.fill(0, 0, cellCount)
+        teamFirstDirPenalty.fill(0)
+        dangerFirstDirPenalty.fill(0)
+        if (untrappedAllyCount == 0) return
+
+        // 1) 多敌人分工盯防：按槽位顺序对存活未受困队友与敌人做确定性贪心指派（<= 64 次整数比较，零分配）
+        var untrappedEnemyMask = 0
+        var untrappedEnemies = 0
+        for (e in 0 until enemyCount) {
+            if (!enemyTrapped[e]) {
+                untrappedEnemyMask = untrappedEnemyMask or (1 shl e)
+                untrappedEnemies++
+            }
+        }
+        if (untrappedEnemies >= 2) {
+            var memberCount = 0
+            var insertedSelf = false
+            for (a in 0 until allyCount) {
+                if (allyTrapped[a]) continue
+                if (!insertedSelf && selfSlotId < allySlotIds[a]) {
+                    teamOrderedSlots[memberCount] = selfSlotId
+                    teamOrderedCells[memberCount] = selfCell
+                    memberCount++
+                    insertedSelf = true
+                }
+                teamOrderedSlots[memberCount] = allySlotIds[a]
+                teamOrderedCells[memberCount] = allyCells[a]
+                memberCount++
+            }
+            if (!insertedSelf) {
+                teamOrderedSlots[memberCount] = selfSlotId
+                teamOrderedCells[memberCount] = selfCell
+                memberCount++
+            }
+
+            var availMask = untrappedEnemyMask
+            var myPrimaryEnemy = -1
+            for (m in 0 until memberCount) {
+                if (availMask == 0) availMask = untrappedEnemyMask
+                val mCell = teamOrderedCells[m]
+                val mr = mCell / cols
+                val mc = mCell % cols
+                val reverseScan = (m and 1) == 1
+                var bestE = -1
+                var bestDist = Int.MAX_VALUE
+                for (step in 0 until enemyCount) {
+                    val e = if (reverseScan) (enemyCount - 1 - step) else step
+                    if ((availMask and (1 shl e)) == 0) continue
+                    val ec = enemyCells[e]
+                    val d = abs(ec / cols - mr) + abs(ec % cols - mc)
+                    if (d < bestDist) {
+                        bestDist = d
+                        bestE = e
+                    }
+                }
+                if (bestE >= 0) {
+                    availMask = availMask and (1 shl bestE).inv()
+                    if (teamOrderedSlots[m] == selfSlotId) {
+                        myPrimaryEnemy = bestE
+                        break
+                    }
+                }
+            }
+            if (myPrimaryEnemy >= 0) {
+                for (e in 0 until enemyCount) {
+                    if (e == myPrimaryEnemy || enemyTrapped[e]) continue
+                    val ec = enemyCells[e]
+                    val dSelf = abs(ec / cols - selfRow) + abs(ec % cols - selfCol)
+                    if (dSelf > 2) {
+                        enemyTargetOffset[e] = SECONDARY_ENEMY_DIST_OFFSET
+                    }
+                }
+            }
+        }
+
+        // 2) 队友占位软排斥（巡航终点 & 躲泡终点）、前进走廊投影与近身重叠首步拆分
+        for (a in 0 until allyCount) {
+            if (allyTrapped[a]) continue
+            val isWingman = selfSlotId > allySlotIds[a]
+            val aCell = allyCells[a]
+            val ar = aCell / cols
+            val ac = aCell % cols
+            // 仅使用基于真实位移判定的移动方向（停步 >70ms 即置 -1），防止静止队友的朝向误锁空置邻格
+            val aDir = allyMovingDirIdx[a]
+
+            dangerCrowdPenalty[aCell] += if (isWingman) 140 else 55
+            for (d in 0 until 4) {
+                val nr = ar + BotHazardModel.DIR_DR[d]
+                val nc = ac + BotHazardModel.DIR_DC[d]
+                if (nr in 0 until rows && nc in 0 until cols) {
+                    dangerCrowdPenalty[nr * cols + nc] += if (isWingman) 45 else 18
+                }
+            }
+            if (aDir in 0..3) {
+                val dr = BotHazardModel.DIR_DR[aDir]
+                val dc = BotHazardModel.DIR_DC[aDir]
+                val p1 = (aDir + 1) and 3
+                val p2 = (aDir + 3) and 3
+                for (step in 1..3) {
+                    val pr = ar + dr * step
+                    val pc = ac + dc * step
+                    if (pr !in 0 until rows || pc !in 0 until cols) break
+                    val pCell = pr * cols + pc
+                    val t = hazard.terrain[pCell]
+                    if (BotHazardModel.blocksMove(t) || t == BotHazardModel.TERRAIN_BOX) break
+                    dangerCrowdPenalty[pCell] += if (isWingman) (75 - step * 15) else (30 - step * 6)
+                    allyCrowdPenalty[pCell] += if (isWingman) (420 - step * 95) else (120 - step * 30)
+                    if (step <= 2) {
+                        val lr1 = pr + BotHazardModel.DIR_DR[p1]
+                        val lc1 = pc + BotHazardModel.DIR_DC[p1]
+                        if (lr1 in 0 until rows && lc1 in 0 until cols) {
+                            val lCell1 = lr1 * cols + lc1
+                            dangerCrowdPenalty[lCell1] += if (isWingman) (45 - step * 10) else 15
+                            allyCrowdPenalty[lCell1] += if (isWingman) (180 - step * 45) else 45
+                        }
+                        val lr2 = pr + BotHazardModel.DIR_DR[p2]
+                        val lc2 = pc + BotHazardModel.DIR_DC[p2]
+                        if (lr2 in 0 until rows && lc2 in 0 until cols) {
+                            val lCell2 = lr2 * cols + lc2
+                            dangerCrowdPenalty[lCell2] += if (isWingman) (45 - step * 10) else 15
+                            allyCrowdPenalty[lCell2] += if (isWingman) (180 - step * 45) else 45
+                        }
+                    }
+                }
+            }
+
+            for (dr in -2..2) {
+                val nr = ar + dr
+                if (nr !in 0 until rows) continue
+                for (dc in -2..2) {
+                    val manh = abs(dr) + abs(dc)
+                    if (manh > 2) continue
+                    val nc = ac + dc
+                    if (nc !in 0 until cols) continue
+                    val pen = when (manh) {
+                        0 -> if (isWingman) 1_350 else 360
+                        1 -> if (isWingman) 340 else 110
+                        else -> if (isWingman) 110 else 35
+                    }
+                    allyCrowdPenalty[nr * cols + nc] += pen
+                }
+            }
+
+            val manhCells = abs(selfRow - ar) + abs(selfCol - ac)
+            if (manhCells <= 2) hasCloseUntrappedAlly = true
+            val ax = allyPosX[a]
+            val ay = allyPosY[a]
+            val manhPx = if (ax != 0 || ay != 0) {
+                abs(selfPosX - ax) + abs(selfPosY - ay)
+            } else {
+                manhCells * SimConfig.CELL_PX
+            }
+            if (manhCells == 0 || manhPx <= 38) {
+                if (isWingman && aDir in 0..3) {
+                    teamFirstDirPenalty[aDir] += 720
+                    dangerFirstDirPenalty[aDir] += 110
+                    val perpA = (aDir + 1) and 3
+                    val perpB = (aDir + 3) and 3
+                    val nonPrefPerp = if ((selfTeamRank and 1) == 1) perpB else perpA
+                    teamFirstDirPenalty[nonPrefPerp] += 55
+                } else if (aDir < 0) {
+                    // 同格同时静止（如开局同点重叠或同躲一格）：按奇偶槽位对 左/上 vs 右/下 施加互补偏置，第 0 帧即反向散开
+                    if ((selfTeamRank and 1) == 0) {
+                        teamFirstDirPenalty[2] += 110
+                        teamFirstDirPenalty[3] += 110
+                        dangerFirstDirPenalty[2] += 55
+                        dangerFirstDirPenalty[3] += 55
+                    } else {
+                        teamFirstDirPenalty[0] += 110
+                        teamFirstDirPenalty[1] += 110
+                        dangerFirstDirPenalty[0] += 55
+                        dangerFirstDirPenalty[1] += 55
+                    }
+                }
+            } else if (manhCells == 1) {
+                val dirToAlly = when {
+                    ar == selfRow && ac == selfCol - 1 -> 0
+                    ar == selfRow - 1 && ac == selfCol -> 1
+                    ar == selfRow && ac == selfCol + 1 -> 2
+                    else -> 3
+                }
+                teamFirstDirPenalty[dirToAlly] += if (isWingman) 380 else 140
+                if (isWingman && aDir == dirToAlly) {
+                    teamFirstDirPenalty[dirToAlly] += 220
+                }
+            }
+        }
+    }
+
+    private fun isBoxSiteClaimedByAlly(r: Int, c: Int, selfManh: Int, selfSlotId: Int, cols: Int): Boolean {
+        if (untrappedAllyCount == 0) return false
+        for (a in 0 until allyCount) {
+            if (allyTrapped[a]) continue
+            val ac = allyCells[a]
+            val dAlly = abs(r - ac / cols) + abs(c - ac % cols)
+            if (dAlly > 3) continue
+            if (dAlly < selfManh || (dAlly == selfManh && allySlotIds[a] < selfSlotId)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun filterUrgentTargetsForTeam(
+        selfSlotId: Int,
+        selfRow: Int,
+        selfCol: Int,
+        cols: Int,
+        targetCells: IntArray,
+        targetTrapped: BooleanArray,
+        targetCount: Int,
+        isAllyRescue: Boolean,
+    ): Boolean {
+        var anyKeep = false
+        for (t in 0 until targetCount) {
+            if (!targetTrapped[t]) {
+                filteredTrappedFlags[t] = false
+                continue
+            }
+            if (untrappedAllyCount == 0) {
+                filteredTrappedFlags[t] = true
+                anyKeep = true
+                continue
+            }
+            val tc = targetCells[t]
+            val tr = tc / cols
+            val tcol = tc % cols
+            val selfManh = abs(tr - selfRow) + abs(tcol - selfCol)
+            var coveredByCloserAlly = false
+            for (a in 0 until allyCount) {
+                if (allyTrapped[a]) continue
+                val aCell = allyCells[a]
+                if (hazard.isCellUnsafeEver(aCell)) continue
+                val dAlly = abs(tr - aCell / cols) + abs(tcol - aCell % cols)
+                if (isAllyRescue) {
+                    if (dAlly <= 1 && selfManh >= 4) {
+                        coveredByCloserAlly = true
+                        break
+                    }
+                } else {
+                    if ((dAlly == 0 && selfManh >= 2) ||
+                        (dAlly <= 1 && selfManh >= 3) ||
+                        (dAlly <= 1 && dAlly == selfManh && allySlotIds[a] < selfSlotId)
+                    ) {
+                        coveredByCloserAlly = true
+                        break
+                    }
+                }
+            }
+            filteredTrappedFlags[t] = !coveredByCloserAlly
+            if (!coveredByCloserAlly) anyKeep = true
+        }
+        return anyKeep
+    }
+
+    private fun shouldYieldSingleFileOverlap(
+        selfSlotId: Int,
+        selfPosX: Int,
+        selfPosY: Int,
+        chosenDir: Int,
+        cols: Int,
+        nowMs: Long,
+    ): Boolean {
+        if (nowMs < spacingCooldownUntilMs) {
+            spacingYieldActive = false
+            return false
+        }
+        val dx = BotHazardModel.DIR_DC[chosenDir]
+        val dy = BotHazardModel.DIR_DR[chosenDir]
+        val maxAlong = if (spacingYieldActive) SPACING_EXIT_ALONG_PX else SPACING_ENTER_ALONG_PX
+        val maxAcross = if (spacingYieldActive) SPACING_EXIT_ACROSS_PX else SPACING_ENTER_ACROSS_PX
+
+        var matchedLeadAlly = false
+        val oppChosen = BotHazardModel.oppositeDirIndex(chosenDir)
+        for (a in 0 until allyCount) {
+            if (allyTrapped[a] || allySlotIds[a] >= selfSlotId) continue
+            val aMoveDir = allyMovingDirIdx[a]
+            if (aMoveDir !in 0..3 || aMoveDir == oppChosen) continue
+            val ax = allyPosX[a]
+            val ay = allyPosY[a]
+            if (ax == 0 && ay == 0) continue
+            val relX = ax - selfPosX
+            val relY = ay - selfPosY
+            val along = relX * dx + relY * dy
+            val across = abs(relX * dy - relY * dx)
+            if (along !in -8..maxAlong || across > maxAcross) continue
+
+            val aCell = allyCells[a]
+            val nextR = aCell / cols + BotHazardModel.DIR_DR[aMoveDir]
+            val nextC = aCell % cols + BotHazardModel.DIR_DC[aMoveDir]
+            if (nextR !in 0 until hazard.rows || nextC !in 0 until cols) continue
+            if (!hazard.isPassableAt(nextR * cols + nextC, 0, canPassBox = false, avoidObstacles = false)) continue
+            matchedLeadAlly = true
+            break
+        }
+
+        if (!matchedLeadAlly) {
+            spacingYieldActive = false
+            return false
+        }
+        if (!spacingYieldActive) {
+            spacingYieldActive = true
+            spacingYieldSinceMs = nowMs
+        } else if (nowMs - spacingYieldSinceMs >= MAX_SPACING_YIELD_MS) {
+            spacingYieldActive = false
+            spacingCooldownUntilMs = nowMs + SPACING_COOLDOWN_MS
+            return false
+        }
+        return true
+    }
+
     private fun computeEnemyDistBfs(cols: Int, cellCount: Int) {
         distToEnemy.fill(INF_DIST, 0, cellCount)
         var head = 0
         var tail = 0
+        var hasDeferred = false
         for (i in 0 until enemyCount) {
+            if (enemyTargetOffset[i] > 0) {
+                hasDeferred = true
+                continue
+            }
             val ec = enemyCells[i]
             if (distToEnemy[ec] != 0) {
                 distToEnemy[ec] = 0
                 bfsQueue[tail++] = ec
             }
         }
+        var deferredInjected = !hasDeferred
+        fun injectDeferred() {
+            if (deferredInjected) return
+            deferredInjected = true
+            for (i in 0 until enemyCount) {
+                val off = enemyTargetOffset[i]
+                if (off <= 0) continue
+                val ec = enemyCells[i]
+                if (distToEnemy[ec] == INF_DIST) {
+                    distToEnemy[ec] = off
+                    bfsQueue[tail++] = ec
+                }
+            }
+        }
+        if (head == tail) injectDeferred()
         val rows = hazard.rows
         while (head < tail) {
+            if (!deferredInjected && distToEnemy[bfsQueue[head]] >= SECONDARY_ENEMY_DIST_OFFSET) {
+                injectDeferred()
+            }
             val cur = bfsQueue[head++]
             val nd = distToEnemy[cur] + 1
             val r = cur / cols
@@ -2142,6 +2770,9 @@ class TacticalBotBrain(
                     bfsQueue[tail++] = nCell
                 }
             }
+            if (head == tail && !deferredInjected) {
+                injectDeferred()
+            }
         }
     }
 
@@ -2154,7 +2785,11 @@ class TacticalBotBrain(
         walkCost.fill(INF_WALK_COST, 0, cellCount)
         walkVisited.fill(false, 0, cellCount)
         for (i in 0 until enemyCount) {
-            walkCost[enemyCells[i]] = 0
+            val ec = enemyCells[i]
+            val off = enemyTargetOffset[i]
+            if (off < walkCost[ec]) {
+                walkCost[ec] = off
+            }
         }
         val rows = g.rows
         for (iter in 0 until cellCount) {
@@ -2241,6 +2876,7 @@ class TacticalBotBrain(
 
     private fun buildStaticScores(
         g: BotHazardModel,
+        selfSlotId: Int,
         bombPower: Int,
         farmNeed: Float,
         boxSupply: Float,
@@ -2252,8 +2888,25 @@ class TacticalBotBrain(
         val centerR = rows / 2
         val centerC = cols / 2
         val effectiveFarm = farmNeed * (0.45f + 0.55f * boxSupply)
-        val chaseScale = (1.25f - 0.90f * effectiveFarm).coerceIn(0.35f, 1.25f)
-        val itemScale = 1.0f + 0.30f * farmNeed
+        val hasActiveAllies = untrappedAllyCount > 0
+        val roleIdx = selfTeamRank % 3
+        val roleChaseMul = if (!hasActiveAllies) 1.0f else when (roleIdx) {
+            0 -> 1.10f
+            1 -> 0.92f
+            else -> 1.00f
+        }
+        val roleItemMul = if (!hasActiveAllies) 1.0f else when (roleIdx) {
+            0 -> 0.95f
+            1 -> 1.12f
+            else -> 1.05f
+        }
+        val roleBoxMul = if (!hasActiveAllies) 1.0f else when (roleIdx) {
+            0 -> 0.90f
+            1 -> 1.15f
+            else -> 1.05f
+        }
+        val chaseScale = ((1.25f - 0.90f * effectiveFarm) * roleChaseMul).coerceIn(0.32f, 1.38f)
+        val itemScale = (1.0f + 0.30f * farmNeed) * roleItemMul
         val safeMargin = if (bombPower < 2) 2 else 1
 
         for (cell in 0 until cellCount) {
@@ -2300,7 +2953,8 @@ class TacticalBotBrain(
             val centerDist = abs(r - centerR) + abs(c - centerC)
             score += ((14 - centerDist).coerceAtLeast(0) * 12)
             score += (itemField[cell] * itemScale).toInt()
-            score += if (preferWireBreakout) boxField[cell] / 3 else boxField[cell]
+            val effBoxScore = (boxField[cell] * roleBoxMul).toInt()
+            score += if (preferWireBreakout) effBoxScore / 3 else effBoxScore
             score += (interceptField[cell] * chaseScale).toInt()
 
             if (trappedBonus > 0) {
@@ -2313,6 +2967,12 @@ class TacticalBotBrain(
 
             if (g.hasObstacle[cell]) {
                 score -= params.obstaclePenalty
+            }
+
+            if (hasActiveAllies) {
+                score -= allyCrowdPenalty[cell]
+                val tieHash = ((cell * 31 + selfSlotId * 17) xor (selfSlotId * 131)) and 15
+                score += tieHash - 7
             }
 
             cellStaticScore[cell] = score
@@ -2372,7 +3032,7 @@ class TacticalBotBrain(
             val c = obs.groundItemColAt(i)
             if (!obs.inBounds(r, c)) continue
             val cell = r * cols + c
-            if (directItemValue[cell] < HIGH_VALUE_ITEM_PROTECT_SCORE) continue
+            if (rawItemValue[cell] < HIGH_VALUE_ITEM_PROTECT_SCORE) continue
             val selfManh = abs(r - selfRow) + abs(c - selfCol)
             if (selfManh > maxCheckDist) continue
             if (distToEnemy[cell] < selfManh) continue
@@ -2750,6 +3410,15 @@ class TacticalBotBrain(
         private const val MAX_CORRIDOR_SANDWICH_STEPS = 4
         private const val MAX_ENEMY_SEAL_MANH = 2
         private const val CORRIDOR_SEAL_MARGIN_MS = 60
+        private const val SECONDARY_ENEMY_DIST_OFFSET = 3
+        private const val PINCER_OPPOSITE_BONUS = 150
+        private const val PINCER_FLANK_BONUS = 100
+        private const val SPACING_ENTER_ALONG_PX = 32
+        private const val SPACING_EXIT_ALONG_PX = 46
+        private const val SPACING_ENTER_ACROSS_PX = 20
+        private const val SPACING_EXIT_ACROSS_PX = 24
+        private const val MAX_SPACING_YIELD_MS = 390L
+        private const val SPACING_COOLDOWN_MS = 540L
         private const val INF_DIST = 1_000
         private const val INF_WALK_COST = 1_000
 

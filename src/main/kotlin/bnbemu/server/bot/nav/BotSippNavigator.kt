@@ -216,6 +216,7 @@ internal class BotSippNavigator {
         originEdgeBlockedMask: Int = 0,
         avoidOverwrite: BooleanArray?,
         cruiseBombRayMarginMs: Int = 0,
+        dirOrder: IntArray = DEFAULT_DIR_ORDER,
     ): Long {
         var bestSurviveMs = -1
         var bestSurviveDir = -1
@@ -265,6 +266,7 @@ internal class BotSippNavigator {
                     avoidObstacles = avoidObstacles,
                     startBlockedMask = startBlockedMask or originEdgeBlockedMask,
                     avoidOverwrite = avoidOverwrite,
+                    dirOrder = dirOrder,
                 )
             }
             return packFallback(bestSurviveMs, bestSurviveDir)
@@ -273,7 +275,8 @@ internal class BotSippNavigator {
         // 2) 真实亚格偏移起点：先检查当前 0ms 是否已受火（无无敌保护时）
         if (startMs >= invulnEndMs && hazard.isHitboxUnsafeAtMs(startPosX, startPosY, startMs)) {
             // 当前帧脚底已踩在火上：仍尝试四向逐帧逃离（若 1~2 帧能拉出 320px² 则赋予极高求生兜底优先级）
-            for (d in 0 until 4) {
+            for (step in 0 until 4) {
+                val d = dirOrder[step]
                 if ((startBlockedMask and (1 shl d)) != 0) continue
                 val clearMs = simulateEscapeFromActiveFlame(
                     hazard, epoch, startCell, startPosX, startPosY, startRemSubPx, d, speedLevel, canPassBox,
@@ -358,7 +361,8 @@ internal class BotSippNavigator {
         } else {
             0
         }
-        for (d in 0 until 4) {
+        for (step in 0 until 4) {
+            val d = dirOrder[step]
             if ((originEdgeBlockedMask and (1 shl d)) != 0) continue
             val nr = selfR + BotHazardModel.DIR_DR[d]
             val nc = selfC + BotHazardModel.DIR_DC[d]
@@ -449,12 +453,14 @@ internal class BotSippNavigator {
         avoidObstacles: Boolean,
         startBlockedMask: Int,
         avoidOverwrite: BooleanArray?,
+        dirOrder: IntArray = DEFAULT_DIR_ORDER,
     ) {
         val cols = hazard.cols
         val r = startCell / cols
         val c = startCell % cols
         val stepMs = BotHazardModel.stepTimeMs(speedLevel)
-        for (d in 0 until 4) {
+        for (step in 0 until 4) {
+            val d = dirOrder[step]
             if ((startBlockedMask and (1 shl d)) != 0) continue
             val nr = r + BotHazardModel.DIR_DR[d]
             val nc = c + BotHazardModel.DIR_DC[d]
@@ -666,6 +672,9 @@ internal class BotSippNavigator {
         originEdgeBlockedMask: Int = 0,
         avoidOverwrite: BooleanArray? = null,
         directItemValue: IntArray? = null,
+        firstDirPenalty: IntArray? = null,
+        dangerCrowdPenalty: IntArray? = null,
+        dirOrderSalt: Int = -1,
     ): Boolean {
         outFound = false
         outBestDir = -1
@@ -695,6 +704,7 @@ internal class BotSippNavigator {
             0
         }
 
+        val dirOrder = resolveDirOrder(dirOrderSalt)
         val seedFallback = seedEntryStates(
             hazard = hazard,
             epoch = epoch,
@@ -711,6 +721,7 @@ internal class BotSippNavigator {
             originEdgeBlockedMask = originEdgeBlockedMask,
             avoidOverwrite = avoidOverwrite,
             cruiseBombRayMarginMs = cruiseBombRayMarginMs,
+            dirOrder = dirOrder,
         )
         var maxSurviveMs = unpackSurviveMs(seedFallback)
         outFallbackDir = unpackFirstDir(seedFallback)
@@ -723,7 +734,7 @@ internal class BotSippNavigator {
             outSecondWaypointCell = -1
             outGoalCell = startCell
             outBestArriveMs = 0
-            outBestScore = cellStaticScore?.get(startCell) ?: 0
+            outBestScore = (cellStaticScore?.get(startCell) ?: 0) - (firstDirPenalty?.get(4) ?: 0)
             outVisitedCells = 1
             return true
         }
@@ -788,6 +799,8 @@ internal class BotSippNavigator {
                                 localThreatDist = localThreatDist,
                                 prevDirIdx = prevDirIdx,
                                 dirInertiaBonus = dirInertiaBonus,
+                                firstDirPenalty = firstDirPenalty,
+                                dangerCrowdPenalty = dangerCrowdPenalty,
                             )
                         } else {
                             -arriveMs
@@ -815,7 +828,8 @@ internal class BotSippNavigator {
             val effectiveOriginBlockMask = startBlockedMask or originEdgeBlockedMask
             val effSafeEndU = max(safeEnd, effInvuln)
 
-            for (d in 0 until 4) {
+            for (step in 0 until 4) {
+                val d = dirOrder[step]
                 if (isOriginForBlockMask && (effectiveOriginBlockMask and (1 shl d)) != 0) continue
                 val nr = r + BotHazardModel.DIR_DR[d]
                 val nc = c + BotHazardModel.DIR_DC[d]
@@ -936,6 +950,8 @@ internal class BotSippNavigator {
         localThreatDist: Int,
         prevDirIdx: Int,
         dirInertiaBonus: Int,
+        firstDirPenalty: IntArray?,
+        dangerCrowdPenalty: IntArray?,
     ): Int {
         val timeBucketsApprox = arriveMs / 100
         var score: Int
@@ -945,6 +961,7 @@ internal class BotSippNavigator {
             val sd = safeDist?.get(cell) ?: INF_DIST
             if (sd < INF_DIST) score -= 95 * min(sd, 12)
             if (hazard.hasObstacle[cell]) score -= 220
+            if (dangerCrowdPenalty != null) score -= dangerCrowdPenalty[cell]
         } else {
             val baseStatic = cellStaticScore?.get(cell) ?: 0
             val eDist = distToEnemy?.get(cell) ?: INF_DIST
@@ -982,6 +999,9 @@ internal class BotSippNavigator {
             else if (firstDir == BotHazardModel.oppositeDirIndex(prevDirIdx)) score -= dirInertiaBonus
         }
         if (firstDir < 0) score -= 18
+        if (firstDirPenalty != null) {
+            score -= firstDirPenalty[if (firstDir in 0..3) firstDir else 4]
+        }
         return score
     }
 
@@ -1244,6 +1264,7 @@ internal class BotSippNavigator {
         invulnEndMs: Int,
         startBlockedMask: Int,
         avoidOverwrite: BooleanArray? = null,
+        dirOrderSalt: Int = -1,
     ): Int {
         val cellCount = hazard.cellCount
         val cols = hazard.cols
@@ -1259,6 +1280,7 @@ internal class BotSippNavigator {
 
         val epoch = nextEpoch()
         val stepMs = BotHazardModel.stepTimeMs(speedLevel)
+        val dirOrder = resolveDirOrder(dirOrderSalt)
         seedEntryStates(
             hazard = hazard,
             epoch = epoch,
@@ -1273,6 +1295,7 @@ internal class BotSippNavigator {
             avoidObstacles = avoidObstacles,
             startBlockedMask = startBlockedMask,
             avoidOverwrite = avoidOverwrite,
+            dirOrder = dirOrder,
         )
 
         var head = 0
@@ -1304,7 +1327,8 @@ internal class BotSippNavigator {
             val c = cur % cols
             val isAlignedOrigin = cur == startCell && curFirstDir < 0
 
-            for (dir in 0 until 4) {
+            for (step in 0 until 4) {
+                val dir = dirOrder[step]
                 if (isAlignedOrigin && (startBlockedMask and (1 shl dir)) != 0) continue
                 val nr = r + BotHazardModel.DIR_DR[dir]
                 val nc = c + BotHazardModel.DIR_DC[dir]
@@ -1333,6 +1357,17 @@ internal class BotSippNavigator {
         private const val NEAR_ITEM_MIN_VALUE = 1_200
         private const val NEAR_ITEM_MAX_STEPS = 5
         private const val NEAR_ITEM_VALUE_CAP = 4_500
+
+        private val DEFAULT_DIR_ORDER = intArrayOf(0, 1, 2, 3)
+        private val TEAM_DIR_PERMUTATIONS = arrayOf(
+            intArrayOf(0, 2, 1, 3), // H-first (LEFT, RIGHT), then V (UP, DOWN)
+            intArrayOf(3, 1, 2, 0), // V-first (DOWN, UP), then H (RIGHT, LEFT)
+            intArrayOf(2, 0, 1, 3), // H-first (RIGHT, LEFT), then V (UP, DOWN)
+            intArrayOf(1, 3, 0, 2), // V-first (UP, DOWN), then H (LEFT, RIGHT)
+        )
+
+        private fun resolveDirOrder(dirOrderSalt: Int): IntArray =
+            if (dirOrderSalt < 0) DEFAULT_DIR_ORDER else TEAM_DIR_PERMUTATIONS[dirOrderSalt and 3]
 
         /** 33ms 标准帧下的单步像素上界（宽度恒小于安全轨道带，从数学上杜绝离散步长跨过格心导致的来回震荡）。 */
         fun maxStepPxForSpeed(speedLevel: Int): Int =
