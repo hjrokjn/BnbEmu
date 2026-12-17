@@ -898,8 +898,13 @@ class BattleSimulation(
         val cell = SimConfig.CELL_PX
         val curRow = SimConfig.pixelToGridRow(slot.posY, height)
         val curCol = SimConfig.pixelToGridCol(slot.posX, width)
-        // 必须紧贴且对齐本格，确保角色确实顶在箱子正面上
-        if (slot.posX != curCol * cell || slot.posY != curRow * cell + (cell - 1)) {
+        // 沿推箱轴贴齐箱子正面即可蓄力推箱，正交轴不做额外强制对齐（对齐 CA.exe sub_46876E + sub_54CABA）
+        val alignedOnPushAxis = if (dir.dx != 0) {
+            slot.posX == curCol * cell
+        } else {
+            slot.posY == curRow * cell + (cell - 1)
+        }
+        if (!alignedOnPushAxis) {
             resetPushState(slot)
             return false
         }

@@ -39,8 +39,7 @@ class SimKinematicCursor {
  * - 亚像素余数累积：`(moveRemainderSubPx + speedLevel * dtMs) / 30`；
  * - 砖块/可毁块采用 `40×40` 包围盒碰撞与 `alreadyInCell`（未脱离可毁块前允许继续移动）；
  * - 水泡采用四边内缩 `15px` 的 `10×10` 中心碰撞盒（`SimConfig.BOMB_COLLISION_INSET_PX`）与 `alreadyInBombCell`；
- * - 贴墙/贴水泡缩短步长与单侧通畅时的垂直轴拐角辅助滑移（`tryAlignOrNudge`）；
- * - 顶住可移动箱子前的垂直轴自动滑齐（`tryAlignTowardMovableBox`）。
+ * - 贴墙/贴水泡缩短步长与单侧通畅时的垂直轴拐角辅助滑移（`tryAlignOrNudge`），严格对齐原版 `CA.exe` 死区，不对可移动箱子额外自动滑齐。
  */
 object SimKinematics {
 
@@ -108,23 +107,7 @@ object SimKinematics {
                     isWalkable = isWalkable,
                     isDestructible = isDestructible,
                     hasActiveBomb = hasActiveBomb,
-                ) ?: if (!canPassBox) {
-                    tryAlignTowardMovableBox(
-                        cursor = cursor,
-                        dir = dir,
-                        stepPx = chunk,
-                        width = width,
-                        height = height,
-                        maxPosX = maxPosX,
-                        maxPosY = maxPosY,
-                        isWalkable = isWalkable,
-                        isDestructible = isDestructible,
-                        hasActiveBomb = hasActiveBomb,
-                        canAlignMovableBox = canAlignMovableBox,
-                    )
-                } else {
-                    null
-                }
+                )
                 if (nudgedDir != null) {
                     cursor.actualDir = nudgedDir
                     cursor.moved = true
@@ -242,7 +225,13 @@ object SimKinematics {
 
         // 2) 拐角辅助（对齐 CA.exe sub_46876E + sub_45B5BC + sub_467599 / sub_467741）：
         //    仅当角色沿移动轴已贴齐 40px 格线（sub_45B5BC：横移 curX % 40 == 0，纵移 (curY - 39) % 40 == 0）
-        //    且正交轴跨两格、前方一格通畅另一格受阻时，才向通畅格中心滑齐；
+        //    且正交轴跨两格、前方一格通畅另一格受阻、并满足原版死区阈值时，才向通畅格中心滑齐：
+        //    - 横向（sub_467599，Y 参考点 topY + 30）：
+        //      上方通畅（向上滑）：topY + 30 < r1 * 40 + 14（remY <= 23，死区 24..39 共 16px）
+        //      下方通畅（向下滑）：topY + 30 >= r0 * 40 + 26（remY >= 1，死区 0px）
+        //    - 纵向（sub_467741，X 参考点 curX + 20）：
+        //      左侧通畅（向左滑）：curX + 20 < c1 * 40 + 14（remX <= 33，死区 34..39 共 6px）
+        //      右侧通畅（向右滑）：curX + 20 >= c0 * 40 + 26（remX >= 6，死区 1..5 共 5px）
         //    未完全走出刚放置的水泡（被 15px 内缩盒挡在模 40 余 15/25 处）折返朝水泡中心走时不会触发滑行，
         //    只有完全走出水泡贴齐格线后才会当作普通方块在边角触发滑行。
         if (dir.dx != 0) {
@@ -261,8 +250,8 @@ object SimKinematics {
                             (isWalkable(r1, targetCol) || (canPassBox && isDestructible(r1, targetCol))) &&
                             !hasActiveBomb(r1, targetCol)
                         val targetY = when {
-                            r0Open && !r1Open -> r0 * cell + (cell - 1)
-                            r1Open && !r0Open -> r1 * cell + (cell - 1)
+                            r0Open && !r1Open -> if (topY + 30 < r1 * cell + 14) r0 * cell + (cell - 1) else -1
+                            r1Open && !r0Open -> if (topY + 30 >= r0 * cell + 26) r1 * cell + (cell - 1) else -1
                             else -> -1
                         }
                         if (targetY >= 0) {
@@ -294,8 +283,8 @@ object SimKinematics {
                             (isWalkable(targetRow, c1) || (canPassBox && isDestructible(targetRow, c1))) &&
                             !hasActiveBomb(targetRow, c1)
                         val targetX = when {
-                            c0Open && !c1Open -> c0 * cell
-                            c1Open && !c0Open -> c1 * cell
+                            c0Open && !c1Open -> if (curX + 20 < c1 * cell + 14) c0 * cell else -1
+                            c1Open && !c0Open -> if (curX + 20 >= c0 * cell + 26) c1 * cell else -1
                             else -> -1
                         }
                         if (targetX >= 0) {

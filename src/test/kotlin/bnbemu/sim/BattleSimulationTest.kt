@@ -1365,4 +1365,113 @@ class BattleSimulationTest {
         assertEquals(BotMoveDirection.UP, sim.slots[0].lastMoveDir, "水泡边角滑行时朝向应保持当前行走方向 UP")
         assertEquals(BotMoveDirection.UP.moveActionFor(riding = false), sim.slots[0].action)
     }
+
+    @Test
+    fun `corner sliding deadzones match original CA exe thresholds`() {
+        fun makeSim(wallRow: Int, wallCol: Int): BattleSimulation {
+            val sim = BattleSimulation(
+                width = 7,
+                height = 7,
+                config = SimConfig(enableAutoOutcome = false),
+            )
+            val tiles = openGrid(7, 7)
+            tiles[wallRow * 7 + wallCol] = InitialCellTile(TileKind.WALL)
+            sim.reset(
+                initialTiles = tiles,
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+                ),
+            )
+            return sim
+        }
+
+        // 1) 横向移动（sub_467599）：上方 (2,3) 通畅、下方 (3,3) 为墙 -> 向上滑阈值 remY <= 23（死区 24..39）
+        run {
+            val sim = makeSim(wallRow = 3, wallCol = 3)
+            sim.slots[0].posX = 80
+            sim.slots[0].posY = 80 + 24 + 39 // topY = 104, remY = 24 (死区边界)
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+            assertEquals(143, sim.slots[0].posY, "横向向上滑 remY=24 属于原版死区，不得滑动")
+
+            sim.slots[0].posX = 80
+            sim.slots[0].posY = 80 + 23 + 39 // topY = 103, remY = 23 (临界触发)
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+            assertTrue(sim.slots[0].posY < 142, "横向向上滑 remY=23 应触发向上滑行")
+        }
+
+        // 2) 横向移动（sub_467599）：上方 (2,3) 为墙、下方 (3,3) 通畅 -> 向下滑无死区（remY = 1 即滑）
+        run {
+            val sim = makeSim(wallRow = 2, wallCol = 3)
+            sim.slots[0].posX = 80
+            sim.slots[0].posY = 80 + 1 + 39 // topY = 81, remY = 1
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+            assertTrue(sim.slots[0].posY > 120, "横向向下滑 remY=1 应立即触发向下滑行")
+        }
+
+        // 3) 纵向移动（sub_467741）：左侧 (3,2) 通畅、右侧 (3,3) 为墙 -> 向左滑阈值 remX <= 33（死区 34..39）
+        run {
+            val sim = makeSim(wallRow = 3, wallCol = 3)
+            sim.slots[0].posX = 80 + 34 // remX = 34 (死区边界)
+            sim.slots[0].posY = 119     // topY = 80 贴齐格线
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+            assertEquals(114, sim.slots[0].posX, "纵向向左滑 remX=34 属于原版死区，不得滑动")
+
+            sim.slots[0].posX = 80 + 33 // remX = 33 (临界触发)
+            sim.slots[0].posY = 119
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+            assertTrue(sim.slots[0].posX < 113, "纵向向左滑 remX=33 应触发向左滑行")
+        }
+
+        // 4) 纵向移动（sub_467741）：左侧 (3,2) 为墙、右侧 (3,3) 通畅 -> 向右滑阈值 remX >= 6（死区 1..5）
+        run {
+            val sim = makeSim(wallRow = 3, wallCol = 2)
+            sim.slots[0].posX = 80 + 5 // remX = 5 (死区边界)
+            sim.slots[0].posY = 119
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+            assertEquals(85, sim.slots[0].posX, "纵向向右滑 remX=5 属于原版死区，不得滑动")
+
+            sim.slots[0].posX = 80 + 6 // remX = 6 (临界触发)
+            sim.slots[0].posY = 119
+            sim.setIntent(0, move = BotMoveDirection.DOWN, placeBomb = false)
+            sim.step(30L)
+            assertTrue(sim.slots[0].posX > 86, "纵向向右滑 remX=6 应触发向右滑行")
+        }
+
+        // 5) 前方为可移动箱子、上方为空地，横向偏上落在死区 (remY=35)：
+        //    既不向上滑入空地，也不向下滑齐当前格中心（原版无 tryAlignTowardMovableBox），顶满蓄力后可推箱
+        run {
+            val sim = BattleSimulation(
+                width = 7,
+                height = 7,
+                config = SimConfig(enableAutoOutcome = false, boxPushHoldMs = 180L, boxSlideMs = 300L),
+            )
+            val tiles = openGrid(7, 7)
+            tiles[3 * 7 + 3] = InitialCellTile(TileKind.MOVABLE_BOX, 1)
+            sim.reset(
+                initialTiles = tiles,
+                slotSpecs = listOf(
+                    SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 154), // topY=115, remY=35
+                    SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+                ),
+            )
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+            assertEquals(80, sim.slots[0].posX, "顶住可移动箱子时 X 不应前移")
+            assertEquals(154, sim.slots[0].posY, "横向偏上落入死区顶可移动箱子时，不得向下滑齐当前格中心")
+
+            repeat(5) {
+                sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+                sim.step(30L)
+            }
+            assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 3), "顶满 180ms 后应成功推动可移动箱子")
+            assertEquals(TileKind.MOVABLE_BOX, sim.board.tileKindAt(3, 4))
+        }
+    }
 }
