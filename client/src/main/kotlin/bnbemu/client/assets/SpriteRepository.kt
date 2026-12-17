@@ -64,7 +64,7 @@ interface SpriteRepository : Disposable {
     fun itemShadowFrame(expanded: Boolean): SpriteFrame? = null
     fun bombShadowFrame(bombFrameIndex: Int): SpriteFrame? = null
 
-    /** 返回角色单帧的 `(staticLayer, adjustLayer)` 双层精灵。 */
+    /** 返回角色单帧按原版渲染顺序（`_A` -> `_B` -> `_C`，每槽先 Static 后 Adjust）排列的多层精灵。 */
     fun actorFrames(
         slotId: Int,
         bomberId: Int,
@@ -72,7 +72,7 @@ interface SpriteRepository : Disposable {
         isMoving: Boolean,
         isRiding: Boolean,
         animTimeSec: Float,
-    ): Pair<SpriteFrame?, SpriteFrame?>? = null
+    ): List<SpriteFrame>? = null
 
     /**
      * 返回骑乘坐骑的当前精灵帧（对齐 `ObjectTable.bin` 中 `Ship/` 的 `00..03 Move` 与 `04..07 Stop` 动作）。

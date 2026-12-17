@@ -799,8 +799,9 @@ class BattleRenderer : Disposable {
                         drawSpriteFrame(shipFrame, px, py - jumpLift)
                     }
                     if (layers != null) {
-                        layers.first?.let { drawSpriteFrame(it, px, py - jumpLift + rideJumpY) }
-                        layers.second?.let { drawSpriteFrame(it, px, py - jumpLift + rideJumpY) }
+                        for (frame in layers) {
+                            drawSpriteFrame(frame, px, py - jumpLift + rideJumpY)
+                        }
                     } else {
                         val c = sprites.slotColor(slotId)
                         batch.setColor(c.r, c.g, c.b, actorAlpha)

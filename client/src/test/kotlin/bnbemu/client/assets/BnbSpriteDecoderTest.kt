@@ -341,6 +341,33 @@ class BnbSpriteDecoderTest {
         }
     }
 
+    @Test
+    fun `decodes multi-part A B C layers for Sue and PoshEvie`() {
+        val fxRoot = fxFile("ObjectTable/ObjectTable.bin").parentFile.parentFile
+        for (group in listOf("C08", "C10")) {
+            for (prefix in listOf("Walk", "Ride")) {
+                for (dir in listOf("Left", "Up", "Right", "Down")) {
+                    val existing = NexonBinSpriteRepository.ACTOR_LAYER_PARTS.flatMap { part ->
+                        listOf(
+                            "Character/$group-$prefix${dir}_${part}LayerStatic.bin",
+                            "Character/$group-$prefix${dir}_${part}LayerAdjust.bin",
+                        )
+                    }.filter { File(fxRoot, it).isFile }
+
+                    assertEquals(
+                        4,
+                        existing.size,
+                        "$group-$prefix$dir should include A_Static, B_Static, B_Adjust, C_Static, got $existing",
+                    )
+                    for (rel in existing) {
+                        val sheet = BnbSpriteDecoder.decode(File(fxRoot, rel))
+                        assertTrue(sheet.frames.isNotEmpty(), "Expected frames in $rel")
+                    }
+                }
+            }
+        }
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

@@ -4,6 +4,7 @@ import bnbemu.client.assets.NexonBinSpriteRepository
 import bnbemu.client.assets.TileAnimTable
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.bridge.VisualEffect
+import bnbemu.domain.CharacterType
 import bnbemu.server.bot.BotMoveDirection
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -21,8 +22,10 @@ class LocalPlayDriverTest {
         assertEquals(0, driver.currentTick)
         assertEquals(42, driver.activeSeed)
         assertTrue(driver.sim.slots[0].hasSeat && driver.sim.slots[0].isAlive)
+        assertEquals(CharacterType.Sue.value, driver.sim.slots[0].bomberId)
         for (slotId in 1..3) {
             assertTrue(driver.sim.slots[slotId].hasSeat && driver.sim.slots[slotId].isAlive)
+            assertEquals(CharacterType.PoshEvie.value, driver.sim.slots[slotId].bomberId)
         }
     }
 
@@ -189,9 +192,15 @@ class LocalPlayDriverTest {
 
     @Test
     fun `holding place bomb continuously places bombs and fires again once capacity recovers`() {
-        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 7)
+        val driver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 7,
+            playerBomberId = CharacterType.Dao.value,
+        )
         val p0 = driver.sim.slots[0]
-        assertEquals(1, p0.stats.bombCapacity, "default starting capacity should be 1")
+        assertEquals(1, p0.stats.bombCapacity, "Dao starting capacity should be 1")
 
         val startRow = p0.gridRow
         val startCol = p0.gridCol

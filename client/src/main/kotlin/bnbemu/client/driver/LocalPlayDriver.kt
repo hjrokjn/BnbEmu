@@ -3,6 +3,7 @@ package bnbemu.client.driver
 import bnbemu.data.ActiveItemKind
 import bnbemu.data.MapCatalog
 import bnbemu.data.MapTemplate
+import bnbemu.domain.CharacterType
 import bnbemu.server.bot.BotBrain
 import bnbemu.server.bot.BotBrainRegistry
 import bnbemu.server.bot.BotMoveDirection
@@ -26,6 +27,8 @@ class LocalPlayDriver(
     private val fixedSeed: Int? = null,
     matchTimeoutMs: Long = DEFAULT_MATCH_TIMEOUT_MS,
     dtMs: Long = SimConfig.CLIENT_TICK_MS,
+    val playerBomberId: Int = DEFAULT_PLAYER_BOMBER_ID,
+    val botBomberId: Int = DEFAULT_BOT_BOMBER_ID,
 ) : BattleDriver {
 
     val botCount: Int = botCount.coerceIn(1, 7)
@@ -107,9 +110,9 @@ class LocalPlayDriver(
             BotBrainRegistry.create(botBrainId).also { it.reset() }
         }
         val slotSpecs = ArrayList<SimSlotSpec>(botCount + 1)
-        slotSpecs += SimSlotSpec(slotId = 0, teamId = 0, isSimulated = true)
+        slotSpecs += SimSlotSpec(slotId = 0, teamId = 0, bomberId = playerBomberId, isSimulated = true)
         for (i in 1..botCount) {
-            slotSpecs += SimSlotSpec(slotId = i, teamId = 1, isSimulated = true)
+            slotSpecs += SimSlotSpec(slotId = i, teamId = 1, bomberId = botBomberId, isSimulated = true)
         }
         sim.resetFromMapTemplate(
             template = mapTemplate,
@@ -180,6 +183,8 @@ class LocalPlayDriver(
         const val DEFAULT_BOT_COUNT: Int = 3
         const val DEFAULT_BOT_BRAIN_ID: String = TacticalBotBrain.BRAIN_ID
         const val DEFAULT_MATCH_TIMEOUT_MS: Long = 180_000L
+        val DEFAULT_PLAYER_BOMBER_ID: Int = CharacterType.Sue.value
+        val DEFAULT_BOT_BOMBER_ID: Int = CharacterType.PoshEvie.value
 
         private fun nextRandomSeed(): Int = Random.nextInt(1, 1_000_000_000)
 

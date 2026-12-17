@@ -197,7 +197,7 @@ class NexonBinSpriteRepository(
         isMoving: Boolean,
         isRiding: Boolean,
         animTimeSec: Float,
-    ): Pair<SpriteFrame?, SpriteFrame?>? {
+    ): List<SpriteFrame>? {
         val charGroup = resolveCharacterGroup(bomberId)
         val dirSuffix = when (dir) {
             BotMoveDirection.LEFT -> "Left"
@@ -206,29 +206,32 @@ class NexonBinSpriteRepository(
             BotMoveDirection.DOWN, BotMoveDirection.NONE -> "Down"
         }
         val prefix = if (isRiding) "Ride" else "Walk"
-        val staticRel = "Character/$charGroup-$prefix${dirSuffix}_ALayerStatic.bin"
-        val adjustRel = "Character/$charGroup-$prefix${dirSuffix}_ALayerAdjust.bin"
-
-        val staticAnim = loadAnim(staticRel)
         val tint = slotColor(slotId)
-        val adjustAnim = loadAnim(adjustRel, tintColor = tint, cacheSuffix = "#slot$slotId")
-        if (staticAnim == null && adjustAnim == null) return null
 
-        val staticFrame = staticAnim?.let {
-            when {
-                !isMoving -> it.frames.firstOrNull()
-                isRiding -> selectRideFrame(it, animTimeSec)
-                else -> selectFrame(it, animTimeSec, fps = 10f)
-            }
+        // 对齐 CA.exe sub_458425：基础角色仅含 _A，进阶/换装角色拆分为 _A/_B/_C 三槽并按顺序叠加
+        val frames = ArrayList<SpriteFrame>(6)
+        for (part in ACTOR_LAYER_PARTS) {
+            val staticAnim = loadAnim("Character/$charGroup-$prefix${dirSuffix}_${part}LayerStatic.bin")
+            val adjustAnim = loadAnim(
+                "Character/$charGroup-$prefix${dirSuffix}_${part}LayerAdjust.bin",
+                tintColor = tint,
+                cacheSuffix = "#slot$slotId",
+            )
+            staticAnim?.let { selectActorMoveFrame(it, isMoving, isRiding, animTimeSec) }?.let { frames += it }
+            adjustAnim?.let { selectActorMoveFrame(it, isMoving, isRiding, animTimeSec) }?.let { frames += it }
         }
-        val adjustFrame = adjustAnim?.let {
-            when {
-                !isMoving -> it.frames.firstOrNull()
-                isRiding -> selectRideFrame(it, animTimeSec)
-                else -> selectFrame(it, animTimeSec, fps = 10f)
-            }
-        }
-        return staticFrame to adjustFrame
+        return frames.ifEmpty { null }
+    }
+
+    private fun selectActorMoveFrame(
+        anim: LoadedAnim,
+        isMoving: Boolean,
+        isRiding: Boolean,
+        animTimeSec: Float,
+    ): SpriteFrame? = when {
+        !isMoving -> anim.frames.firstOrNull()
+        isRiding -> selectRideFrame(anim, animTimeSec)
+        else -> selectFrame(anim, animTimeSec, fps = 10f)
     }
 
     override fun shipFrame(
@@ -464,6 +467,7 @@ class NexonBinSpriteRepository(
         const val BUBBLE_LOCK_WRAP_MS: Float = BUBBLE_LOCK_WRAP_TICKS * TICK_MS
         const val BUBBLE_POP_TICKS: Int = 12
         const val BUBBLE_POP_MS: Float = BUBBLE_POP_TICKS * TICK_MS
+        val ACTOR_LAYER_PARTS: Array<String> = arrayOf("A", "B", "C")
 
         /**
          * 原版 `ObjectTable.bin` 中角色骑乘移动动作（`04..07 Ride Left/Up/Right/Down`，24 tick = 720ms），
