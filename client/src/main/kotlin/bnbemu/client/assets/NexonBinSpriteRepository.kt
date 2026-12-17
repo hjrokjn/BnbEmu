@@ -1,6 +1,7 @@
 package bnbemu.client.assets
 
 import bnbemu.data.BattleAttrCatalog
+import bnbemu.data.BattleItemCategory
 import bnbemu.data.ObjectTableCatalog
 import bnbemu.server.bot.BotMoveDirection
 import com.badlogic.gdx.graphics.Color
@@ -84,13 +85,24 @@ class NexonBinSpriteRepository(
     }
 
     override fun itemFrame(itemType: Int, animTimeSec: Float): SpriteFrame? {
+        val rel = resolveItemRelativePath(itemType) ?: return null
+        val anim = loadAnim(rel) ?: return null
+        return selectFrame(anim, animTimeSec, fps = 8f)
+    }
+
+    override fun itemOutlineFrame(itemType: Int, animTimeSec: Float): SpriteFrame? {
+        if (BattleAttrCatalog.itemCategory(itemType) == BattleItemCategory.LUCCI) return null
+        val rel = resolveItemRelativePath(itemType) ?: return null
+        val anim = loadOutlineAnim(rel) ?: return null
+        return selectFrame(anim, animTimeSec, fps = 8f)
+    }
+
+    private fun resolveItemRelativePath(itemType: Int): String? {
         if (itemType < 0) return null
         val spec = BattleAttrCatalog.itemSpec(itemType) ?: return null
         val res = spec.resource.trim()
         if (res.isEmpty()) return null
-        val rel = if (res.contains('/')) "$res.bin" else "Item/$res.bin"
-        val anim = loadAnim(rel) ?: return null
-        return selectFrame(anim, animTimeSec, fps = 8f)
+        return if (res.contains('/')) "$res.bin" else "Item/$res.bin"
     }
 
     override fun bombFrame(animTimeSec: Float): SpriteFrame? {
@@ -356,6 +368,56 @@ class NexonBinSpriteRepository(
                     width = f.srcW,
                     height = f.srcH,
                     shadowIndex = f.shadowIndex,
+                )
+            }
+            if (frames.none { it != null }) {
+                textures.forEach { it.dispose() }
+                null
+            } else {
+                LoadedAnim(frames = frames, textures = textures)
+            }
+        }.getOrNull()
+
+        animCache[key] = loaded
+        return loaded
+    }
+
+    private fun loadOutlineAnim(relativePath: String): LoadedAnim? {
+        val key = "$relativePath#outline"
+        if (animCache.containsKey(key)) return animCache[key]
+
+        val file = File(fxRoot, relativePath)
+        if (!file.isFile) {
+            animCache[key] = null
+            return null
+        }
+
+        val loaded = runCatching {
+            val sheet = BnbSpriteDecoder.decode(file)
+            val textures = ArrayList<Texture>()
+            val frames = sheet.frames.map { f ->
+                val surf = sheet.surfaces.getOrNull(f.surfaceIndex) ?: return@map null
+                if (f.srcW <= 0 || f.srcH <= 0) return@map null
+                val outW = f.srcW + 2
+                val outH = f.srcH + 2
+                val outlineRgba = BnbSpriteDecoder.buildFrameOutlineRgba(surf, f)
+                val pixmap = Pixmap(outW, outH, Pixmap.Format.RGBA8888)
+                pixmap.pixels.put(outlineRgba)
+                pixmap.pixels.rewind()
+                val tex = Texture(pixmap)
+                tex.setFilter(Texture.TextureFilter.Nearest, Texture.TextureFilter.Nearest)
+                pixmap.dispose()
+                textures += tex
+
+                val region = TextureRegion(tex, 0, 0, outW, outH)
+                region.flip(false, true)
+                SpriteFrame(
+                    region = region,
+                    pivotX = f.pivotX + 1,
+                    pivotY = f.pivotY + 1,
+                    width = outW,
+                    height = outH,
+                    shadowIndex = -1,
                 )
             }
             if (frames.none { it != null }) {

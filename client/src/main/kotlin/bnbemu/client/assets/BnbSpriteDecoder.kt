@@ -253,6 +253,49 @@ object BnbSpriteDecoder {
         return out
     }
 
+    /**
+     * 为单个帧生成 1px 外部轮廓纯白遮罩（尺寸 `(srcW + 2) × (srcH + 2)` RGBA8888），
+     * 供渲染层通过 `batch.setColor(...)` 着色绘制场上道具的脉冲描边。
+     * 仅对四邻域中存在不透明像素的透明像素置纯白，保证像素风边缘锐利且不与同图集相邻帧串色。
+     */
+    fun buildFrameOutlineRgba(surf: DecodedSurface, frame: DecodedFrame): ByteArray {
+        val w = frame.srcW
+        val h = frame.srcH
+        val outW = w + 2
+        val outH = h + 2
+        val out = ByteArray(outW * outH * 4)
+        if (w <= 0 || h <= 0) return out
+
+        val src = surf.rgba8888
+        val surfW = surf.width
+        val surfH = surf.height
+
+        fun isOpaque(lx: Int, ly: Int): Boolean {
+            if (lx < 0 || lx >= w || ly < 0 || ly >= h) return false
+            val sx = frame.srcX + lx
+            val sy = frame.srcY + ly
+            if (sx < 0 || sx >= surfW || sy < 0 || sy >= surfH) return false
+            return (src[(sy * surfW + sx) * 4 + 3].toInt() and 0xFF) != 0
+        }
+
+        for (oy in 0 until outH) {
+            val ly = oy - 1
+            val rowBase = oy * outW * 4
+            for (ox in 0 until outW) {
+                val lx = ox - 1
+                if (isOpaque(lx, ly)) continue
+                if (isOpaque(lx - 1, ly) || isOpaque(lx + 1, ly) || isOpaque(lx, ly - 1) || isOpaque(lx, ly + 1)) {
+                    val dst = rowBase + ox * 4
+                    out[dst] = 0xFF.toByte()
+                    out[dst + 1] = 0xFF.toByte()
+                    out[dst + 2] = 0xFF.toByte()
+                    out[dst + 3] = 0xFF.toByte()
+                }
+            }
+        }
+        return out
+    }
+
     private fun readIntLE(data: ByteArray, offset: Int): Int =
         (data[offset].toInt() and 0xFF) or
             ((data[offset + 1].toInt() and 0xFF) shl 8) or

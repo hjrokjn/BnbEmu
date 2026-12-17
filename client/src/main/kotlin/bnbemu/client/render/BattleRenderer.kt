@@ -641,7 +641,11 @@ class BattleRenderer : Disposable {
             }
         }
 
-        // 地面道具（爆出前 5 tick 从极小缩放到正常大小，之后按原版 60 tick ±3px 周期浮动）
+        // 地面道具（爆出前 5 tick 从极小缩放到正常大小，之后按原版 60 tick ±3px 周期浮动，外缘带 1px 白/淡红 3:1 瞬切描边）
+        val itemOutlinePhase = ((animTimeSec % ITEM_OUTLINE_PERIOD_SEC) + ITEM_OUTLINE_PERIOD_SEC) % ITEM_OUTLINE_PERIOD_SEC
+        val itemOutlineIsPink = itemOutlinePhase >= ITEM_OUTLINE_PERIOD_SEC * ITEM_OUTLINE_WHITE_RATIO
+        val itemOutlineG = if (itemOutlineIsPink) ITEM_OUTLINE_PINK_G else 1f
+        val itemOutlineB = if (itemOutlineIsPink) ITEM_OUTLINE_PINK_B else 1f
         for (i in 0 until board.activeItemCount) {
             val cell = board.activeItemCellAt(i)
             val r = board.rowOf(cell)
@@ -652,9 +656,9 @@ class BattleRenderer : Disposable {
             val popT = bridge.findItemPopProgress(r, c)
             val bob = if (popT != null) 0f else itemBobOffsetPx(animTimeSec, cell)
             val frame = sprites.itemFrame(itemType, animTimeSec)
+            val outlineFrame = if (frame != null) sprites.itemOutlineFrame(itemType, animTimeSec) else null
             sortQueue += SortItem(sortRow = r, layer = 1, sortY = anchorY, tieBreaker = c) {
                 if (frame != null) {
-                    batch.setColor(Color.WHITE)
                     if (popT != null) {
                         val scale = 0.08f + 0.92f * popT
                         val drawX = anchorX - frame.pivotX
@@ -665,8 +669,20 @@ class BattleRenderer : Disposable {
                         val centerY = startCenterY + (targetCenterY - startCenterY) * popT
                         val w = frame.width * scale
                         val h = frame.height * scale
+                        if (outlineFrame != null) {
+                            val ow = outlineFrame.width * scale
+                            val oh = outlineFrame.height * scale
+                            batch.setColor(1f, itemOutlineG, itemOutlineB, 1f)
+                            batch.draw(outlineFrame.region, centerX - ow * 0.5f, centerY - oh * 0.5f, ow, oh)
+                        }
+                        batch.setColor(Color.WHITE)
                         batch.draw(frame.region, centerX - w * 0.5f, centerY - h * 0.5f, w, h)
                     } else {
+                        if (outlineFrame != null) {
+                            batch.setColor(1f, itemOutlineG, itemOutlineB, 1f)
+                            drawSpriteFrame(outlineFrame, anchorX, anchorY + bob)
+                        }
+                        batch.setColor(Color.WHITE)
                         drawSpriteFrame(frame, anchorX, anchorY + bob)
                     }
                 } else {
@@ -1384,6 +1400,11 @@ class BattleRenderer : Disposable {
         // 对齐 CA.exe sub_460990 (m_nShipRideCount = 15 tick) 与 sub_460A4A (m_nShipRideCount = -50 tick)
         private const val MOUNT_ANIM_TICKS = 15f
         private const val DISMOUNT_ANIM_TICKS = 50f
+        // 场上道具 1px 描边参数 无渐变瞬间切换
+        private const val ITEM_OUTLINE_PERIOD_SEC = 0.25f
+        private const val ITEM_OUTLINE_WHITE_RATIO = 0.65f
+        private const val ITEM_OUTLINE_PINK_G = 0.56f
+        private const val ITEM_OUTLINE_PINK_B = 0.60f
 
         /**
          * 还原原版 `CGOBomber::m_nShipRideCount`（`a1 + 1916`）：

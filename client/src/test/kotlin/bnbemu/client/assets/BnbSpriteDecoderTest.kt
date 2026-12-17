@@ -305,6 +305,42 @@ class BnbSpriteDecoderTest {
         assertFalse(BattleRenderer.isShipVisibleForRideCount(-9f))
     }
 
+    @Test
+    fun `builds crisp 1px exterior white outline mask for item sprites without overlapping interior`() {
+        for (rel in listOf("Item/Bomb.bin", "Item/Roller.bin", "Item/Fire.bin")) {
+            val sheet = BnbSpriteDecoder.decode(fxFile(rel))
+            val frame = sheet.frames[0]
+            val surf = sheet.surfaces[frame.surfaceIndex]!!
+            val outline = BnbSpriteDecoder.buildFrameOutlineRgba(surf, frame)
+            val outW = frame.srcW + 2
+            val outH = frame.srcH + 2
+            assertEquals(outW * outH * 4, outline.size)
+
+            var outlinePixels = 0
+            for (oy in 0 until outH) {
+                for (ox in 0 until outW) {
+                    val idx = (oy * outW + ox) * 4
+                    val a = outline[idx + 3].toInt() and 0xFF
+                    if (a == 0) continue
+                    outlinePixels++
+                    // 所有描边像素均为纯白不透明，方便渲染时通过 batch.setColor 做淡红↔白色脉冲着色
+                    assertEquals(255, outline[idx].toInt() and 0xFF)
+                    assertEquals(255, outline[idx + 1].toInt() and 0xFF)
+                    assertEquals(255, outline[idx + 2].toInt() and 0xFF)
+                    assertEquals(255, a)
+                    // 描边严格落在原图不透明区域外部（不与内部重叠）
+                    val lx = ox - 1
+                    val ly = oy - 1
+                    if (lx in 0 until frame.srcW && ly in 0 until frame.srcH) {
+                        val srcAlpha = surf.rgba8888[((frame.srcY + ly) * surf.width + (frame.srcX + lx)) * 4 + 3].toInt() and 0xFF
+                        assertEquals(0, srcAlpha, "Outline overlapped opaque pixel in $rel at ($lx,$ly)")
+                    }
+                }
+            }
+            assertTrue(outlinePixels >= 80, "Expected >= 80 1px outline pixels for $rel, got $outlinePixels")
+        }
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

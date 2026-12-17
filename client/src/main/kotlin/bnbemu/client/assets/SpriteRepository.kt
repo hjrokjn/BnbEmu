@@ -36,6 +36,8 @@ interface SpriteRepository : Disposable {
     fun boxBreakDurationMs(blockTileId: Int): Float = 0f
     fun boxBreakFrame(blockTileId: Int, elapsedMs: Float): SpriteFrame? = null
     fun itemFrame(itemType: Int, animTimeSec: Float): SpriteFrame? = null
+    /** 场上道具 1px 外部轮廓纯白遮罩帧（与 [itemFrame] 逐帧同相，尺寸宽/高各 +2px、pivot 各 +1px）。 */
+    fun itemOutlineFrame(itemType: Int, animTimeSec: Float): SpriteFrame? = null
     fun bombFrame(animTimeSec: Float): SpriteFrame? = null
     fun bombFrameAt(frameIndex: Int): SpriteFrame? = null
     fun bubbleFrame(animTimeSec: Float): SpriteFrame? = null
