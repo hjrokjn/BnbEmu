@@ -17,6 +17,8 @@ data class SpriteFrame(
     val pivotY: Int,
     val width: Int,
     val height: Int,
+    /** 原版 `Shadow/Shadow.bin` 阴影帧索引（`-1` 表示该帧无阴影）。 */
+    val shadowIndex: Int = -1,
 )
 
 /**
@@ -54,6 +56,7 @@ interface SpriteRepository : Disposable {
     fun flameFrame(progress01: Float): SpriteFrame? = null
     fun flameActionFrame(actionId: Int, frameIndex: Int): SpriteFrame? = null
     fun flameActionLength(actionId: Int): Int = 0
+    fun shadowFrame(index: Int): SpriteFrame? = null
     fun actorShadowFrame(): SpriteFrame? = null
     fun blockShadowFrame(): SpriteFrame? = null
     fun itemShadowFrame(expanded: Boolean): SpriteFrame? = null

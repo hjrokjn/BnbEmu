@@ -215,17 +215,37 @@ class BattleRenderer : Disposable {
         if (useSprites && blockShadow != null) {
             batch.begin()
             batch.setColor(Color.WHITE)
+            // 对齐原版 CA.exe (sub_477A51 / sub_47AD40 -> sub_67BAAD)：
+            // 按每个方块 .bin 帧头自带的 shadowIndex 查 Shadow/Shadow.bin 对应帧（-1 表示无阴影），
+            // 多格静态建筑仅在左下锚点格绘制一次，避免给圆弧柱体/无阴影建筑误套方形 Frame 2 阴影。
             for (r in 0 until sim.height) {
                 for (c in 0 until sim.width) {
                     val kind = board.tileKindAt(r, c)
-                    if (kind == TileKind.EMPTY || kind == TileKind.BARBED_WIRE) continue
+                    if (kind == TileKind.EMPTY) continue
+                    val initTile = tpl.initialTileAt(r, c)
+                    if (kind == TileKind.WALL && !initTile.isBlockAnchor) continue
+                    val blockId = board.blockTileIdAt(r, c)
+                    val blockFrame = sprites.blockFrame(blockId, animTimeSec)
+                    val shadow = when {
+                        blockFrame != null -> sprites.shadowFrame(blockFrame.shadowIndex)
+                        kind == TileKind.BARBED_WIRE -> null
+                        else -> blockShadow
+                    } ?: continue
                     val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
                     val ox = slideOffset?.first ?: 0f
                     val oy = slideOffset?.second ?: 0f
                     val anchorX = boardX + c * cellPx + ox
                     val anchorY = boardY + r * cellPx + (cellPx - 1f) + oy
-                    drawSpriteFrame(blockShadow, anchorX, anchorY)
+                    drawSpriteFrame(shadow, anchorX, anchorY)
                 }
+            }
+            for (fx in bridge.effects) {
+                if (fx !is VisualEffect.BoxBreak) continue
+                val breakFrame = sprites.boxBreakFrame(fx.blockTileId, fx.elapsedMs) ?: continue
+                val shadow = sprites.shadowFrame(breakFrame.shadowIndex) ?: continue
+                val anchorX = boardX + fx.col * cellPx
+                val anchorY = boardY + fx.row * cellPx + (cellPx - 1f)
+                drawSpriteFrame(shadow, anchorX, anchorY)
             }
             batch.end()
         }

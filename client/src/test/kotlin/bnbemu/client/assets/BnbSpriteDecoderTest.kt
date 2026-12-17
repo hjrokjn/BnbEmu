@@ -19,23 +19,24 @@ class BnbSpriteDecoderTest {
     @Test
     fun `decodes Patrit14 ground and block tiles cleanly`() {
         val tiles = listOf(
-            "Tile04/TileA00.bin" to (40 to 40),
-            "Tile04/TileA01.bin" to (40 to 40),
-            "Tile04/TileC00.bin" to (40 to 40),
-            "Tile04/TileC01.bin" to (40 to 40),
-            "Tile04/Box00.bin" to (40 to 45),
-            "Tile04/Box01.bin" to (40 to 45),
-            "Tile04/Box02.bin" to (40 to 45),
-            "Tile04/Box03.bin" to (40 to 45),
-            "Tile04/MastTileA.bin" to (139 to 162),
-            "Tile04/Rope.bin" to (36 to 58),
+            Triple("Tile04/TileA00.bin", 40 to 40, -1),
+            Triple("Tile04/TileA01.bin", 40 to 40, -1),
+            Triple("Tile04/TileC00.bin", 40 to 40, -1),
+            Triple("Tile04/TileC01.bin", 40 to 40, -1),
+            Triple("Tile04/Box00.bin", 40 to 45, 2),
+            Triple("Tile04/Box01.bin", 40 to 45, 2),
+            Triple("Tile04/Box02.bin", 40 to 45, 2),
+            Triple("Tile04/Box03.bin", 40 to 45, 2),
+            Triple("Tile04/MastTileA.bin", 139 to 162, -1),
+            Triple("Tile04/Rope.bin", 36 to 58, 1),
         )
-        for ((rel, expectedSize) in tiles) {
+        for ((rel, expectedSize, expectedShadowIdx) in tiles) {
             val sheet = BnbSpriteDecoder.decode(fxFile(rel))
             assertTrue(sheet.frames.isNotEmpty(), "No frames in $rel")
             val f0 = sheet.frames[0]
             assertEquals(expectedSize.first, f0.srcW, "Width mismatch for $rel")
             assertEquals(expectedSize.second, f0.srcH, "Height mismatch for $rel")
+            assertEquals(expectedShadowIdx, f0.shadowIndex, "Shadow index mismatch for $rel")
             val surf = sheet.surfaces[f0.surfaceIndex]
             assertNotNull(surf, "Surface missing for $rel")
             val opaquePixels = countOpaquePixels(surf!!.rgba8888)

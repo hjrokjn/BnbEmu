@@ -156,9 +156,12 @@ class NexonBinSpriteRepository(
         return anim.frames.getOrNull(fid)
     }
 
-    override fun actorShadowFrame(): SpriteFrame? = shadowAnim?.frames?.getOrNull(0)
+    override fun shadowFrame(index: Int): SpriteFrame? =
+        if (index < 0) null else shadowAnim?.frames?.getOrNull(index)
 
-    override fun blockShadowFrame(): SpriteFrame? = shadowAnim?.frames?.getOrNull(2)
+    override fun actorShadowFrame(): SpriteFrame? = shadowFrame(0)
+
+    override fun blockShadowFrame(): SpriteFrame? = shadowFrame(2)
 
     override fun itemShadowFrame(expanded: Boolean): SpriteFrame? =
         shadowAnim?.frames?.getOrNull(if (expanded) 8 else 7)
@@ -325,6 +328,7 @@ class NexonBinSpriteRepository(
                     pivotY = f.pivotY,
                     width = f.srcW,
                     height = f.srcH,
+                    shadowIndex = f.shadowIndex,
                 )
             }
             if (frames.none { it != null }) {

@@ -5,7 +5,8 @@ import java.io.File
 data class DecodedFrame(
     val pivotX: Int,
     val pivotY: Int,
-    val delay: Int,
+    /** 原版 `Shadow/Shadow.bin` 阴影帧索引（`-1` 表示无阴影，对应 CA.exe `CDataI16` 虚表 `+52`）。 */
+    val shadowIndex: Int,
     val surfaceIndex: Int,
     val srcX: Int,
     val srcY: Int,
@@ -33,7 +34,7 @@ data class DecodedSpriteSheet(
  * 文件结构：
  * - Header (16B): `frameCount, version(=2), surfaceCount, reserved`
  * - SurfaceSizeTable (`surfaceCount * 8B`): 每张图集 `(height: i32, width: i32)`
- * - FrameTable (`frameCount * 48B`): 每帧 12 × i32（锚点、时长、图集索引、裁剪矩形、画布尺寸）
+ * - FrameTable (`frameCount * 48B`): 每帧 12 × i32（锚点、阴影帧索引、图集索引、裁剪矩形、画布尺寸）
  * - SurfaceData (`surfaceCount` 段): `dataLen: i32` + RLE 压缩像素流（24-bit BGR 或 16-bit RGB565）
  */
 object BnbSpriteDecoder {
@@ -62,7 +63,7 @@ object BnbSpriteDecoder {
         repeat(frameCount) {
             val pivotX = readIntLE(data, off)
             val pivotY = readIntLE(data, off + 4)
-            val delay = readIntLE(data, off + 8)
+            val shadowIndex = readIntLE(data, off + 8)
             val surfIdx = readIntLE(data, off + 12)
             val left = readIntLE(data, off + 16)
             val top = readIntLE(data, off + 20)
@@ -74,7 +75,7 @@ object BnbSpriteDecoder {
             frames += DecodedFrame(
                 pivotX = pivotX,
                 pivotY = pivotY,
-                delay = delay,
+                shadowIndex = shadowIndex,
                 surfaceIndex = surfIdx,
                 srcX = left,
                 srcY = top,
