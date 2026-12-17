@@ -15,7 +15,7 @@ import kotlin.random.Random
 
 /**
  * 本地可玩对局驱动器（单机版，不依赖网络协议）：
- * - 槽位 0 由本地玩家通过实时键盘输入控制（支持方向持续输入 + 放泡/使用道具边沿锁存）；
+ * - 槽位 0 由本地玩家通过实时键盘输入控制（支持方向与放泡持续按住 + 放泡/使用道具边沿锁存）；
  * - 槽位 1..[botCount] 由服务端同源 [BotBrain] 驱动；
  * - 直接推进 [BattleSimulation]，保证碰撞、炸弹、道具、受困与胜负规则与服务端完全一致。
  */
@@ -71,6 +71,7 @@ class LocalPlayDriver(
 
     private var bots: List<BotBrain> = emptyList()
     private var heldMoveDir: BotMoveDirection = BotMoveDirection.NONE
+    private var heldPlaceBomb: Boolean = false
     private var pendingPlaceBomb: Boolean = false
     private var pendingUseActiveItem: Boolean = false
     private var pendingActiveItemDir: BotMoveDirection = BotMoveDirection.NONE
@@ -82,6 +83,11 @@ class LocalPlayDriver(
     /** 更新本地玩家当前按住的移动方向（由屏幕层每帧同步）。 */
     fun setMoveDirection(dir: BotMoveDirection) {
         heldMoveDir = dir
+    }
+
+    /** 更新本地玩家当前是否按住放水泡键（按住期间每 tick 尝试放泡，容量恢复时自动放出）。 */
+    fun setPlaceBombHeld(held: Boolean) {
+        heldPlaceBomb = held
     }
 
     /** 锁存一次放水泡请求，保证在 30ms tick 间隔内快速点按不会漏触发。 */
@@ -115,6 +121,7 @@ class LocalPlayDriver(
         )
         currentTick = 0
         heldMoveDir = BotMoveDirection.NONE
+        heldPlaceBomb = false
         pendingPlaceBomb = false
         pendingUseActiveItem = false
         pendingActiveItemDir = BotMoveDirection.NONE
@@ -126,7 +133,7 @@ class LocalPlayDriver(
         if (sim.isFinished) return false
 
         val move = heldMoveDir
-        val placeBomb = pendingPlaceBomb
+        val placeBomb = pendingPlaceBomb || heldPlaceBomb
         val useItem = pendingUseActiveItem
         val itemDir = if (pendingActiveItemDir != BotMoveDirection.NONE) pendingActiveItemDir else move
         pendingPlaceBomb = false

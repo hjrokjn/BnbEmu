@@ -186,4 +186,50 @@ class LocalPlayDriverTest {
         assertEquals(stopY, p0.posY)
         assertEquals(BotMoveDirection.LOCKED_IN_STOP, p0.action)
     }
+
+    @Test
+    fun `holding place bomb continuously places bombs and fires again once capacity recovers`() {
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 7)
+        val p0 = driver.sim.slots[0]
+        assertEquals(1, p0.stats.bombCapacity, "default starting capacity should be 1")
+
+        val startRow = p0.gridRow
+        val startCol = p0.gridCol
+
+        driver.setPlaceBombHeld(true)
+        driver.stepOneTick()
+        assertEquals(1, driver.sim.activeBombCountForSlot(0), "holding bomb should place immediately")
+
+        // 先移动到另一格，避免原地被第一颗泡炸死
+        driver.setMoveDirection(BotMoveDirection.DOWN)
+        repeat(8) { driver.stepOneTick() }
+        driver.setMoveDirection(BotMoveDirection.RIGHT)
+        repeat(8) { driver.stepOneTick() }
+        driver.setMoveDirection(BotMoveDirection.NONE)
+        assertEquals(1, driver.sim.activeBombCountForSlot(0), "capacity full must still cap active bombs at 1")
+
+        // 继续按住放泡键等待首泡爆炸、容量恢复
+        var placedSecondBomb = false
+        repeat(120) {
+            driver.stepOneTick()
+            if (driver.sim.activeBombCountForSlot(0) == 1) {
+                val activeBomb = (0 until driver.sim.height).any { r ->
+                    (0 until driver.sim.width).any { c ->
+                        (r != startRow || c != startCol) && driver.sim.hasActiveBombAt(r, c)
+                    }
+                }
+                if (activeBomb) {
+                    placedSecondBomb = true
+                    return@repeat
+                }
+            }
+        }
+        assertTrue(placedSecondBomb, "holding bomb key should automatically place a new bomb once capacity recovers")
+
+        // 松开后不应在 reset 后继续放泡
+        driver.setPlaceBombHeld(false)
+        driver.reset()
+        driver.stepOneTick()
+        assertEquals(0, driver.sim.activeBombCountForSlot(0), "reset/release must clear held bomb state")
+    }
 }

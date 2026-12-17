@@ -180,6 +180,7 @@ class BattleScreen(
         }
         if (paused) {
             localDriver.setMoveDirection(BotMoveDirection.NONE)
+            localDriver.setPlaceBombHeld(false)
             return
         }
 
@@ -191,6 +192,10 @@ class BattleScreen(
         val activeDir = heldDirections.lastOrNull() ?: BotMoveDirection.NONE
         localDriver.setMoveDirection(activeDir)
 
+        val placeBombHeld = Gdx.input.isKeyPressed(Input.Keys.SPACE) ||
+            Gdx.input.isKeyPressed(Input.Keys.Z) ||
+            Gdx.input.isKeyPressed(Input.Keys.J)
+        localDriver.setPlaceBombHeld(placeBombHeld)
         if (Gdx.input.isKeyJustPressed(Input.Keys.SPACE) ||
             Gdx.input.isKeyJustPressed(Input.Keys.Z) ||
             Gdx.input.isKeyJustPressed(Input.Keys.J)
