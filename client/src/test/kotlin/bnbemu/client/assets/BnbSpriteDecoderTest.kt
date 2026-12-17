@@ -1,6 +1,10 @@
 package bnbemu.client.assets
 
+import bnbemu.client.render.BattleRenderer
+import bnbemu.data.BattleAttrCatalog
+import bnbemu.server.bot.BotMoveDirection
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -219,6 +223,86 @@ class BnbSpriteDecoderTest {
         assertEquals(13, act.frameIdAtElapsedMs(34 * 30f, loop = false))
         // 播完后返回 -1
         assertEquals(-1, act.frameIdAtElapsedMs(NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS, loop = false))
+    }
+
+    @Test
+    fun `parses all Ship actions from ObjectTable and decodes mount sprites with shadowIndex`() {
+        val fxRoot = fxFile("ObjectTable/ObjectTable.bin").parentFile.parentFile
+        val shipTable = ShipAnimTable.load(fxRoot)
+        assertNotNull(shipTable, "Expected ObjectTable/ObjectTable.bin ShipAnimTable to load")
+        assertTrue(shipTable!!.shipCount >= 12, "Expected >= 12 Ship entries, got ${shipTable.shipCount}")
+
+        val dirs = listOf(
+            BotMoveDirection.LEFT,
+            BotMoveDirection.UP,
+            BotMoveDirection.RIGHT,
+            BotMoveDirection.DOWN,
+        )
+        // ItemAttr.bin 中的全部 13 个坐骑规格均可在 ObjectTable.bin 中解析出 4 方向 Move/Stop 动作与有效 .bin 帧
+        assertTrue(BattleAttrCatalog.shipSpecs.isNotEmpty())
+        for (spec in BattleAttrCatalog.shipSpecs) {
+            for (dir in dirs) {
+                for (moving in listOf(true, false)) {
+                    val action = shipTable.action(spec.name, dir, moving)
+                    assertNotNull(action, "Missing Ship action for ${spec.name} dir=$dir moving=$moving")
+                    val sheet = BnbSpriteDecoder.decode(fxFile("${action!!.resource}.bin"))
+                    val fid = action.frameIdAtElapsedMs(0f, loop = true)
+                    val frame = sheet.frames.getOrNull(fid)
+                    assertNotNull(frame, "Frame $fid out of range in ${action.resource}.bin")
+                    assertTrue(frame!!.srcW > 0 && frame.srcH > 0, "Empty frame in ${action.resource}.bin[$fid]")
+                }
+            }
+        }
+
+        // Ship/Kart 静止四方向复用单文件 Ship/Kart.bin 的帧 1(L)/2(U)/3(R)/0(D)
+        val kartExpectedStopFrames = mapOf(
+            BotMoveDirection.LEFT to 1,
+            BotMoveDirection.UP to 2,
+            BotMoveDirection.RIGHT to 3,
+            BotMoveDirection.DOWN to 0,
+        )
+        for ((dir, expectedFid) in kartExpectedStopFrames) {
+            val stopAct = shipTable.action("Ship/Kart", dir, isMoving = false)!!
+            assertEquals("Ship/Kart", stopAct.resource)
+            assertEquals(expectedFid, stopAct.frameIdAtElapsedMs(0f, loop = true))
+        }
+
+        // 验证阴影索引与前景/背底层级：Airship(tier=2, shadow=0), Kart(tier=1, shadow=15), Turtle0(tier=1, shadow=0)
+        val airshipSheet = BnbSpriteDecoder.decode(fxFile("Ship/Airship-Down.bin"))
+        assertEquals(0, airshipSheet.frames[0].shadowIndex)
+        assertEquals(2, BattleAttrCatalog.shipSpec(1)?.tier)
+
+        val kartDownSheet = BnbSpriteDecoder.decode(fxFile("Ship/Kart_Down.bin"))
+        assertEquals(15, kartDownSheet.frames[0].shadowIndex)
+        assertEquals(1, BattleAttrCatalog.shipSpec(10)?.tier)
+
+        val turtleSheet = BnbSpriteDecoder.decode(fxFile("Ship/Turtle0-Down.bin"))
+        assertEquals(0, turtleSheet.frames[0].shadowIndex)
+        assertEquals(1, BattleAttrCatalog.shipSpec(3)?.tier)
+    }
+
+    @Test
+    fun `matches CA exe mount and dismount jump parabolas and ship blink cadence`() {
+        // 上马：m_nShipRideCount 从 15 -> 0（450ms），中段约 8.67 tick 处达到最高 -16px，落回 0px
+        val startCount = BattleRenderer.shipRideCount(isRiding = true, rideAnimLockUntilMs = 1450L, nowMs = 1000L, alpha = 0f)
+        assertEquals(15f, startCount, 1e-4f)
+        assertTrue(BattleRenderer.rideJumpOffsetY(15f) < -7f)
+        assertEquals(-16f, BattleRenderer.rideJumpOffsetY(13f / 1.5f), 1e-3f)
+        assertEquals(0f, BattleRenderer.rideJumpOffsetY(0f), 1e-4f)
+        assertTrue(BattleRenderer.isShipVisibleForRideCount(15f))
+
+        // 下马：m_nShipRideCount 从 -50 -> 0（1500ms）
+        // 前 20 tick (-50..-30) 仍在坐骑上不跳起，坐骑每 4 tick 闪烁一次
+        val dismountStart = BattleRenderer.shipRideCount(isRiding = false, rideAnimLockUntilMs = 2500L, nowMs = 1000L, alpha = 0f)
+        assertEquals(-50f, dismountStart, 1e-4f)
+        assertEquals(0f, BattleRenderer.rideJumpOffsetY(-50f), 1e-4f)
+        assertEquals(0f, BattleRenderer.rideJumpOffsetY(-30f), 1e-4f)
+        assertFalse(BattleRenderer.isShipVisibleForRideCount(-50f)) // 50 % 8 = 2 < 4
+        assertTrue(BattleRenderer.isShipVisibleForRideCount(-46f))  // 46 % 8 = 6 >= 4
+        // -29..-1 跳起下马，-17 tick 处达最高 -36px；-9..-1 坐骑已消失
+        assertEquals(-36f, BattleRenderer.rideJumpOffsetY(-17f), 1e-3f)
+        assertTrue(BattleRenderer.rideJumpOffsetY(-1f) > 15f)
+        assertFalse(BattleRenderer.isShipVisibleForRideCount(-9f))
     }
 
     private fun countOpaquePixels(rgba: ByteArray): Int {

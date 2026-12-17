@@ -38,6 +38,7 @@ class NexonBinSpriteRepository(
     private val shadowAnim: LoadedAnim? by lazy { loadAnim("Shadow/Shadow.bin", isShadowMask = true) }
     private val flameTable: FlameAnimTable? by lazy { FlameAnimTable.load(fxRoot) }
     private val tileAnimTable: TileAnimTable? by lazy { TileAnimTable.load(fxRoot) }
+    private val shipAnimTable: ShipAnimTable? by lazy { ShipAnimTable.load(fxRoot) }
 
     override fun groundFrame(groundTileId: Int, animTimeSec: Float): SpriteFrame? {
         if (groundTileId < 0) return null
@@ -202,12 +203,38 @@ class NexonBinSpriteRepository(
         if (staticAnim == null && adjustAnim == null) return null
 
         val staticFrame = staticAnim?.let {
-            if (isMoving) selectFrame(it, animTimeSec, fps = 10f) else it.frames.firstOrNull()
+            when {
+                !isMoving -> it.frames.firstOrNull()
+                isRiding -> selectRideFrame(it, animTimeSec)
+                else -> selectFrame(it, animTimeSec, fps = 10f)
+            }
         }
         val adjustFrame = adjustAnim?.let {
-            if (isMoving) selectFrame(it, animTimeSec, fps = 10f) else it.frames.firstOrNull()
+            when {
+                !isMoving -> it.frames.firstOrNull()
+                isRiding -> selectRideFrame(it, animTimeSec)
+                else -> selectFrame(it, animTimeSec, fps = 10f)
+            }
         }
         return staticFrame to adjustFrame
+    }
+
+    override fun shipFrame(
+        shipName: String,
+        dir: BotMoveDirection,
+        isMoving: Boolean,
+        animTimeSec: Float,
+    ): SpriteFrame? {
+        val action = shipAnimTable?.action(shipName, dir, isMoving) ?: return null
+        val fid = action.frameIdAtElapsedMs(animTimeSec * 1000f, tickMs = TICK_MS, loop = true)
+        if (fid < 0) return null
+        val anim = loadAnim("${action.resource}.bin") ?: return null
+        return anim.frames.getOrNull(fid)
+    }
+
+    private fun selectRideFrame(anim: LoadedAnim, animTimeSec: Float): SpriteFrame? {
+        val fid = ACTOR_RIDE_ACTION.frameIdAtElapsedMs(animTimeSec * 1000f, tickMs = TICK_MS, loop = true)
+        return anim.frames.getOrNull(fid) ?: selectFrame(anim, animTimeSec, fps = 10f)
     }
 
     override fun actorTrappedFrames(
@@ -375,6 +402,17 @@ class NexonBinSpriteRepository(
         const val BUBBLE_LOCK_WRAP_MS: Float = BUBBLE_LOCK_WRAP_TICKS * TICK_MS
         const val BUBBLE_POP_TICKS: Int = 12
         const val BUBBLE_POP_MS: Float = BUBBLE_POP_TICKS * TICK_MS
+
+        /**
+         * 原版 `ObjectTable.bin` 中角色骑乘移动动作（`04..07 Ride Left/Up/Right/Down`，24 tick = 720ms），
+         * 与 `Ship/` 坐骑移动帧序保持逐 tick 同相。
+         */
+        val ACTOR_RIDE_ACTION: TileAction = TileAction(
+            name = "Ride",
+            resource = "Character/C00-RideDown_A",
+            frameIds = intArrayOf(0, 1, 2, 3, 2, 1),
+            frameDelays = intArrayOf(6, 3, 3, 6, 3, 3),
+        )
 
         /**
          * 原版 `ObjectTable.bin` 中全角色通用 `01 Die` 动作序列（44 段，共 92 tick = 2760ms）：

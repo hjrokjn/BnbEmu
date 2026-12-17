@@ -73,6 +73,16 @@ interface SpriteRepository : Disposable {
     ): Pair<SpriteFrame?, SpriteFrame?>? = null
 
     /**
+     * 返回骑乘坐骑的当前精灵帧（对齐 `ObjectTable.bin` 中 `Ship/` 的 `00..03 Move` 与 `04..07 Stop` 动作）。
+     */
+    fun shipFrame(
+        shipName: String,
+        dir: BotMoveDirection,
+        isMoving: Boolean,
+        animTimeSec: Float,
+    ): SpriteFrame? = null
+
+    /**
      * 返回角色被困水泡内挣扎的 `(staticLayer, adjustLayer)` 双层精灵：
      * 对齐原版 `25 Locked In` 与 `CGOBomber_DrawTrappedBubble`，每 4 tick（120ms）在 `Die` 帧 0/1 间切换。
      */

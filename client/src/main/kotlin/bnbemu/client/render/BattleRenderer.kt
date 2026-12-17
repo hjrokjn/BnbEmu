@@ -406,15 +406,37 @@ class BattleRenderer : Disposable {
                 batch.setColor(Color.WHITE)
                 drawSpriteFrame(bombShadow, anchorX, anchorY)
             }
-            if (actorShadow != null) {
-                batch.setColor(Color.WHITE)
-                for (slotId in 0 until MAX_SESSION_SLOTS) {
-                    val s = sim.slots[slotId]
-                    if (!s.hasSeat || !s.isAlive) continue
-                    val px = boardX + bridge.interpPosX(slotId, alpha)
-                    val py = boardY + bridge.interpPosY(slotId, alpha)
-                    drawSpriteFrame(actorShadow, px, py)
+            batch.setColor(Color.WHITE)
+            for (slotId in 0 until MAX_SESSION_SLOTS) {
+                val s = sim.slots[slotId]
+                if (!s.hasSeat || !s.isAlive) continue
+                val rideCount = shipRideCount(s.isRiding, s.rideAnimLockUntilMs, sim.nowMs, alpha)
+                val shadowShipSpec = when {
+                    s.isTrapped -> null
+                    s.isRiding -> s.stats.activeShipSpec
+                    rideCount < 0f -> bridge.dismountingShipSpec(slotId)
+                    else -> null
                 }
+                val shadow = if (shadowShipSpec != null) {
+                    val shipFrame = sprites.shipFrame(
+                        shipName = shadowShipSpec.name,
+                        dir = s.lastMoveDir,
+                        isMoving = s.isRiding && isActorMoving(s.action),
+                        animTimeSec = animTimeSec,
+                    )
+                    if (shipFrame != null) {
+                        sprites.shadowFrame(shipFrame.shadowIndex)
+                    } else {
+                        actorShadow
+                    }
+                } else {
+                    actorShadow
+                } ?: continue
+                val px = boardX + bridge.interpPosX(slotId, alpha)
+                val py = boardY + bridge.interpPosY(slotId, alpha)
+                drawSpriteFrame(shadow, px, py)
+            }
+            if (actorShadow != null) {
                 for (fx in bridge.effects) {
                     if (fx !is VisualEffect.ActorDie) continue
                     // 死亡动画闪烁空帧（帧 13）期间同步隐藏脚底阴影
@@ -717,26 +739,60 @@ class BattleRenderer : Disposable {
                     batch.setColor(Color.WHITE)
                 }
             } else {
-                val isMoving = BotMoveDirection.isWalkAction(s.action) && s.action >= BotMoveDirection.WALK_MOVE_BASE ||
-                    BotMoveDirection.isRideAction(s.action) && s.action < BotMoveDirection.RIDE_IDLE_BASE
+                val rideCount = shipRideCount(s.isRiding, s.rideAnimLockUntilMs, sim.nowMs, alpha)
+                val isDismounting = !s.isRiding && rideCount < 0f
+                val isMoving = s.isRiding && isActorMoving(s.action) || (!s.isRiding && !isDismounting && isActorMoving(s.action))
+                val isRidingPose = s.isRiding || isDismounting
+                val rideJumpY = rideJumpOffsetY(rideCount)
                 val layers = sprites.actorFrames(
                     slotId = slotId,
                     bomberId = s.bomberId,
                     dir = s.lastMoveDir,
                     isMoving = isMoving,
-                    isRiding = s.isRiding,
+                    isRiding = isRidingPose,
                     animTimeSec = animTimeSec,
                 )
+                val activeShipSpec = when {
+                    s.isRiding -> s.stats.activeShipSpec
+                    isDismounting -> bridge.dismountingShipSpec(slotId)
+                    else -> null
+                }
+                val shipFrame = if (activeShipSpec != null && isShipVisibleForRideCount(rideCount)) {
+                    sprites.shipFrame(
+                        shipName = activeShipSpec.name,
+                        dir = s.lastMoveDir,
+                        isMoving = s.isRiding && isMoving,
+                        animTimeSec = animTimeSec,
+                    )
+                } else {
+                    null
+                }
+                // 对齐 CA.exe CGOShip::Load (sub_47605E) + CGOBomber::Render (sub_45CDDC/sub_45CDB5)：
+                // tier == 2（飞碟/破飞碟/母鸡等）绘制在角色之前（前景遮挡角色），其余坐骑绘制在角色之后（背底）。
+                val shipInFront = activeShipSpec != null && activeShipSpec.tier == 2
+                // 下马期间原版仅闪烁坐骑（sub_45DFAE），角色本身不闪烁
+                val actorAlpha = if (isDismounting && activeShipSpec != null) {
+                    if (s.isRescueInvulnActive(sim.nowMs)) blinkAlpha else 1f
+                } else {
+                    blinkAlpha
+                }
 
                 sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
-                    batch.setColor(1f, 1f, 1f, blinkAlpha)
+                    batch.setColor(1f, 1f, 1f, actorAlpha)
+                    if (shipFrame != null && !shipInFront) {
+                        drawSpriteFrame(shipFrame, px, py - jumpLift)
+                    }
                     if (layers != null) {
-                        layers.first?.let { drawSpriteFrame(it, px, py - jumpLift) }
-                        layers.second?.let { drawSpriteFrame(it, px, py - jumpLift) }
+                        layers.first?.let { drawSpriteFrame(it, px, py - jumpLift + rideJumpY) }
+                        layers.second?.let { drawSpriteFrame(it, px, py - jumpLift + rideJumpY) }
                     } else {
                         val c = sprites.slotColor(slotId)
-                        batch.setColor(c.r, c.g, c.b, blinkAlpha)
-                        batch.draw(whitePixel, px + 8f, py - 36f - jumpLift, 24f, 34f)
+                        batch.setColor(c.r, c.g, c.b, actorAlpha)
+                        batch.draw(whitePixel, px + 8f, py - 36f - jumpLift + rideJumpY, 24f, 34f)
+                    }
+                    if (shipFrame != null && shipInFront) {
+                        batch.setColor(1f, 1f, 1f, actorAlpha)
+                        drawSpriteFrame(shipFrame, px, py - jumpLift)
                     }
                     batch.setColor(Color.WHITE)
                 }
@@ -770,6 +826,10 @@ class BattleRenderer : Disposable {
             }
         }
     }
+
+    private fun isActorMoving(action: Int): Boolean =
+        (BotMoveDirection.isWalkAction(action) && action >= BotMoveDirection.WALK_MOVE_BASE) ||
+            (BotMoveDirection.isRideAction(action) && action < BotMoveDirection.RIDE_IDLE_BASE)
 
     /**
      * 对齐原版 `CGOBomber_DrawTrappedBubble`：
@@ -1321,5 +1381,59 @@ class BattleRenderer : Disposable {
         private const val NAME_TAG_RIDE_LIFT = 25f
         private val SELF_NAME_COLOR = Color(1f, 1f, 0f, 1f)
         private val OTHER_NAME_COLOR = Color(1f, 1f, 1f, 1f)
+        // 对齐 CA.exe sub_460990 (m_nShipRideCount = 15 tick) 与 sub_460A4A (m_nShipRideCount = -50 tick)
+        private const val MOUNT_ANIM_TICKS = 15f
+        private const val DISMOUNT_ANIM_TICKS = 50f
+
+        /**
+         * 还原原版 `CGOBomber::m_nShipRideCount`（`a1 + 1916`）：
+         * - 上马硬直期间为正数 `(0, 15]`（`sub_460990` 置 `15` tick = 450ms，每 tick 递减至 `0`）；
+         * - 受击下马期间为负数 `[-50, 0)`（`sub_460A4A` 置 `-50` tick = 1500ms，每 tick 递增至 `0`）；
+         * - 其余状态返回 `0f`。
+         */
+        internal fun shipRideCount(
+            isRiding: Boolean,
+            rideAnimLockUntilMs: Long,
+            nowMs: Long,
+            alpha: Float,
+        ): Float {
+            if (nowMs >= rideAnimLockUntilMs) return 0f
+            val tickMs = SimConfig.CLIENT_TICK_MS.toFloat()
+            val remTicks = ((rideAnimLockUntilMs - nowMs).toFloat() - alpha * tickMs).coerceAtLeast(0f) / tickMs
+            return if (isRiding) {
+                remTicks.coerceAtMost(MOUNT_ANIM_TICKS)
+            } else {
+                -remTicks.coerceAtMost(DISMOUNT_ANIM_TICKS)
+            }
+        }
+
+        /**
+         * 对齐原版 `CA.exe sub_45DCA6` 上下马抛物线垂直位移（px，负值向上）：
+         * - 上马 `count > 0`：`16 * (1.5 * count - 13)^2 / 169 - 16`（最高跳起 16px 后落回坐骑）；
+         * - 下马 `-30 < count < 0`：`36 * (count + 17)^2 / 169 - 36`（先高跳 36px，尾段下坠衔接步行高度）。
+         */
+        internal fun rideJumpOffsetY(shipRideCount: Float): Float = when {
+            shipRideCount > 0f -> {
+                val t = 1.5f * shipRideCount - 13f
+                16f * t * t / 169f - 16f
+            }
+            shipRideCount < 0f && shipRideCount > -30f -> {
+                val t = shipRideCount + 17f
+                36f * t * t / 169f - 36f
+            }
+            else -> 0f
+        }
+
+        /**
+         * 对齐原版 `CA.exe sub_45DFAE`：
+         * - `count >= 0`（正常骑乘/上马过程）：坐骑常亮显示；
+         * - `count <= -10`（受击下马前 40 tick）：每 4 tick 闪烁一次（`(-count) % 8 >= 4`）；
+         * - `-10 < count < 0`（下马尾段 10 tick）：坐骑已消失。
+         */
+        internal fun isShipVisibleForRideCount(shipRideCount: Float): Boolean = when {
+            shipRideCount >= 0f -> true
+            shipRideCount <= -10f -> ((-shipRideCount).toInt() % 8) >= 4
+            else -> false
+        }
     }
 }

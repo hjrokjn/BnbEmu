@@ -5,6 +5,7 @@ import bnbemu.client.audio.BattleAudio
 import bnbemu.client.audio.NoOpBattleAudio
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
+import bnbemu.data.ShipSpec
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
@@ -120,6 +121,8 @@ class PresentationBridge(
     private val currPosX = IntArray(MAX_SESSION_SLOTS)
     private val currPosY = IntArray(MAX_SESSION_SLOTS)
     private val trappedElapsedMs = FloatArray(MAX_SESSION_SLOTS) { -1f }
+    private val prevShipSpec = arrayOfNulls<ShipSpec>(MAX_SESSION_SLOTS)
+    private val dismountShipSpec = arrayOfNulls<ShipSpec>(MAX_SESSION_SLOTS)
 
     private var boardWidth: Int = 0
     private var boardHeight: Int = 0
@@ -158,6 +161,8 @@ class PresentationBridge(
             } else {
                 -1f
             }
+            prevShipSpec[i] = s.stats.activeShipSpec
+            dismountShipSpec[i] = null
         }
         snapshotBoardBlocks(sim)
         _effects.clear()
@@ -176,6 +181,7 @@ class PresentationBridge(
             val s = sim.slots[i]
             prevPosX[i] = s.posX
             prevPosY[i] = s.posY
+            prevShipSpec[i] = s.stats.activeShipSpec
         }
         snapshotBoardBlocks(sim)
     }
@@ -219,6 +225,9 @@ class PresentationBridge(
                 trappedElapsedMs[i] = -1f
             } else if (trappedElapsedMs[i] < 0f) {
                 trappedElapsedMs[i] = 0f
+            }
+            if (!s.hasSeat || !s.isAlive || s.isRiding || !s.isRideAnimLocked(sim.nowMs)) {
+                dismountShipSpec[i] = null
             }
         }
     }
@@ -434,6 +443,9 @@ class PresentationBridge(
     }
 
     override fun onActorDismounted(slotId: Int, posX: Int, posY: Int) {
+        if (slotId in dismountShipSpec.indices) {
+            dismountShipSpec[slotId] = prevShipSpec[slotId]
+        }
         _effects += VisualEffect.RingPulse(
             worldX = posX + 20f,
             worldY = posY - 14f,
@@ -441,9 +453,12 @@ class PresentationBridge(
             g = 0.65f,
             b = 0.2f,
             maxRadius = 28f,
+            placeholderOnly = true,
         )
         pushLog("${slotTag(slotId)} dismounted")
     }
+
+    fun dismountingShipSpec(slotId: Int): ShipSpec? = dismountShipSpec.getOrNull(slotId)
 
     override fun onActorThrewDart(
         slotId: Int,
