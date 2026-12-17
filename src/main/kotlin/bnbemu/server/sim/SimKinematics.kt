@@ -240,69 +240,73 @@ object SimKinematics {
             }
         }
 
-        // 2) 拐角辅助：跨两格时，若其中一格前方通畅则向该格中心滑齐
-        val inset = SimConfig.BOMB_COLLISION_INSET_PX
+        // 2) 拐角辅助（对齐 CA.exe sub_46876E + sub_45B5BC + sub_467599 / sub_467741）：
+        //    仅当角色沿移动轴已贴齐 40px 格线（sub_45B5BC：横移 curX % 40 == 0，纵移 (curY - 39) % 40 == 0）
+        //    且正交轴跨两格、前方一格通畅另一格受阻时，才向通畅格中心滑齐；
+        //    未完全走出刚放置的水泡（被 15px 内缩盒挡在模 40 余 15/25 处）折返朝水泡中心走时不会触发滑行，
+        //    只有完全走出水泡贴齐格线后才会当作普通方块在边角触发滑行。
         if (dir.dx != 0) {
-            val topY = curY - (cell - 1)
-            val rem = topY % cell
-            if (rem != 0) {
-                val r0 = topY / cell
-                val r1 = curY / cell
-                val targetCol = if (dir.dx < 0) ((curX + inset) / cell) - 1 else (curX / cell) + 1
-                if (targetCol in 0 until width) {
-                    val r0Open = r0 in 0 until height &&
-                        (isWalkable(r0, targetCol) || (canPassBox && isDestructible(r0, targetCol))) &&
-                        !hasActiveBomb(r0, targetCol)
-                    val r1Open = r1 in 0 until height &&
-                        (isWalkable(r1, targetCol) || (canPassBox && isDestructible(r1, targetCol))) &&
-                        !hasActiveBomb(r1, targetCol)
-                    val targetY = when {
-                        r0Open && !r1Open -> r0 * cell + (cell - 1)
-                        r1Open && !r0Open -> r1 * cell + (cell - 1)
-                        else -> -1
-                    }
-                    if (targetY >= 0) {
-                        val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
-                        val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
-                        if (ny != curY &&
-                            canOccupy(curX, curY, curX, ny, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
-                        ) {
-                            cursor.posY = ny
-                            return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
+            if (curX % cell == 0) {
+                val topY = curY - (cell - 1)
+                val rem = topY % cell
+                if (rem != 0) {
+                    val r0 = topY / cell
+                    val r1 = curY / cell
+                    val targetCol = (curX / cell) + dir.dx
+                    if (targetCol in 0 until width) {
+                        val r0Open = r0 in 0 until height &&
+                            (isWalkable(r0, targetCol) || (canPassBox && isDestructible(r0, targetCol))) &&
+                            !hasActiveBomb(r0, targetCol)
+                        val r1Open = r1 in 0 until height &&
+                            (isWalkable(r1, targetCol) || (canPassBox && isDestructible(r1, targetCol))) &&
+                            !hasActiveBomb(r1, targetCol)
+                        val targetY = when {
+                            r0Open && !r1Open -> r0 * cell + (cell - 1)
+                            r1Open && !r0Open -> r1 * cell + (cell - 1)
+                            else -> -1
+                        }
+                        if (targetY >= 0) {
+                            val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
+                            val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+                            if (ny != curY &&
+                                canOccupy(curX, curY, curX, ny, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                            ) {
+                                cursor.posY = ny
+                                return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
+                            }
                         }
                     }
                 }
             }
         } else if (dir.dy != 0) {
-            val rem = curX % cell
-            if (rem != 0) {
-                val c0 = curX / cell
-                val c1 = (curX + cell - 1) / cell
-                val targetRow = if (dir.dy < 0) {
-                    ((curY - (cell - 1) + inset) / cell) - 1
-                } else {
-                    ((curY - (cell - 1)) / cell) + 1
-                }
-                if (targetRow in 0 until height) {
-                    val c0Open = c0 in 0 until width &&
-                        (isWalkable(targetRow, c0) || (canPassBox && isDestructible(targetRow, c0))) &&
-                        !hasActiveBomb(targetRow, c0)
-                    val c1Open = c1 in 0 until width &&
-                        (isWalkable(targetRow, c1) || (canPassBox && isDestructible(targetRow, c1))) &&
-                        !hasActiveBomb(targetRow, c1)
-                    val targetX = when {
-                        c0Open && !c1Open -> c0 * cell
-                        c1Open && !c0Open -> c1 * cell
-                        else -> -1
-                    }
-                    if (targetX >= 0) {
-                        val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
-                        val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
-                        if (nx != curX &&
-                            canOccupy(curX, curY, nx, curY, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
-                        ) {
-                            cursor.posX = nx
-                            return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
+            val topY = curY - (cell - 1)
+            if (topY % cell == 0) {
+                val rem = curX % cell
+                if (rem != 0) {
+                    val c0 = curX / cell
+                    val c1 = (curX + cell - 1) / cell
+                    val targetRow = (topY / cell) + dir.dy
+                    if (targetRow in 0 until height) {
+                        val c0Open = c0 in 0 until width &&
+                            (isWalkable(targetRow, c0) || (canPassBox && isDestructible(targetRow, c0))) &&
+                            !hasActiveBomb(targetRow, c0)
+                        val c1Open = c1 in 0 until width &&
+                            (isWalkable(targetRow, c1) || (canPassBox && isDestructible(targetRow, c1))) &&
+                            !hasActiveBomb(targetRow, c1)
+                        val targetX = when {
+                            c0Open && !c1Open -> c0 * cell
+                            c1Open && !c0Open -> c1 * cell
+                            else -> -1
+                        }
+                        if (targetX >= 0) {
+                            val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
+                            val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+                            if (nx != curX &&
+                                canOccupy(curX, curY, nx, curY, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                            ) {
+                                cursor.posX = nx
+                                return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT
+                            }
                         }
                     }
                 }

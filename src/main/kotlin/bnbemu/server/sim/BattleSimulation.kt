@@ -785,10 +785,9 @@ class BattleSimulation(
         sink: BattleEventSink?,
     ) {
         val canPassBox = slot.stats.canPassBox
-        var moved = false
-        var pushing = false
-        var actualDir = dir
         if (dir != BotMoveDirection.NONE) {
+            // 对齐 CA.exe sub_469728 (case 4..7 / 20..23) + sub_46876E：
+            // 角色朝向与行走状态始终跟随当前按住的行走方向 dir，拐角滑移或顶墙受阻时均保持该方向与行走动画
             slot.lastMoveDir = dir
             kinematicCursor.set(slot.posX, slot.posY, slot.moveRemainderSubPx)
             SimKinematics.step(
@@ -810,15 +809,11 @@ class BattleSimulation(
             slot.posX = kinematicCursor.posX
             slot.posY = kinematicCursor.posY
             slot.moveRemainderSubPx = kinematicCursor.moveRemainderSubPx
-            moved = kinematicCursor.moved
-            actualDir = kinematicCursor.actualDir
 
-            if (moved) {
-                slot.lastMoveDir = actualDir
+            if (kinematicCursor.moved) {
                 resetPushState(slot)
             } else {
-                slot.moveRemainderSubPx = 0L
-                pushing = tryPushMovableBox(slot, dir, dtMs, sink)
+                tryPushMovableBox(slot, dir, dtMs, sink)
             }
         } else {
             slot.moveRemainderSubPx = 0L
@@ -826,10 +821,10 @@ class BattleSimulation(
         }
 
         val riding = slot.isRiding
-        val action = when {
-            moved -> actualDir.moveActionFor(riding)
-            pushing -> dir.moveActionFor(riding)
-            else -> slot.lastMoveDir.idleActionFor(riding)
+        val action = if (dir != BotMoveDirection.NONE) {
+            dir.moveActionFor(riding)
+        } else {
+            slot.lastMoveDir.idleActionFor(riding)
         }
         slot.action = action
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
@@ -848,7 +843,6 @@ class BattleSimulation(
         sink: BattleEventSink?,
     ) {
         var moved = false
-        var actualDir = dir
         if (dir != BotMoveDirection.NONE) {
             slot.lastMoveDir = dir
             kinematicCursor.set(slot.posX, slot.posY, slot.moveRemainderSubPx)
@@ -873,15 +867,11 @@ class BattleSimulation(
                 kinematicCursor.moveRemainderSubPx
             }
             moved = kinematicCursor.moved
-            actualDir = kinematicCursor.actualDir
-            if (moved) {
-                slot.lastMoveDir = actualDir
-            }
         } else {
             slot.moveRemainderSubPx = 0L
         }
 
-        val action = (if (moved) actualDir else dir).trappedAction()
+        val action = dir.trappedAction()
         slot.action = action
         slot.gridRow = SimConfig.pixelToGridRow(slot.posY, height)
         slot.gridCol = SimConfig.pixelToGridCol(slot.posX, width)

@@ -1260,4 +1260,109 @@ class BattleSimulationTest {
         assertTrue(sim.tryPlaceBotBomb(0) >= 0, "60ms 后在邻格应能立即连放第 2 颗泡")
         assertEquals(2, sim.activeBombCountForSlot(0))
     }
+
+    @Test
+    fun `blocked movement keeps walk action and corner sliding preserves held walking direction`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        val grid = openGrid(7, 7)
+        // 在 (2, 3) 放置实心方块
+        grid[2 * 7 + 3] = InitialCellTile(TileKind.WALL)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                // 紧贴 (2, 3) 左侧：(2, 2) 格心 (80, 119)
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 80, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+
+        // 1) 顶住墙一直按 RIGHT：坐标不动，但动作保持向右行走，朝向为 RIGHT
+        repeat(5) {
+            sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+            assertEquals(80, sim.slots[0].posX)
+            assertEquals(119, sim.slots[0].posY)
+            assertEquals(BotMoveDirection.RIGHT, sim.slots[0].lastMoveDir)
+            assertEquals(
+                BotMoveDirection.RIGHT.moveActionFor(riding = false),
+                sim.slots[0].action,
+                "被方块顶住但仍按住方向键时应保持行走状态动画",
+            )
+        }
+
+        // 松开方向键后恢复待机动作
+        sim.setIntent(0, move = BotMoveDirection.NONE, placeBomb = false)
+        sim.step(30L)
+        assertEquals(BotMoveDirection.RIGHT.idleActionFor(riding = false), sim.slots[0].action)
+
+        // 2) 墙角滑行：位于 (80, 130)，前方 (2, 3) 为墙、(3, 3) 为空地，按 RIGHT 向下滑行时朝向与动作均保持 RIGHT
+        sim.slots[0].posX = 80
+        sim.slots[0].posY = 130
+        sim.setIntent(0, move = BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L)
+        assertEquals(80, sim.slots[0].posX)
+        assertTrue(sim.slots[0].posY > 130, "应触发向下拐角滑行")
+        assertEquals(BotMoveDirection.RIGHT, sim.slots[0].lastMoveDir, "滑行时角色朝向应保持当前行走方向 RIGHT")
+        assertEquals(
+            BotMoveDirection.RIGHT.moveActionFor(riding = false),
+            sim.slots[0].action,
+            "滑行时动作应保持当前行走方向 RIGHT",
+        )
+    }
+
+    @Test
+    fun `partial exit from own bomb blocks return without corner sliding until completely exited`() {
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        // 水泡放在 (2, 3)：格范围 x=[120,159], y=[80,119]
+        sim.reset(
+            initialTiles = openGrid(7, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = 120, spawnPosY = 119),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        sim.registerBomb(bombId = 451, ownerSlotId = 0, row = 2, col = 3, power = 1, fuseMs = 10_000L)
+
+        // 1) 未完全离开水泡（向下走 31px、向右偏 20px -> pos=(140, 150)，40x40 盒仍与 (2,3) 重叠），
+        //    按 UP 朝水泡中心走：应被挡在 posY=144 且绝不向右滑行，同时保持 UP 朝向与行走动作
+        sim.slots[0].posX = 140
+        sim.slots[0].posY = 150
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(140, sim.slots[0].posX, "未完全走出水泡时朝水泡中心走不应触发横向滑行")
+        assertEquals(144, sim.slots[0].posY, "应停在 15px 内缩碰撞边界 posY=144")
+        assertEquals(BotMoveDirection.UP, sim.slots[0].lastMoveDir)
+        assertEquals(BotMoveDirection.UP.moveActionFor(riding = false), sim.slots[0].action)
+
+        // 2) 横向同理：向右走 30px、向下偏 10px -> pos=(150, 129)，按 LEFT 朝水泡中心走停在 posX=145 且不向下滑行
+        sim.slots[0].posX = 150
+        sim.slots[0].posY = 129
+        repeat(10) {
+            sim.setIntent(0, move = BotMoveDirection.LEFT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(145, sim.slots[0].posX, "应停在 15px 内缩碰撞边界 posX=145")
+        assertEquals(129, sim.slots[0].posY, "未完全走出水泡时朝水泡中心走不应触发纵向滑行")
+        assertEquals(BotMoveDirection.LEFT, sim.slots[0].lastMoveDir)
+        assertEquals(BotMoveDirection.LEFT.moveActionFor(riding = false), sim.slots[0].action)
+
+        // 3) 完全走出水泡后（pos=(140, 159)，topY=120 贴齐格线）按 UP：当作普通方块触发向右滑行，且滑行期间朝向保持 UP
+        sim.slots[0].posX = 140
+        sim.slots[0].posY = 159
+        sim.setIntent(0, move = BotMoveDirection.UP, placeBomb = false)
+        sim.step(30L)
+        assertTrue(sim.slots[0].posX > 140, "完全走出水泡后按 UP 应在边角触发向右滑行")
+        assertEquals(BotMoveDirection.UP, sim.slots[0].lastMoveDir, "水泡边角滑行时朝向应保持当前行走方向 UP")
+        assertEquals(BotMoveDirection.UP.moveActionFor(riding = false), sim.slots[0].action)
+    }
 }
