@@ -1,5 +1,6 @@
 package bnbemu.client.bridge
 
+import bnbemu.client.assets.NexonBinSpriteRepository
 import bnbemu.client.audio.BattleAudio
 import bnbemu.client.audio.NoOpBattleAudio
 import bnbemu.data.BattleAttrCatalog
@@ -31,8 +32,28 @@ sealed interface VisualEffect {
         val g: Float,
         val b: Float,
         val maxRadius: Float = 26f,
+        val placeholderOnly: Boolean = false,
         override var elapsedMs: Float = 0f,
         override val durationMs: Float = 360f,
+    ) : VisualEffect
+
+    /** 原版 `Bomb/Bubble` 破裂动画：`killed=true` 播 `02 ExpKill`，`killed=false` 播 `01 ExpLive`（12 tick = 360ms）。 */
+    data class BubblePop(
+        val posX: Float,
+        val posY: Float,
+        val killed: Boolean,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = NexonBinSpriteRepository.BUBBLE_POP_MS,
+    ) : VisualEffect
+
+    /** 原版 `01 Die` 角色被杀动画（92 tick = 2760ms）：挣扎 -> 倒地 -> 躺地闪烁后消失。 */
+    data class ActorDie(
+        val slotId: Int,
+        val bomberId: Int,
+        val posX: Float,
+        val posY: Float,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS,
     ) : VisualEffect
 
     data class DartShot(
@@ -98,6 +119,7 @@ class PresentationBridge(
     private val prevPosY = IntArray(MAX_SESSION_SLOTS)
     private val currPosX = IntArray(MAX_SESSION_SLOTS)
     private val currPosY = IntArray(MAX_SESSION_SLOTS)
+    private val trappedElapsedMs = FloatArray(MAX_SESSION_SLOTS) { -1f }
 
     private var boardWidth: Int = 0
     private var boardHeight: Int = 0
@@ -131,6 +153,11 @@ class PresentationBridge(
             prevPosY[i] = s.posY
             currPosX[i] = s.posX
             currPosY[i] = s.posY
+            trappedElapsedMs[i] = if (s.hasSeat && s.isAlive && s.isTrapped) {
+                NexonBinSpriteRepository.BUBBLE_LOCK_WRAP_MS
+            } else {
+                -1f
+            }
         }
         snapshotBoardBlocks(sim)
         _effects.clear()
@@ -188,8 +215,16 @@ class PresentationBridge(
                 prevPosX[i] = currPosX[i]
                 prevPosY[i] = currPosY[i]
             }
+            if (!s.hasSeat || !s.isAlive || !s.isTrapped) {
+                trappedElapsedMs[i] = -1f
+            } else if (trappedElapsedMs[i] < 0f) {
+                trappedElapsedMs[i] = 0f
+            }
         }
     }
+
+    fun trappedElapsedMs(slotId: Int): Float =
+        trappedElapsedMs.getOrNull(slotId)?.takeIf { it >= 0f } ?: 0f
 
     fun interpPosX(slotId: Int, alpha: Float): Float {
         val a = alpha.coerceIn(0f, 1f)
@@ -203,6 +238,11 @@ class PresentationBridge(
 
     fun updateEffects(dtMs: Float) {
         if (dtMs <= 0f) return
+        for (i in trappedElapsedMs.indices) {
+            if (trappedElapsedMs[i] >= 0f) {
+                trappedElapsedMs[i] += dtMs
+            }
+        }
         if (_effects.isNotEmpty()) {
             val it = _effects.iterator()
             while (it.hasNext()) {
@@ -335,6 +375,9 @@ class PresentationBridge(
 
     override fun onActorTrapped(slotId: Int, posX: Int, posY: Int, attackerSlotId: Int) {
         audio.playActorTrapped()
+        if (slotId in trappedElapsedMs.indices) {
+            trappedElapsedMs[slotId] = 0f
+        }
         _effects += VisualEffect.RingPulse(
             worldX = posX + 20f,
             worldY = posY - 14f,
@@ -342,12 +385,21 @@ class PresentationBridge(
             g = 0.72f,
             b = 1.0f,
             maxRadius = 30f,
+            placeholderOnly = true,
         )
         val by = if (attackerSlotId >= 0) " by ${slotTag(attackerSlotId)}" else ""
         pushLog("${slotTag(slotId)} TRAPPED$by")
     }
 
     override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
+        if (slotId in trappedElapsedMs.indices) {
+            trappedElapsedMs[slotId] = -1f
+        }
+        _effects += VisualEffect.BubblePop(
+            posX = posX.toFloat(),
+            posY = posY.toFloat(),
+            killed = false,
+        )
         _effects += VisualEffect.RingPulse(
             worldX = posX + 20f,
             worldY = posY - 14f,
@@ -355,11 +407,20 @@ class PresentationBridge(
             g = 1.0f,
             b = 0.6f,
             maxRadius = 28f,
+            placeholderOnly = true,
         )
         pushLog("${slotTag(slotId)} rescued by ${slotTag(saverSlotId)}")
     }
 
     override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {
+        if (slotId in trappedElapsedMs.indices) {
+            trappedElapsedMs[slotId] = -1f
+        }
+        _effects += VisualEffect.BubblePop(
+            posX = posX.toFloat(),
+            posY = posY.toFloat(),
+            killed = false,
+        )
         _effects += VisualEffect.RingPulse(
             worldX = posX + 20f,
             worldY = posY - 14f,
@@ -367,6 +428,7 @@ class PresentationBridge(
             g = 0.95f,
             b = 0.35f,
             maxRadius = 30f,
+            placeholderOnly = true,
         )
         pushLog("${slotTag(slotId)} used NEEDLE")
     }
@@ -403,13 +465,35 @@ class PresentationBridge(
 
     override fun onActorDied(slotId: Int, killerSlotId: Int) {
         audio.playActorDied()
+        val slot = boundSim?.slots?.getOrNull(slotId)
+        val deathX = (slot?.posX ?: currPosX[slotId]).toFloat()
+        val deathY = (slot?.posY ?: currPosY[slotId]).toFloat()
+        val bomberId = slot?.bomberId ?: 0
+        val wasTrapped = slotId in trappedElapsedMs.indices && trappedElapsedMs[slotId] >= 0f
+        if (slotId in trappedElapsedMs.indices) {
+            trappedElapsedMs[slotId] = -1f
+        }
+        if (wasTrapped) {
+            _effects += VisualEffect.BubblePop(
+                posX = deathX,
+                posY = deathY,
+                killed = true,
+            )
+        }
+        _effects += VisualEffect.ActorDie(
+            slotId = slotId,
+            bomberId = bomberId,
+            posX = deathX,
+            posY = deathY,
+        )
         _effects += VisualEffect.RingPulse(
-            worldX = currPosX[slotId] + 20f,
-            worldY = currPosY[slotId] - 14f,
+            worldX = deathX + 20f,
+            worldY = deathY - 14f,
             r = 1.0f,
             g = 0.25f,
             b = 0.25f,
             maxRadius = 34f,
+            placeholderOnly = true,
             durationMs = 480f,
         )
         val by = if (killerSlotId >= 0) " by ${slotTag(killerSlotId)}" else ""

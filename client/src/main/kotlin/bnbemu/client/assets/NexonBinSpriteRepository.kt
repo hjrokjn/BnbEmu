@@ -109,6 +109,27 @@ class NexonBinSpriteRepository(
         return selectFrame(anim, animTimeSec, fps = 8f)
     }
 
+    override fun bubbleLockFrame(elapsedMs: Float): SpriteFrame? {
+        val anim = bubbleAnim ?: return null
+        val tick = (elapsedMs / TICK_MS).toInt().coerceAtLeast(0)
+        val fid = when {
+            tick < 4 -> 0
+            tick < 8 -> 1
+            tick < 12 -> 2
+            else -> 6
+        }
+        return anim.frames.getOrNull(fid)
+    }
+
+    override fun bubblePopFrame(killed: Boolean, elapsedMs: Float): SpriteFrame? {
+        val anim = bubbleAnim ?: return null
+        val tick = (elapsedMs / TICK_MS).toInt()
+        if (tick < 0 || tick >= BUBBLE_POP_TICKS) return null
+        val base = if (killed) 3 else 6
+        val fid = base + (tick / 4)
+        return anim.frames.getOrNull(fid)
+    }
+
     override fun flameFrame(progress01: Float): SpriteFrame? {
         val anim = fireAnim ?: return null
         if (anim.frames.isEmpty()) return null
@@ -184,6 +205,48 @@ class NexonBinSpriteRepository(
             if (isMoving) selectFrame(it, animTimeSec, fps = 10f) else it.frames.firstOrNull()
         }
         return staticFrame to adjustFrame
+    }
+
+    override fun actorTrappedFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
+    ): Pair<SpriteFrame?, SpriteFrame?>? {
+        val (staticAnim, adjustAnim) = loadActorDieAnims(slotId, bomberId) ?: return null
+        val tick = (elapsedMs / TICK_MS).toInt().coerceAtLeast(0)
+        // 对齐 CA.exe CGOBomber_DrawTrappedBubble: (tick % 8) / 4 -> 在 Die 帧 0/1 间每 4 tick 切换挣扎姿势
+        val fid = (tick % 8) / 4
+        val sf = staticAnim?.frames?.getOrNull(fid)
+        val af = adjustAnim?.frames?.getOrNull(fid)
+        if (sf == null && af == null) return null
+        return sf to af
+    }
+
+    override fun actorDieFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
+    ): Pair<SpriteFrame?, SpriteFrame?>? {
+        val fid = ACTOR_DIE_ACTION.frameIdAtElapsedMs(elapsedMs, tickMs = TICK_MS, loop = false)
+        if (fid < 0) return null
+        val (staticAnim, adjustAnim) = loadActorDieAnims(slotId, bomberId) ?: return null
+        val sf = staticAnim?.frames?.getOrNull(fid)
+        val af = adjustAnim?.frames?.getOrNull(fid)
+        if (sf == null && af == null) return null
+        return sf to af
+    }
+
+    private fun loadActorDieAnims(slotId: Int, bomberId: Int): Pair<LoadedAnim?, LoadedAnim?>? {
+        val charGroup = resolveCharacterGroup(bomberId)
+        val staticAnim = loadAnim("Character/$charGroup-DieLayerStatic.bin")
+        val tint = slotColor(slotId)
+        val adjustAnim = loadAnim(
+            "Character/$charGroup-DieLayerAdjust.bin",
+            tintColor = tint,
+            cacheSuffix = "#slot$slotId",
+        )
+        if (staticAnim == null && adjustAnim == null) return null
+        return staticAnim to adjustAnim
     }
 
     private fun resolveCharacterGroup(bomberId: Int): String {
@@ -303,6 +366,35 @@ class NexonBinSpriteRepository(
     }
 
     companion object {
+        const val TICK_MS: Float = 30f
+        const val BUBBLE_LOCK_WRAP_TICKS: Int = 12
+        const val BUBBLE_LOCK_WRAP_MS: Float = BUBBLE_LOCK_WRAP_TICKS * TICK_MS
+        const val BUBBLE_POP_TICKS: Int = 12
+        const val BUBBLE_POP_MS: Float = BUBBLE_POP_TICKS * TICK_MS
+
+        /**
+         * 原版 `ObjectTable.bin` 中全角色通用 `01 Die` 动作序列（44 段，共 92 tick = 2760ms）：
+         * 帧 0/1 挣扎 -> 帧 2..7 倒地 -> 帧 8..12 与空帧 13 交替闪烁直至消失。
+         */
+        val ACTOR_DIE_ACTION: TileAction = TileAction(
+            name = "01 Die",
+            resource = "Character/C00-Die",
+            frameIds = intArrayOf(
+                0, 1, 0, 1, 2, 3, 4, 5, 6, 7,
+                8, 13, 9, 13, 10, 13, 9, 13, 10, 13, 9, 13, 10, 13,
+                11, 13, 12, 13, 11, 13, 12, 13, 11, 13, 12, 13,
+                9, 13, 10, 13, 9, 13, 10, 13,
+            ),
+            frameDelays = intArrayOf(
+                2, 2, 2, 2, 4, 4, 4, 4, 4, 4,
+                2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+                1, 1, 1, 1, 1, 1, 1, 1,
+            ),
+        )
+
+        val ACTOR_DIE_DURATION_MS: Float = ACTOR_DIE_ACTION.durationMs(TICK_MS)
+
         fun resolveFxRoot(): File {
             val candidates = listOf(File("resource/fx"), File("../resource/fx"))
             return candidates.firstOrNull { it.isDirectory } ?: File("resource/fx")

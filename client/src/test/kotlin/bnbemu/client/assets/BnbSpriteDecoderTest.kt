@@ -193,6 +193,33 @@ class BnbSpriteDecoderTest {
         assertEquals(listOf(1, 2, 3, 4, 5, 6, 7), boxGrayBroken.frameIds.toList())
     }
 
+    @Test
+    fun `decodes character Die dual layers and validates 01 Die blink sequence`() {
+        val dieStatic = BnbSpriteDecoder.decode(fxFile("Character/C00-DieLayerStatic.bin"))
+        val dieAdjust = BnbSpriteDecoder.decode(fxFile("Character/C00-DieLayerAdjust.bin"))
+        assertEquals(14, dieStatic.frames.size)
+        assertEquals(14, dieAdjust.frames.size)
+
+        // 帧 0/1 为水泡内挣扎帧，帧 2..12 为倒地与躺地帧，均应有有效像素；帧 13 为躺地闪烁空帧
+        for (fid in 0..12) {
+            val sf = dieStatic.frames[fid]
+            val af = dieAdjust.frames[fid]
+            assertTrue(sf.srcW > 0 || af.srcW > 0, "Expected visible pixels in C00-Die frame $fid")
+        }
+        assertEquals(0, dieStatic.frames[13].srcW)
+        assertEquals(0, dieAdjust.frames[13].srcW)
+
+        val act = NexonBinSpriteRepository.ACTOR_DIE_ACTION
+        assertEquals(92, act.totalTicks)
+        assertEquals(2760f, NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS)
+        assertEquals(0, act.frameIdAtElapsedMs(0f, loop = false))
+        assertEquals(1, act.frameIdAtElapsedMs(60f, loop = false))
+        // tick 34 (1020ms) 处于躺地闪烁空帧 13
+        assertEquals(13, act.frameIdAtElapsedMs(34 * 30f, loop = false))
+        // 播完后返回 -1
+        assertEquals(-1, act.frameIdAtElapsedMs(NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS, loop = false))
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

@@ -1,5 +1,6 @@
 package bnbemu.client.render
 
+import bnbemu.client.assets.NexonBinSpriteRepository
 import bnbemu.client.assets.SpriteFrame
 import bnbemu.client.assets.SpriteRepository
 import bnbemu.client.bridge.FlameCellAnim
@@ -389,6 +390,12 @@ class BattleRenderer : Disposable {
                     val py = boardY + bridge.interpPosY(slotId, alpha)
                     drawSpriteFrame(actorShadow, px, py)
                 }
+                for (fx in bridge.effects) {
+                    if (fx !is VisualEffect.ActorDie) continue
+                    // 死亡动画闪烁空帧（帧 13）期间同步隐藏脚底阴影
+                    if (sprites.actorDieFrames(fx.slotId, fx.bomberId, fx.elapsedMs) == null) continue
+                    drawSpriteFrame(actorShadow, boardX + fx.posX, boardY + fx.posY)
+                }
             }
             // Layer 2b: Y-Sort 实体层（角色/建筑/箱子/道具/水泡均在水柱之上）
             batch.setColor(Color.WHITE)
@@ -451,6 +458,7 @@ class BattleRenderer : Disposable {
         for (fx in bridge.effects) {
             when (fx) {
                 is VisualEffect.RingPulse -> {
+                    if (useSprites && fx.placeholderOnly) continue
                     val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
                     shape.setColor(fx.r, fx.g, fx.b, 1f - t)
                     shape.circle(boardX + fx.worldX, boardY + fx.worldY, 6f + fx.maxRadius * t)
@@ -637,7 +645,7 @@ class BattleRenderer : Disposable {
             }
         }
 
-        // 角色（LayerStatic + 换色 LayerAdjust + 受困 Bubble00）
+        // 角色（LayerStatic + 换色 LayerAdjust + 受困挣扎/水泡包裹）
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
@@ -645,37 +653,143 @@ class BattleRenderer : Disposable {
             val py = boardY + bridge.interpPosY(slotId, alpha)
             val jumping = s.isSpringJumping(sim.nowMs)
             val jumpLift = if (jumping) 16f else 0f
-            val isMoving = BotMoveDirection.isWalkAction(s.action) && s.action >= BotMoveDirection.WALK_MOVE_BASE ||
-                BotMoveDirection.isRideAction(s.action) && s.action < BotMoveDirection.RIDE_IDLE_BASE
             val invuln = s.isRescueInvulnActive(sim.nowMs) || sim.nowMs < s.dismountInvulnUntilMs
             val blinkAlpha = if (invuln && ((animTimeSec * 16f).toInt() and 1) == 0) 0.45f else 1f
-            val layers = sprites.actorFrames(
-                slotId = slotId,
-                bomberId = s.bomberId,
-                dir = s.lastMoveDir,
-                isMoving = isMoving,
-                isRiding = s.isRiding,
-                animTimeSec = animTimeSec,
-            )
-            val bubble = if (s.isTrapped) sprites.bubbleFrame(animTimeSec + slotId * 0.2f) else null
 
-            sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
-                batch.setColor(1f, 1f, 1f, blinkAlpha)
-                if (layers != null) {
-                    layers.first?.let { drawSpriteFrame(it, px, py - jumpLift) }
-                    layers.second?.let { drawSpriteFrame(it, px, py - jumpLift) }
-                } else {
-                    val c = sprites.slotColor(slotId)
-                    batch.setColor(c.r, c.g, c.b, blinkAlpha)
-                    batch.draw(whitePixel, px + 8f, py - 36f - jumpLift, 24f, 34f)
+            if (s.isTrapped) {
+                val trappedMs = bridge.trappedElapsedMs(slotId)
+                val trappedLayers = sprites.actorTrappedFrames(slotId, s.bomberId, trappedMs)
+                val bubble = sprites.bubbleLockFrame(trappedMs)
+                val bubbleAlpha = bubbleLockAlpha(trappedMs)
+                val (swayX, bobY) = trappedSwayBob(trappedMs)
+
+                sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
+                    batch.setColor(1f, 1f, 1f, blinkAlpha)
+                    if (trappedLayers != null) {
+                        // 对齐 CA.exe CGOBomber_DrawTrappedBubble：气泡内角色缩至 85% 并随气泡轻晃
+                        trappedLayers.first?.let {
+                            drawScaledSpriteFrame(it, px, py - jumpLift, TRAPPED_CHAR_SCALE, swayX, bobY - 5f)
+                        }
+                        trappedLayers.second?.let {
+                            drawScaledSpriteFrame(it, px, py - jumpLift, TRAPPED_CHAR_SCALE, swayX, bobY - 5f)
+                        }
+                    } else {
+                        val c = sprites.slotColor(slotId)
+                        batch.setColor(c.r, c.g, c.b, blinkAlpha)
+                        batch.draw(whitePixel, px + 8f + swayX, py - 36f - jumpLift + bobY, 24f, 34f)
+                    }
+                    if (bubble != null) {
+                        batch.setColor(1f, 1f, 1f, bubbleAlpha)
+                        drawSpriteFrame(bubble, px, py - jumpLift + bobY)
+                    }
+                    batch.setColor(Color.WHITE)
                 }
-                if (bubble != null) {
-                    batch.setColor(1f, 1f, 1f, 0.85f)
-                    drawSpriteFrame(bubble, px, py - jumpLift)
+            } else {
+                val isMoving = BotMoveDirection.isWalkAction(s.action) && s.action >= BotMoveDirection.WALK_MOVE_BASE ||
+                    BotMoveDirection.isRideAction(s.action) && s.action < BotMoveDirection.RIDE_IDLE_BASE
+                val layers = sprites.actorFrames(
+                    slotId = slotId,
+                    bomberId = s.bomberId,
+                    dir = s.lastMoveDir,
+                    isMoving = isMoving,
+                    isRiding = s.isRiding,
+                    animTimeSec = animTimeSec,
+                )
+
+                sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
+                    batch.setColor(1f, 1f, 1f, blinkAlpha)
+                    if (layers != null) {
+                        layers.first?.let { drawSpriteFrame(it, px, py - jumpLift) }
+                        layers.second?.let { drawSpriteFrame(it, px, py - jumpLift) }
+                    } else {
+                        val c = sprites.slotColor(slotId)
+                        batch.setColor(c.r, c.g, c.b, blinkAlpha)
+                        batch.draw(whitePixel, px + 8f, py - 36f - jumpLift, 24f, 34f)
+                    }
+                    batch.setColor(Color.WHITE)
                 }
-                batch.setColor(Color.WHITE)
             }
         }
+
+        // 被杀角色死亡动画（01 Die：挣扎 -> 倒地 -> 躺地闪烁直至消失）与水泡破裂动画（ExpKill / ExpLive）
+        for (fx in bridge.effects) {
+            when (fx) {
+                is VisualEffect.ActorDie -> {
+                    val layers = sprites.actorDieFrames(fx.slotId, fx.bomberId, fx.elapsedMs) ?: continue
+                    val px = boardX + fx.posX
+                    val py = boardY + fx.posY
+                    sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = fx.slotId) {
+                        batch.setColor(Color.WHITE)
+                        layers.first?.let { drawSpriteFrame(it, px, py) }
+                        layers.second?.let { drawSpriteFrame(it, px, py) }
+                    }
+                }
+                is VisualEffect.BubblePop -> {
+                    val popFrame = sprites.bubblePopFrame(fx.killed, fx.elapsedMs) ?: continue
+                    val px = boardX + fx.posX
+                    val py = boardY + fx.posY
+                    sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py + 0.5f, tieBreaker = 100) {
+                        batch.setColor(1f, 1f, 1f, BUBBLE_POP_ALPHA)
+                        drawSpriteFrame(popFrame, px, py)
+                        batch.setColor(Color.WHITE)
+                    }
+                }
+                else -> Unit
+            }
+        }
+    }
+
+    /**
+     * 对齐原版 `CGOBomber_DrawTrappedBubble`：
+     * - 前 12 tick（360ms）水泡包裹期间不晃动；
+     * - 完整包住后横向 `[-1, +1]px`（30 tick 周期）、纵向 `[-3, +3]px`（60 tick 周期）三角波漂浮。
+     */
+    private fun trappedSwayBob(elapsedMs: Float): Pair<Float, Float> {
+        if (elapsedMs < NexonBinSpriteRepository.BUBBLE_LOCK_WRAP_MS) return 0f to 0f
+        val tick = (elapsedMs / SimConfig.CLIENT_TICK_MS).toInt().coerceAtLeast(0)
+        val phaseY = (tick % 60) / 5
+        val bobY = (if (phaseY > 5) 9 - phaseY else phaseY - 3).toFloat()
+        val phaseX = (tick % 30) / 5
+        val swayX = (if (phaseX > 2) 4 - phaseX else phaseX - 1).toFloat()
+        return swayX to bobY
+    }
+
+    /**
+     * 对齐原版 `CGOBomber_Render` (`0x465194`) + `CGOBubble_Render` (`0x45CF30`)：
+     * - 单次 `CGOBubble_Render` 在前 150 tick（4.5s）使用 `128/256 (0.5)`，150..200 tick 线性升至 `256/256 (1.0)`；
+     * - 受困时原版在 `CGOBomber_DrawTrappedBubble` 与 `m_goBubble.visible` 分支各绘制一次水泡，
+     *   两次叠画等效透明度为 `1 - (1 - a)^2`（前 4.5s 为 **0.75**，随后渐浓至 **1.0**）。
+     */
+    private fun bubbleLockAlpha(elapsedMs: Float): Float {
+        val tick = (elapsedMs / SimConfig.CLIENT_TICK_MS).toInt().coerceAtLeast(0)
+        val singlePass = if (tick <= 150) {
+            128f / 256f
+        } else {
+            val raw = 128 + 110 * (tick - 150) / 50
+            raw.coerceAtMost(256) / 256f
+        }
+        val inv = 1f - singlePass
+        return 1f - inv * inv
+    }
+
+    private fun drawScaledSpriteFrame(
+        frame: SpriteFrame,
+        anchorX: Float,
+        anchorY: Float,
+        scale: Float,
+        offsetX: Float,
+        offsetY: Float,
+    ) {
+        // 以角色脚底水平中心 (anchorX + 20, anchorY) 为统一缩放原点，确保 Static/Adjust 双层严格对齐无错位
+        val drawX = (anchorX + 20f + offsetX) + (-frame.pivotX - 20f) * scale
+        val drawY = (anchorY + offsetY) - frame.pivotY * scale
+        batch.draw(
+            frame.region,
+            drawX,
+            drawY,
+            frame.width * scale,
+            frame.height * scale,
+        )
     }
 
     private fun bombFrameIndexFor(bombId: Int, animTimeSec: Float): Int =
@@ -777,6 +891,21 @@ class BattleRenderer : Disposable {
                     invuln = s.isRescueInvulnActive(sim.nowMs) || sim.nowMs < s.dismountInvulnUntilMs,
                     animTimeSec = animTimeSec,
                 )
+            }
+        }
+
+        for (fx in bridge.effects) {
+            if (fx !is VisualEffect.ActorDie) continue
+            val fid = NexonBinSpriteRepository.ACTOR_DIE_ACTION.frameIdAtElapsedMs(fx.elapsedMs, loop = false)
+            if (fid < 0 || fid == 13) continue
+            val px = boardX + fx.posX
+            val py = boardY + fx.posY
+            val color = sprites.slotColor(fx.slotId)
+            sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = fx.slotId) {
+                shape.setColor(color.r, color.g, color.b, 0.9f)
+                shape.rect(px + 6f, py - 12f, 28f, 10f)
+                shape.setColor(0.98f, 0.86f, 0.74f, 0.9f)
+                shape.circle(px + 10f, py - 7f, 7f)
             }
         }
     }
@@ -1130,5 +1259,8 @@ class BattleRenderer : Disposable {
         private const val BOMB_ANIM_FPS = 1000f / 180f
         // 对齐 Game/CAStage.bin 地图外边框厚度（10px：内凹1px + 灰脊2px + 暗斜边2px + 黑框4px + 浅蓝高光1px）
         private const val FRAME_PAD = 10
+        // 对齐 CA.exe CGOBomber_DrawTrappedBubble (85%) 与 CGOBubble_Render (196/256)
+        private const val TRAPPED_CHAR_SCALE = 0.85f
+        private const val BUBBLE_POP_ALPHA = 196f / 256f
     }
 }

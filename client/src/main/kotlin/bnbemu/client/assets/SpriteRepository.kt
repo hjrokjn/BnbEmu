@@ -37,6 +37,20 @@ interface SpriteRepository : Disposable {
     fun bombFrame(animTimeSec: Float): SpriteFrame? = null
     fun bombFrameAt(frameIndex: Int): SpriteFrame? = null
     fun bubbleFrame(animTimeSec: Float): SpriteFrame? = null
+
+    /**
+     * 原版 `Bomb/Bubble` `00 Lock` 动作：
+     * 前 12 tick（360ms）依次播放帧 `0 -> 1 -> 2`（水泡生成包裹），之后持续停留在帧 `6`（完整水泡）。
+     */
+    fun bubbleLockFrame(elapsedMs: Float): SpriteFrame? = null
+
+    /**
+     * 原版 `Bomb/Bubble` 破裂动作（12 tick = 360ms）：
+     * - `killed = true`：`02 ExpKill`（帧 `3 -> 4 -> 5`）；
+     * - `killed = false`：`01 ExpLive`（帧 `6 -> 7 -> 8`，被队友或针救出）。
+     */
+    fun bubblePopFrame(killed: Boolean, elapsedMs: Float): SpriteFrame? = null
+
     fun flameFrame(progress01: Float): SpriteFrame? = null
     fun flameActionFrame(actionId: Int, frameIndex: Int): SpriteFrame? = null
     fun flameActionLength(actionId: Int): Int = 0
@@ -53,6 +67,26 @@ interface SpriteRepository : Disposable {
         isMoving: Boolean,
         isRiding: Boolean,
         animTimeSec: Float,
+    ): Pair<SpriteFrame?, SpriteFrame?>? = null
+
+    /**
+     * 返回角色被困水泡内挣扎的 `(staticLayer, adjustLayer)` 双层精灵：
+     * 对齐原版 `25 Locked In` 与 `CGOBomber_DrawTrappedBubble`，每 4 tick（120ms）在 `Die` 帧 0/1 间切换。
+     */
+    fun actorTrappedFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
+    ): Pair<SpriteFrame?, SpriteFrame?>? = null
+
+    /**
+     * 返回角色被击杀后 `01 Die` 动画的 `(staticLayer, adjustLayer)` 双层精灵（共 92 tick = 2760ms）：
+     * 含挣扎、倒地、躺地闪烁（帧 13 为空帧）后消失；空帧或播完返回 `null`。
+     */
+    fun actorDieFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
     ): Pair<SpriteFrame?, SpriteFrame?>? = null
 
     fun groundColor(groundTileId: Int, row: Int, col: Int): Color

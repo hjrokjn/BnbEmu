@@ -103,4 +103,87 @@ class LocalPlayDriverTest {
         val expectedDuration = table!!.brokenAction(breakFx.blockTileId)!!.durationMs()
         assertEquals(expectedDuration, breakFx.durationMs, "BoxBreak duration should match ObjectTable Broken action")
     }
+
+    @Test
+    fun `presentation bridge tracks trapped timer and spawns ActorDie and BubblePop effects`() {
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val bridge = PresentationBridge()
+        bridge.syncImmediate(driver.sim)
+
+        val p0 = driver.sim.slots[0]
+        bridge.onActorTrapped(slotId = 0, posX = p0.posX, posY = p0.posY, attackerSlotId = 1)
+        assertEquals(0f, bridge.trappedElapsedMs(0))
+
+        bridge.updateEffects(450f)
+        assertEquals(450f, bridge.trappedElapsedMs(0))
+
+        // 被救出时清理受困计时并生成 ExpLive 水泡破裂
+        bridge.onActorRescued(slotId = 0, saverSlotId = 0, posX = p0.posX, posY = p0.posY)
+        assertEquals(0f, bridge.trappedElapsedMs(0))
+        val livePop = bridge.effects.filterIsInstance<VisualEffect.BubblePop>().lastOrNull()
+        assertNotNull(livePop)
+        assertFalse(livePop!!.killed)
+
+        // 再次被困后被击杀：同时生成 ExpKill 水泡破裂与 01 Die 死亡动画（2760ms）
+        bridge.onActorTrapped(slotId = 0, posX = p0.posX, posY = p0.posY, attackerSlotId = 1)
+        bridge.updateEffects(600f)
+        bridge.onActorDied(slotId = 0, killerSlotId = 1)
+
+        val killPop = bridge.effects.filterIsInstance<VisualEffect.BubblePop>().lastOrNull { it.killed }
+        val dieFx = bridge.effects.filterIsInstance<VisualEffect.ActorDie>().lastOrNull()
+        assertNotNull(killPop, "Expected BubblePop(killed=true) on trapped actor death")
+        assertNotNull(dieFx, "Expected ActorDie effect on actor death")
+        assertEquals(0, dieFx!!.slotId)
+        assertEquals(NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS, dieFx.durationMs)
+    }
+
+    @Test
+    fun `trapped player can crawl slowly at 1px per 60ms without placing bombs`() {
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 7)
+        val p0 = driver.sim.slots[0]
+        // 找到出生点周围一个合法可走方向，先走几步再原路折返，确保受困爬行前方无障碍
+        val probeDirs = listOf(
+            BotMoveDirection.DOWN to BotMoveDirection.UP,
+            BotMoveDirection.UP to BotMoveDirection.DOWN,
+            BotMoveDirection.RIGHT to BotMoveDirection.LEFT,
+            BotMoveDirection.LEFT to BotMoveDirection.RIGHT,
+        )
+        var crawlDir = BotMoveDirection.NONE
+        for ((goDir, backDir) in probeDirs) {
+            val sx = p0.posX
+            val sy = p0.posY
+            driver.setMoveDirection(goDir)
+            repeat(6) { driver.stepOneTick() }
+            if (kotlin.math.abs(p0.posX - sx) + kotlin.math.abs(p0.posY - sy) >= 10) {
+                crawlDir = backDir
+                break
+            }
+        }
+        assertNotEquals(BotMoveDirection.NONE, crawlDir, "Expected at least one walkable direction from spawn")
+
+        assertTrue(driver.sim.trapActor(slotId = 0))
+        assertTrue(p0.isTrapped)
+        val startX = p0.posX
+        val startY = p0.posY
+
+        // 被困期间按住移动并尝试放泡：每 2 tick(60ms) 缓慢移动 1px，10 tick(300ms) = 5px，且不能放泡
+        driver.setMoveDirection(crawlDir)
+        driver.queuePlaceBomb()
+        repeat(10) { driver.stepOneTick() }
+
+        assertTrue(p0.isTrapped)
+        assertEquals(0, driver.sim.activeBombCountForSlot(0), "trapped player must not place bombs")
+        val movedPx = kotlin.math.abs(p0.posX - startX) + kotlin.math.abs(p0.posY - startY)
+        assertEquals(5, movedPx, "trapped player should crawl 1px per 60ms (5px in 10 ticks)")
+        assertTrue(BotMoveDirection.isTrappedMoveAction(p0.action), "expected trapped move action 52..55, got ${p0.action}")
+
+        // 松开方向键后回到 56 (Locked In Stop) 且停止移动
+        driver.setMoveDirection(BotMoveDirection.NONE)
+        val stopX = p0.posX
+        val stopY = p0.posY
+        repeat(4) { driver.stepOneTick() }
+        assertEquals(stopX, p0.posX)
+        assertEquals(stopY, p0.posY)
+        assertEquals(BotMoveDirection.LOCKED_IN_STOP, p0.action)
+    }
 }
