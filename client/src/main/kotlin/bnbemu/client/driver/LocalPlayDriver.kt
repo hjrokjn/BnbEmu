@@ -16,7 +16,7 @@ import kotlin.random.Random
 
 /**
  * 本地可玩对局驱动器（单机版，不依赖网络协议）：
- * - 槽位 0 由本地玩家通过实时键盘输入控制（支持方向与放泡持续按住 + 放泡/使用道具边沿锁存）；
+ * - 槽位 0 由本地玩家通过实时键盘输入控制（放泡键按下瞬间立即触发一次，持续按住达到初始延迟后每 tick 立即放泡；支持快速点按边沿锁存）；
  * - 槽位 1..[botCount] 由服务端同源 [BotBrain] 驱动；
  * - 直接推进 [BattleSimulation]，保证碰撞、炸弹、道具、受困与胜负规则与服务端完全一致。
  */
@@ -29,9 +29,13 @@ class LocalPlayDriver(
     dtMs: Long = SimConfig.CLIENT_TICK_MS,
     val playerBomberId: Int = DEFAULT_PLAYER_BOMBER_ID,
     val botBomberId: Int = DEFAULT_BOT_BOMBER_ID,
+    bombRepeatDelayMs: Long = DEFAULT_BOMB_REPEAT_DELAY_MS,
 ) : BattleDriver {
 
     val botCount: Int = botCount.coerceIn(1, 7)
+
+    /** 长按放泡键在首次触发后、开始连发前的初始延迟（毫秒，对齐 Windows 按键重复延迟）。 */
+    val bombRepeatDelayMs: Long = bombRepeatDelayMs.coerceAtLeast(0L)
 
     override val mapTemplate: MapTemplate = resolveMapTemplate(mapName)
 
@@ -75,6 +79,7 @@ class LocalPlayDriver(
     private var bots: List<BotBrain> = emptyList()
     private var heldMoveDir: BotMoveDirection = BotMoveDirection.NONE
     private var heldPlaceBomb: Boolean = false
+    private var bombHoldElapsedMs: Long = 0L
     private var pendingPlaceBomb: Boolean = false
     private var pendingUseActiveItem: Boolean = false
     private var pendingActiveItemDir: BotMoveDirection = BotMoveDirection.NONE
@@ -88,8 +93,19 @@ class LocalPlayDriver(
         heldMoveDir = dir
     }
 
-    /** 更新本地玩家当前是否按住放水泡键（按住期间每 tick 尝试放泡，容量恢复时自动放出）。 */
+    /**
+     * 更新本地玩家当前是否按住放水泡键：
+     * - 按下瞬间立即触发一次；
+     * - 持续按住达到 [bombRepeatDelayMs] 后每 tick 立即尝试放泡；
+     * - 松开按键立即清空按住与延迟计时状态，下次按下重新即时触发。
+     */
     fun setPlaceBombHeld(held: Boolean) {
+        if (held && !heldPlaceBomb) {
+            pendingPlaceBomb = true
+            bombHoldElapsedMs = 0L
+        } else if (!held && heldPlaceBomb) {
+            bombHoldElapsedMs = 0L
+        }
         heldPlaceBomb = held
     }
 
@@ -125,6 +141,7 @@ class LocalPlayDriver(
         currentTick = 0
         heldMoveDir = BotMoveDirection.NONE
         heldPlaceBomb = false
+        bombHoldElapsedMs = 0L
         pendingPlaceBomb = false
         pendingUseActiveItem = false
         pendingActiveItemDir = BotMoveDirection.NONE
@@ -136,12 +153,17 @@ class LocalPlayDriver(
         if (sim.isFinished) return false
 
         val move = heldMoveDir
-        val placeBomb = pendingPlaceBomb || heldPlaceBomb
+        val repeatFire = heldPlaceBomb && bombHoldElapsedMs >= bombRepeatDelayMs
+        val placeBomb = pendingPlaceBomb || repeatFire
         val useItem = pendingUseActiveItem
         val itemDir = if (pendingActiveItemDir != BotMoveDirection.NONE) pendingActiveItemDir else move
         pendingPlaceBomb = false
         pendingUseActiveItem = false
         pendingActiveItemDir = BotMoveDirection.NONE
+
+        if (heldPlaceBomb && bombHoldElapsedMs < bombRepeatDelayMs) {
+            bombHoldElapsedMs += tickDtMs
+        }
 
         currentIntentDir = move
         currentSegmentSummary = buildString {
@@ -183,6 +205,8 @@ class LocalPlayDriver(
         const val DEFAULT_BOT_COUNT: Int = 3
         const val DEFAULT_BOT_BRAIN_ID: String = TacticalBotBrain.BRAIN_ID
         const val DEFAULT_MATCH_TIMEOUT_MS: Long = 180_000L
+        /** 默认长按放泡初始重复延迟（对齐 Windows 最短按键重复延迟 250ms）。 */
+        const val DEFAULT_BOMB_REPEAT_DELAY_MS: Long = 250L
         val DEFAULT_PLAYER_BOMBER_ID: Int = CharacterType.Sue.value
         val DEFAULT_BOT_BOMBER_ID: Int = CharacterType.PoshEvie.value
 

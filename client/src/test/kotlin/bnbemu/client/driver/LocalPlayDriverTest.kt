@@ -241,4 +241,48 @@ class LocalPlayDriverTest {
         driver.stepOneTick()
         assertEquals(0, driver.sim.activeBombCountForSlot(0), "reset/release must clear held bomb state")
     }
+
+    @Test
+    fun `holding place bomb waits for initial repeat delay then fires immediately`() {
+        val driver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 7,
+            dtMs = 30L,
+            bombRepeatDelayMs = 250L,
+        )
+
+        // 按下瞬间（第 1 tick，t=0ms）立即触发一次放泡
+        driver.setPlaceBombHeld(true)
+        driver.stepOneTick()
+        assertTrue(driver.currentSegmentSummary.contains("+BOMB"), "initial press should fire immediately")
+        assertEquals(1, driver.sim.activeBombCountForSlot(0))
+
+        // 持续按住但未达到 250ms 初始延迟（第 2..9 tick，累计 30ms..240ms）：不应重复触发
+        for (tick in 2..9) {
+            driver.stepOneTick()
+            assertFalse(
+                driver.currentSegmentSummary.contains("+BOMB"),
+                "tick $tick (${(tick - 1) * 30}ms) is still within 250ms initial repeat delay",
+            )
+        }
+
+        // 第 10 tick（t=270ms >= 250ms）起：后续每 tick 立即尝试放泡
+        for (tick in 10..12) {
+            driver.stepOneTick()
+            assertTrue(driver.currentSegmentSummary.contains("+BOMB"), "tick $tick should fire immediately after delay")
+        }
+
+        // 松开再重新按下：立即重置延迟并瞬间触发一次，随后再次进入初始延迟窗口
+        driver.setPlaceBombHeld(false)
+        driver.stepOneTick()
+        assertFalse(driver.currentSegmentSummary.contains("+BOMB"))
+
+        driver.setPlaceBombHeld(true)
+        driver.stepOneTick()
+        assertTrue(driver.currentSegmentSummary.contains("+BOMB"), "re-pressing after release must fire immediately")
+        driver.stepOneTick()
+        assertFalse(driver.currentSegmentSummary.contains("+BOMB"), "re-pressing must restart initial repeat delay")
+    }
 }
