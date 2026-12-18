@@ -93,7 +93,7 @@ object BattleFeatureEncoder {
                     TileKind.BOX -> out[offset + 1 * plane + cell] = 1f
                     TileKind.MOVABLE_BOX -> out[offset + 2 * plane + cell] = 1f
                     TileKind.PASSABLE_HIDE -> out[offset + 3 * plane + cell] = 1f
-                    TileKind.BARBED_WIRE -> out[offset + 12 * plane + cell] = 1f
+                    TileKind.BARBED_WIRE, TileKind.BREAKING_BOX -> out[offset + 12 * plane + cell] = 1f
                     TileKind.EMPTY -> Unit
                 }
                 if (view.hasBombAt(r, c)) {

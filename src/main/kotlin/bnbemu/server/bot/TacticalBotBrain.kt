@@ -1737,7 +1737,9 @@ class TacticalBotBrain(
             val c = obs.groundItemColAt(i)
             if (!obs.inBounds(r, c)) continue
             val cell = r * cols + c
-            if (hazard.terrain[cell] != BotHazardModel.TERRAIN_EMPTY) continue
+            if (hazard.terrain[cell] != BotHazardModel.TERRAIN_EMPTY &&
+                hazard.terrain[cell] != BotHazardModel.TERRAIN_BREAKING_BOX
+            ) continue
             val cat = obs.groundItemCategoryAt(i)
             val itemType = obs.groundItemTypeAt(i)
             val groundKind = BattleAttrCatalog.activeItemKind(itemType)
@@ -1809,7 +1811,8 @@ class TacticalBotBrain(
                 val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
-                if (hazard.terrain[nCell] == BotHazardModel.TERRAIN_EMPTY &&
+                val nt = hazard.terrain[nCell]
+                if ((nt == BotHazardModel.TERRAIN_EMPTY || nt == BotHazardModel.TERRAIN_BREAKING_BOX) &&
                     hazard.bombAtCell[nCell] < 0 &&
                     nextVal > itemField[nCell]
                 ) {
@@ -1847,7 +1850,10 @@ class TacticalBotBrain(
         var tail = 0
         var qSize = 0
         for (cell in 0 until cellCount) {
-            if (hazard.terrain[cell] != BotHazardModel.TERRAIN_EMPTY || hazard.bombAtCell[cell] >= 0) continue
+            val tc = hazard.terrain[cell]
+            if ((tc != BotHazardModel.TERRAIN_EMPTY && tc != BotHazardModel.TERRAIN_BREAKING_BOX) ||
+                hazard.bombAtCell[cell] >= 0
+            ) continue
             val hits = hazard.countNewBoxesHitAt(cell, power)
             if (hits <= 0) continue
             if (!hazard.hasLocalEscapeForBomb(cell, power, maxEscapeSteps, canPassBox, avoidObstacles = false)) continue
@@ -1890,7 +1896,8 @@ class TacticalBotBrain(
                 val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
-                if (hazard.terrain[nCell] == BotHazardModel.TERRAIN_EMPTY &&
+                val nt = hazard.terrain[nCell]
+                if ((nt == BotHazardModel.TERRAIN_EMPTY || nt == BotHazardModel.TERRAIN_BREAKING_BOX) &&
                     hazard.bombAtCell[nCell] < 0 &&
                     nextVal > boxField[nCell]
                 ) {
@@ -1956,7 +1963,10 @@ class TacticalBotBrain(
                     if (nr !in 0 until rows || nc !in 0 until cols) continue
                     val nCell = nr * cols + nc
                     if (enemyBfsDist[nCell] != INF_DIST) continue
-                    if (hazard.terrain[nCell] != BotHazardModel.TERRAIN_EMPTY || hazard.bombAtCell[nCell] >= 0) continue
+                    val nt = hazard.terrain[nCell]
+                    if ((nt != BotHazardModel.TERRAIN_EMPTY && nt != BotHazardModel.TERRAIN_BREAKING_BOX) ||
+                        hazard.bombAtCell[nCell] >= 0
+                    ) continue
                     enemyBfsDist[nCell] = dist + 1
                     bfsQueue[tail++] = nCell
                 }
@@ -2786,7 +2796,10 @@ class TacticalBotBrain(
                 val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
-                if (hazard.terrain[nCell] == BotHazardModel.TERRAIN_EMPTY && distToEnemy[nCell] == INF_DIST) {
+                val nt = hazard.terrain[nCell]
+                if ((nt == BotHazardModel.TERRAIN_EMPTY || nt == BotHazardModel.TERRAIN_BREAKING_BOX) &&
+                    distToEnemy[nCell] == INF_DIST
+                ) {
                     distToEnemy[nCell] = nd
                     bfsQueue[tail++] = nCell
                 }
@@ -2872,7 +2885,7 @@ class TacticalBotBrain(
                 val nCell = nr * cols + nc
                 if (safeDist[nCell] != INF_DIST) continue
                 if (BotHazardModel.blocksMove(g.terrain[nCell])) continue
-                if (g.terrain[nCell] == BotHazardModel.TERRAIN_BOX && !canPassBox) continue
+                if ((g.terrain[nCell] == BotHazardModel.TERRAIN_BOX || g.terrain[nCell] == BotHazardModel.TERRAIN_BREAKING_BOX) && !canPassBox) continue
                 if (g.bombAtCell[nCell] >= 0) continue
                 safeDist[nCell] = nd
                 bfsQueue[tail++] = nCell
@@ -3007,7 +3020,8 @@ class TacticalBotBrain(
         var c = c0 + dc
         while (r != r1 || c != c1) {
             val idx = r * g.cols + c
-            if (g.terrain[idx] != BotHazardModel.TERRAIN_EMPTY) return false
+            val t = g.terrain[idx]
+            if (t != BotHazardModel.TERRAIN_EMPTY && t != BotHazardModel.TERRAIN_BREAKING_BOX) return false
             r += dr
             c += dc
         }

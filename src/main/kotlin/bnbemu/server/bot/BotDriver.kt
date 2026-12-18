@@ -309,7 +309,7 @@ class BotBattleRunner(
             }
             val sim = battle.sim
             val canPassBox = sim.slot(bot.slotId)?.stats?.canPassBox ?: false
-            val cellOk = sim.board.isWalkable(row, col) || (canPassBox && sim.board.isDestructible(row, col))
+            val cellOk = sim.board.isWalkable(row, col) || (canPassBox && sim.board.isBoxOrBreaking(row, col))
             if (!cellOk) {
                 Logger.warn(
                     "[BattleAudit][BotAnomaly] +${battle.elapsedAuditMs()}ms slot=${bot.slotId} " +

@@ -1377,6 +1377,7 @@ object LlmDuelCli {
                         if (hp in 2..9) ('0' + hp) else 'B'
                     }
                     obs0.tileKindAt(r, c) == TileKind.BARBED_WIRE -> '~'
+                    obs0.tileKindAt(r, c) == TileKind.BREAKING_BOX -> ':'
                     obs0.hasItemAt(r, c) -> 'I'
                     else -> '.'
                 }

@@ -1803,7 +1803,7 @@ class BattleSession(
         when (flag) {
             0 -> {
                 val serverHadBox = sim.board.isDestructible(row, col)
-                sim.onBoxDestroyed(row, col)
+                sim.onBoxDestroyed(row, col, nowMs = nowMs)
                 if (itemSeq in 0 until 0xFFFF) {
                     sim.board.onClientReportedGroundItem(itemSeq = itemSeq, row = row, col = col, nowMs = nowMs)
                 }

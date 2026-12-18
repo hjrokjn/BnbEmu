@@ -50,6 +50,13 @@ data class SimConfig(
     val boxPushHoldMs: Long = DEFAULT_BOX_PUSH_HOLD_MS,
     /** 可移动箱子单格滑行动画时长（ms，对齐 CA.exe `CGOTileMovableBox::Update` `sub_4770DE` 4px/帧 × 10 帧 = 300ms）。 */
     val boxSlideMs: Long = DEFAULT_BOX_SLIDE_MS,
+    /**
+     * 方块缺少 `ObjectTable.bin` 精确 `Broken` 动作时的兜底破坏阻挡时长（ms）。
+     * 含真实 `blockTileId` 的箱子始终优先使用 [bnbemu.data.ObjectTableCatalog.brokenDurationMsOf] 逐砖精确时长（210~540ms）。
+     */
+    val defaultBoxBreakMs: Long = DEFAULT_BOX_BREAK_MS,
+    /** 是否启用破箱 `Broken` 动画碰撞阻挡期（对齐 CA.exe `sub_476F31`/`sub_476E27`；置 false 可退回旧的当帧解锁行为）。 */
+    val enableBoxBreakDelay: Boolean = true,
     /** 飞/踢水泡落地后的续命引信（ms）。 */
     val defaultLandingFuseMs: Long = 2_000L,
     /**
@@ -86,6 +93,8 @@ data class SimConfig(
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
         const val DEFAULT_BOX_SLIDE_MS = 300L
+        /** 缺少 `ObjectTable.bin` `Broken` 动作时的兜底破箱阻挡时长（12 帧 × 30ms = 360ms）。 */
+        const val DEFAULT_BOX_BREAK_MS = 360L
         const val DEFAULT_LAUNCHED_BOMB_ACTIVATION_DELAY_MS = 500L
         const val DEFAULT_DEATH_DROP_PERCENT = BattleAttrCatalog.DEFAULT_DEATH_DROP_PERCENT
         const val CELL_PX = 40

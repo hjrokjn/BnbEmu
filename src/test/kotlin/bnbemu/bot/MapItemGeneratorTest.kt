@@ -212,12 +212,16 @@ class MapItemGeneratorTest {
         assertEquals(1, board.hiddenItemTypeAt(0, 1))
         assertEquals(-1, board.itemSeqAt(0, 1))
 
-        // 无真人客户端，直接由服务端水泡引爆炸毁 (0,1) 箱子
+        // 无真人客户端，直接由服务端水泡引爆炸毁 (0,1) BoxOrange (#308, 450ms)：
+        // 当帧立即揭示隐藏道具并进入 BREAKING_BOX，动画播完后解锁通行
         board.explodeAt(centerRow = 0, centerCol = 2, power = 1, nowMs = 1_000L)
-        assertTrue(board.isWalkable(0, 1), "爆炸后箱子格必须立即变为可通行")
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(0, 1), "爆炸当帧应进入 BREAKING_BOX")
+        assertFalse(board.isWalkable(0, 1), "Broken 动画播完前应继续阻挡通行")
         assertEquals(0, board.itemSeqAt(0, 1), "无头模式下爆炸应直接揭晓隐藏道具")
         assertEquals(1, board.itemTypeAt(0, 1))
         assertEquals(BattleItemCategory.POWER, board.itemCategoryAt(0, 1))
+        board.advanceBreakingBoxes(1_000L + bnbemu.data.ObjectTableCatalog.brokenDurationMsOf(308))
+        assertTrue(board.isWalkable(0, 1), "Broken 动画播完后箱子格必须变为可通行")
 
         // 若稍后有客户端补发 op 154 action=4 (含 itemSeq=0)，不得重复生成
         assertEquals(-2, board.onClientReportedGroundItem(itemSeq = 0, row = 0, col = 1, nowMs = 1_020L))
@@ -334,22 +338,31 @@ class MapItemGeneratorTest {
         assertEquals(0, board.hiddenItemSeqAt(0, 1))
         assertEquals(2, board.hiddenItemTypeAt(0, 1))
 
-        // 2) 从 (0,0) 引爆 power=1，恰好炸毁新位置 (0,1) 的可移动箱（不波及 (0,2)），爆出 itemType=2
+        // 2) 从 (0,0) 引爆 power=1，恰好炸毁新位置 (0,1) 的可移动箱 BoxGray (#307, 210ms)，爆出 itemType=2
         assertEquals(TileKind.MOVABLE_BOX, board.tileKindAt(0, 1))
         board.explodeAt(centerRow = 0, centerCol = 0, power = 1, nowMs = 600L)
-        assertTrue(board.isWalkable(0, 1))
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(0, 1))
+        assertFalse(board.isWalkable(0, 1))
+        assertEquals(210, board.boxBreakRemainingMsAt(0, 1, nowMs = 600L))
         assertEquals(0, board.itemSeqAt(0, 1))
         assertEquals(2, board.itemTypeAt(0, 1))
+        board.advanceBreakingBoxes(600L + 210L)
+        assertTrue(board.isWalkable(0, 1))
 
-        // 3) 两次炸击 (0,2) 的 2 耐久箱：第 1 次仍阻挡，第 2 次炸毁爆出 itemType=3
+        // 3) 两次炸击 (0,2) 的 2 耐久箱：第 1 次仍阻挡，第 2 次炸毁爆出 itemType=3 并在 Broken 动画后解锁
         board.explodeAt(centerRow = 0, centerCol = 1, power = 1, nowMs = 700L)
         assertFalse(board.isWalkable(0, 2), "2 耐久箱首次被炸后应仍存活")
         assertEquals(-1, board.itemSeqAt(0, 2))
 
         board.explodeAt(centerRow = 0, centerCol = 1, power = 1, nowMs = 1_400L)
-        assertTrue(board.isWalkable(0, 2), "2 耐久箱第二次被炸后应销毁")
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(0, 2), "2 耐久箱第二次被炸后应进入破坏动画")
         assertEquals(1, board.itemSeqAt(0, 2))
         assertEquals(3, board.itemTypeAt(0, 2))
+        val dur310 = bnbemu.data.ObjectTableCatalog.brokenDurationMsOf(310).let {
+            if (it > 0L) it else bnbemu.server.sim.SimConfig.DEFAULT_BOX_BREAK_MS
+        }
+        board.advanceBreakingBoxes(1_400L + dur310)
+        assertTrue(board.isWalkable(0, 2), "2 耐久箱破箱动画结束后应解锁通行")
     }
 
     @Test

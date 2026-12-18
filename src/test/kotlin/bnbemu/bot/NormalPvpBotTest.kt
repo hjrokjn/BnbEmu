@@ -537,13 +537,13 @@ class NormalPvpBotTest {
         runner.init(t0)
         battle.onIntroFinished()
 
-        // 1) 右侧是障碍格：Bot 推进 10 帧仍被挡在原格，不得穿透，且发出 idleAction (14)
+        // 1) 右侧是障碍格：Bot 推进 10 帧仍被挡在原格，不得穿透，且保持顶墙行走动画 moveAction (22)
         repeat(10) { i ->
             runner.tick(nowMs = t0 + (i + 1) * 30L, dtMs = 30L)
         }
         val state = battle.slotState(botSlot)!!
         assertEquals(openCell.toBomberPixel().first, state.posX, "遇墙不得穿格")
-        assertEquals(BotMoveDirection.RIGHT.idleAction, sentActions.last())
+        assertEquals(BotMoveDirection.RIGHT.moveAction, sentActions.last())
 
         // 2) 禁止直接在障碍格放泡
         assertEquals(-1, battle.placeBotBomb(botSlot, gridRow = wallRow, gridCol = wallCol))
@@ -737,7 +737,7 @@ class NormalPvpBotTest {
     }
 
     @Test
-    fun `BotDriver reports actual nudge axis action and keeps full speed at 33ms and 200ms ticks`() {
+    fun `BotDriver keeps input moveAction when corner-nudging`() {
         val villageRef = MapCatalog.refByName("Village10")!!
         val villageTpl = MapCatalog.byName.getValue("Village10")
         // 找一处上方两格为 [空格, 墙]、下方两格为 [空格, 空格] 的拐角：bot 从上方偏 10px 向右挤，触发向下对齐
@@ -780,7 +780,9 @@ class NormalPvpBotTest {
         battle.onIntroFinished()
 
         runner.tick(nowMs = t0 + 33L, dtMs = 33L)
-        assertEquals(BotMoveDirection.DOWN.moveAction, sentActions.single(), "向下贴边滑移时 UDP action 必须报 DOWN(23) 而非 RIGHT(22)")
+        val state = battle.slotState(botSlot)!!
+        assertTrue(state.posY > startPx.second, "拐角偏心向右挤应触发向下滑移 (posY=${state.posY}, startY=${startPx.second})")
+        assertEquals(BotMoveDirection.RIGHT.moveAction, sentActions.single(), "向下贴边滑移时 UDP action 应保持按键朝向 RIGHT(22)")
     }
 
     @Test
@@ -991,10 +993,10 @@ class NormalPvpBotTest {
 
         assertNull(battle.getBomb(204))
         assertNull(battle.getBomb(103), "真人泡 103 必须同帧随 Bot 泡 204 一起引爆，不再滞留至 2.5s 后穿透二层箱")
-        assertTrue(battle.sim.board.isWalkable(rowClear, c0 + 2), "第一层箱 (rowClear, c0+2) 应被炸毁")
+        assertEquals(bnbemu.data.TileKind.BREAKING_BOX, battle.sim.board.tileKindAt(rowClear, c0 + 2), "第一层箱 (rowClear, c0+2) 应被炸毁并进入破坏动画")
         assertTrue(battle.sim.board.isDestructible(rowClear, c0 + 3), "两阶段连锁下第二层箱 (rowClear, c0+3) 必须保持完好")
 
-        // 客户端稍后补发 op 126 消除第一层箱，并推进到原 103 到期时刻，第二层箱依然完好
+        // 客户端稍后补发 op 126 消除第一层箱，并推进到原 103 到期时刻，第二层箱依然完好且第一层箱已解锁通行
         val op126 = encodeReq {
             Encode1(rowClear)
             Encode1(c0 + 2)
@@ -1004,6 +1006,7 @@ class NormalPvpBotTest {
         with(DestroyBoxReq) { op126.handle(cs) }
         ch.advanceTimeBy(2_600L, TimeUnit.MILLISECONDS)
         ch.runPendingTasks()
+        assertTrue(battle.sim.board.isWalkable(rowClear, c0 + 2), "破箱动画结束后第一层箱应解锁通行")
         assertTrue(battle.sim.board.isDestructible(rowClear, c0 + 3), "原真人泡到期时刻后第二层箱仍不得被幽灵引爆破坏")
     }
 }

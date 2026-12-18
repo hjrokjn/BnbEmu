@@ -99,6 +99,12 @@ interface BattleObservationView {
     /** 可移动箱子单格滑行动画剩余毫秒（`0` = 非滑行中或无可移动箱）。 */
     fun boxSlideRemainingMsAt(row: Int, col: Int): Int = 0
 
+    /** 可破坏方块若被炸毁时的 `Broken` 动画阻挡时长（ms；非可破坏格返回 `0`）。 */
+    fun boxBreakDurationMsAt(row: Int, col: Int): Int = 0
+
+    /** 正在播放 `Broken` 破坏动画格（[TileKind.BREAKING_BOX]）距解除通行阻挡的剩余毫秒（`0` = 非破箱中）。 */
+    fun boxBreakRemainingMsAt(row: Int, col: Int): Int = 0
+
     /** 判定槽位能否将 `(boxRow, boxCol)` 处的可移动箱子沿 `dir` 推入下一格（与仿真规则一致）。 */
     fun canPushMovableBox(slotId: Int, boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean {
         if (dir == BotMoveDirection.NONE || slotCanPassBox(slotId)) return false
@@ -132,7 +138,7 @@ interface BattleObservationView {
     fun isPassableForSlot(slotId: Int, row: Int, col: Int): Boolean {
         if (!inBounds(row, col) || hasBombAt(row, col)) return false
         val kind = tileKindAt(row, col)
-        return kind.walkable || (slotCanPassBox(slotId) && kind.destructible)
+        return kind.walkable || (slotCanPassBox(slotId) && (kind.destructible || kind == TileKind.BREAKING_BOX))
     }
 
     /** 逐格危险时间（ms）：`-1` 安全，`0` 当前燃烧或同帧即爆，`>0` 距最早水柱（含连锁）剩余毫秒。 */

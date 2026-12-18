@@ -28,9 +28,16 @@ enum class TileKind(
      * 客户端依据 `Data[1]` 的 4 个方向字节判定能否进入（`sub_478376`），火焰则只按 `Data[0]` 传播；
      * 因此 `Line01..04` / `PoliceLine01..04` 这类铁丝网，以及实心 `IceHouse00/02/06/08`、
      * `Building00/02/06/08`、`Coral` 等「可通行类里的实心变体」都属于这一档。
-     * 新增值必须放在枚举末尾，避免改变已有 ordinal（`SimBoard` 用它存扁平数组）。
      */
     BARBED_WIRE(walkable = false, destructible = false, blocksFlame = false),
+    /**
+     * 已被炸毁、正在播放 `Broken` 破坏动画的方块残骸（对齐 CA.exe `sub_476F31`/`sub_476E27`）：
+     * - 爆炸当帧已调用 `sub_5608CF(_, 0)` 清除挡火标志（`blocksFlame = false`），后续水柱与飞镖可直接穿透；
+     * - 不可再被二次扣血、破坏或推动（`destructible = false`）；
+     * - 在 `Broken` 动画播完调用 `sub_5606C6` 前仍维持格子碰撞阻挡（`walkable = false`），播完后转为 [EMPTY]。
+     * 新增值必须放在枚举末尾，避免改变已有 ordinal（`SimBoard` 用它存扁平数组）。
+     */
+    BREAKING_BOX(walkable = false, destructible = false, blocksFlame = false),
 }
 
 /**

@@ -8,6 +8,7 @@ import bnbemu.client.driver.BattleDriver
 import bnbemu.client.driver.LocalPlayDriver
 import bnbemu.client.render.BattleRenderer
 import bnbemu.client.render.RenderDebugOptions
+import bnbemu.data.ObjectTableCatalog
 import bnbemu.server.bot.BotMoveDirection
 import com.badlogic.gdx.Gdx
 import com.badlogic.gdx.Input
@@ -32,7 +33,13 @@ class BattleScreen(
     private val bridge = PresentationBridge(
         boxBreakDurationMsProvider = { blockTileId ->
             val ms = sprites.boxBreakDurationMs(blockTileId)
-            if (ms > 0f) ms else PresentationBridge.DEFAULT_BOX_BREAK_MS
+            when {
+                ms > 0f -> ms
+                blockTileId >= 0 -> ObjectTableCatalog.brokenDurationMsOf(blockTileId).let {
+                    if (it > 0L) it.toFloat() else PresentationBridge.DEFAULT_BOX_BREAK_MS
+                }
+                else -> PresentationBridge.DEFAULT_BOX_BREAK_MS
+            }
         },
         audio = audio,
     )

@@ -221,7 +221,7 @@ class BattleRenderer : Disposable {
             for (r in 0 until sim.height) {
                 for (c in 0 until sim.width) {
                     val kind = board.tileKindAt(r, c)
-                    if (kind == TileKind.EMPTY) continue
+                    if (kind == TileKind.EMPTY || kind == TileKind.BREAKING_BOX) continue
                     val initTile = tpl.initialTileAt(r, c)
                     if (kind == TileKind.WALL && !initTile.isBlockAnchor) continue
                     val blockId = board.blockTileIdAt(r, c)
@@ -258,7 +258,7 @@ class BattleRenderer : Disposable {
                 for (r in 0 until sim.height) {
                     for (c in 0 until sim.width) {
                         val kind = board.tileKindAt(r, c)
-                        if (kind == TileKind.EMPTY || kind == TileKind.BARBED_WIRE) continue
+                        if (kind == TileKind.EMPTY || kind == TileKind.BARBED_WIRE || kind == TileKind.BREAKING_BOX) continue
                         val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
                         val x = boardX + c * cellPx + (slideOffset?.first ?: 0f)
                         val y = boardY + r * cellPx + (slideOffset?.second ?: 0f)
@@ -605,7 +605,7 @@ class BattleRenderer : Disposable {
         for (r in 0 until sim.height) {
             for (c in 0 until sim.width) {
                 val kind = board.tileKindAt(r, c)
-                if (kind == TileKind.EMPTY) continue
+                if (kind == TileKind.EMPTY || kind == TileKind.BREAKING_BOX) continue
                 val initTile = tpl.initialTileAt(r, c)
                 if (kind == TileKind.WALL && !initTile.isBlockAnchor) continue
                 val blockId = board.blockTileIdAt(r, c)
@@ -937,7 +937,7 @@ class BattleRenderer : Disposable {
         for (r in 0 until sim.height) {
             for (c in 0 until sim.width) {
                 val kind = board.tileKindAt(r, c)
-                if (kind == TileKind.EMPTY) continue
+                if (kind == TileKind.EMPTY || kind == TileKind.BREAKING_BOX) continue
                 val blockId = board.blockTileIdAt(r, c)
                 val hp = board.tileHpAt(r, c)
                 val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
@@ -1066,7 +1066,7 @@ class BattleRenderer : Disposable {
                 shape.rect(x + 8f, y + 12f, 4f, 16f)
                 shape.rect(x + 28f, y + 12f, 4f, 16f)
             }
-            TileKind.EMPTY -> Unit
+            TileKind.EMPTY, TileKind.BREAKING_BOX -> Unit
         }
     }
 

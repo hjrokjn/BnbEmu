@@ -841,10 +841,10 @@ internal class BotSippNavigator {
                 if (avoidObstacles && hazard.hasObstacle[nCell]) continue
 
                 var minPassDepMs = arriveMs
-                if (t == BotHazardModel.TERRAIN_BOX && !canPassBox) {
-                    val destroyT = hazard.boxDestroyMs[nCell]
-                    if (destroyT >= BotHazardModel.INF_TIME) continue
-                    minPassDepMs = max(minPassDepMs, destroyT + 1)
+                if ((t == BotHazardModel.TERRAIN_BOX || t == BotHazardModel.TERRAIN_BREAKING_BOX) && !canPassBox) {
+                    val walkableT = hazard.boxWalkableMs[nCell]
+                    if (walkableT >= BotHazardModel.INF_TIME) continue
+                    minPassDepMs = max(minPassDepMs, walkableT)
                 }
                 val bIdx = hazard.bombAtCell[nCell]
                 if (bIdx >= 0) {
@@ -1207,18 +1207,32 @@ internal class BotSippNavigator {
                 val nc = c + BotHazardModel.DIR_DC[d]
                 if (nr !in 0 until rows || nc !in 0 until cols) continue
                 val nCell = nr * cols + nc
-                if (!hazard.isPassableAt(nCell, arriveMs, canPassBox, avoidObstacles = true)) continue
+                val t = hazard.terrain[nCell]
+                if (BotHazardModel.blocksMove(t)) continue
+                if (hazard.hasObstacle[nCell]) continue
+
+                // 若目标格当前被碎裂中/即将摧毁的箱子或水泡阻挡，允许在当前安全格原地等待至最早可通行时刻再出发
+                var minPassDepMs = arriveMs
+                if ((t == BotHazardModel.TERRAIN_BOX || t == BotHazardModel.TERRAIN_BREAKING_BOX) && !canPassBox) {
+                    val walkableT = hazard.boxWalkableMs[nCell]
+                    if (walkableT >= BotHazardModel.INF_TIME) continue
+                    minPassDepMs = max(minPassDepMs, walkableT)
+                }
+                val bIdx = hazard.bombAtCell[nCell]
+                if (bIdx >= 0) {
+                    minPassDepMs = max(minPassDepMs, hazard.bombExplodeMs[bIdx] + 1)
+                }
 
                 val exitMs = BotHazardModel.railExitHurtboxMs(d, stepMs)
                 val enterMs = BotHazardModel.railEnterHurtboxMs(d, stepMs)
-                if (arriveMs + exitMs > effSafeEndU) continue
+                if (minPassDepMs + exitMs > effSafeEndU) continue
 
                 val nBase = hazard.intervalBase(nCell)
                 val nCnt = hazard.safeIntervalCount[nCell].toInt()
                 for (k in 0 until nCnt) {
                     val lv = hazard.safeStartFlat[nBase + k]
                     val rv = hazard.safeEndFlat[nBase + k]
-                    var depMs = arriveMs
+                    var depMs = minPassDepMs
                     if (lv > invulnEndMs) {
                         if (effSafeEndU < lv) continue
                         depMs = max(depMs, lv - enterMs)
@@ -1336,11 +1350,27 @@ internal class BotSippNavigator {
                 val nCell = nr * cols + nc
                 if (standDist[nCell] >= 0) continue
                 if (avoidOverwrite != null && avoidOverwrite[nCell]) continue
-                if (!hazard.isPassableAt(nCell, curArr, canPassBox, avoidObstacles)) continue
+                var depMs = curArr
+                if (!hazard.isPassableAt(nCell, curArr, canPassBox, avoidObstacles)) {
+                    // 非起点步遇到碎裂中/预计会被摧毁的箱子时，允许等待其变为可通行后再推进；
+                    // 起点步保持严格立即可通行，避免把脚下第一步误算为可滞留等待的安全转移
+                    val t = hazard.terrain[nCell]
+                    if (!isAlignedOrigin &&
+                        (t == BotHazardModel.TERRAIN_BREAKING_BOX || t == BotHazardModel.TERRAIN_BOX) &&
+                        !canPassBox &&
+                        (!avoidObstacles || !hazard.hasObstacle[nCell]) &&
+                        hazard.bombAtCell[nCell] < 0 &&
+                        hazard.boxWalkableMs[nCell] < BotHazardModel.INF_TIME
+                    ) {
+                        depMs = max(curArr, hazard.boxWalkableMs[nCell])
+                    } else {
+                        continue
+                    }
+                }
                 if (hazard.isCellUnsafeEver(nCell)) continue
 
                 standDist[nCell] = d + 1
-                standArriveMs[nCell] = curArr + stepMs
+                standArriveMs[nCell] = depMs + stepMs
                 standFirstDir[nCell] = if (curFirstDir < 0) dir else curFirstDir
                 standFirstWaypoint[nCell] = if (curFirstDir < 0) nCell else curFirstWp
                 standQueue[tail++] = nCell

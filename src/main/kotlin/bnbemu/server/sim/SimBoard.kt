@@ -4,6 +4,7 @@ import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
 import bnbemu.data.InitialCellTile
 import bnbemu.data.MapTemplate
+import bnbemu.data.ObjectTableCatalog
 import bnbemu.data.TileKind
 import bnbemu.server.PrecomputedMapItems
 import kotlin.collections.iterator
@@ -18,6 +19,8 @@ class SimBoard(
     val width: Int,
     val height: Int,
     var flameWindowMs: Long = DEFAULT_FLAME_WINDOW_MS,
+    var defaultBoxBreakMs: Long = SimConfig.DEFAULT_BOX_BREAK_MS,
+    var enableBoxBreakDelay: Boolean = true,
 ) {
     val cellCount: Int = width * height
 
@@ -34,6 +37,12 @@ class SimBoard(
     private val movableBoxSeqAtCell = IntArray(cellCount) { -1 }
     /** 可移动箱子单格滑行动画结束时刻（ms）；`nowMs < boxSlideUntilAtCell[idx]` 时客户端 `sub_54CABA` 拒绝再次推动该箱。 */
     private val boxSlideUntilAtCell = LongArray(cellCount)
+    /** 正在播放 `Broken` 破坏动画的方块碰撞解锁时刻（ms）与紧凑活跃列表（零堆分配推进）。 */
+    private val breakingBoxUntilAtCell = LongArray(cellCount)
+    private val breakingBoxCells = IntArray(cellCount)
+    private val breakingBoxPosInList = IntArray(cellCount) { -1 }
+    var activeBreakingBoxCount: Int = 0
+        private set
     private val hiddenItemSeq = ShortArray(cellCount) { -1 }
     private val hiddenItemType = ShortArray(cellCount) { -1 }
 
@@ -136,6 +145,12 @@ class SimBoard(
         flameOwnerAt.fill(-1)
         obstacleAtCell.fill(-1)
         boxSlideUntilAtCell.fill(0L)
+        for (i in 0 until activeBreakingBoxCount) {
+            val idx = breakingBoxCells[i]
+            breakingBoxUntilAtCell[idx] = 0L
+            breakingBoxPosInList[idx] = -1
+        }
+        activeBreakingBoxCount = 0
         for (i in 0 until activeItemCount) {
             val idx = activeItemCells[i]
             itemSeqAtCell[idx] = -1
@@ -165,6 +180,63 @@ class SimBoard(
     fun isWalkable(row: Int, col: Int): Boolean = tileKindAt(row, col).walkable
 
     fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
+
+    /** 是否为可破坏箱子或正在碎裂的箱子残骸（供穿箱载具 `canPassBox` 与 `alreadyInCell` 脱离判定）。 */
+    fun isBoxOrBreaking(row: Int, col: Int): Boolean {
+        val kind = tileKindAt(row, col)
+        return kind.destructible || kind == TileKind.BREAKING_BOX
+    }
+
+    /** 按 `blockTileId` 解析破箱 `Broken` 动画阻挡时长（ms）；优先查 `ObjectTable.bin` 精确逐砖帧数。 */
+    fun resolveBoxBreakDurationMs(blockId: Int): Long {
+        if (!enableBoxBreakDelay) return 0L
+        if (blockId >= 0) {
+            val exact = ObjectTableCatalog.brokenDurationMsOf(blockId)
+            if (exact > 0L) return exact
+        }
+        return defaultBoxBreakMs.coerceAtLeast(0L)
+    }
+
+    /** 查询指定格当前完好箱子若被炸毁时的 `Broken` 动画阻挡时长（ms，非可破坏格返回 `0L`）。 */
+    fun boxBreakDurationMsAt(row: Int, col: Int): Long {
+        if (!inBounds(row, col)) return 0L
+        val idx = cellIndex(row, col)
+        if (!TILE_KINDS[tileKindOrd[idx].toInt()].destructible) return 0L
+        return resolveBoxBreakDurationMs(blockTileId[idx].toInt())
+    }
+
+    /** 查询正在播放 `Broken` 动画格距解锁通行的剩余毫秒数（非破箱中或越界返回 `0`）。 */
+    fun boxBreakRemainingMsAt(row: Int, col: Int, nowMs: Long): Int {
+        if (!inBounds(row, col)) return 0
+        val idx = cellIndex(row, col)
+        if (tileKindOrd[idx] != TILE_BREAKING_BOX_ORD) return 0
+        val rem = breakingBoxUntilAtCell[idx] - nowMs
+        return if (rem <= 0L) 0 else rem.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
+
+    /**
+     * 推进正在播放 `Broken` 破坏动画的方块格（对齐 CA.exe `sub_476E27` / `sub_4770DE`）：
+     * 到达解锁时刻（`nowMs >= breakingBoxUntilAtCell[idx]`）后清除碰撞阻挡并翻回 [TileKind.EMPTY]。
+     *
+     * @return 本次解锁通行的方块格数量。
+     */
+    fun advanceBreakingBoxes(nowMs: Long): Int {
+        var finished = 0
+        var i = 0
+        while (i < activeBreakingBoxCount) {
+            val idx = breakingBoxCells[i]
+            if (nowMs >= breakingBoxUntilAtCell[idx]) {
+                clearBreakingBoxAtIndex(idx)
+                if (tileKindOrd[idx] == TILE_BREAKING_BOX_ORD) {
+                    tileKindOrd[idx] = TILE_EMPTY_ORD
+                }
+                finished++
+            } else {
+                i++
+            }
+        }
+        return finished
+    }
 
     fun tileHpAt(row: Int, col: Int): Int {
         if (!inBounds(row, col)) return 0
@@ -242,11 +314,26 @@ class SimBoard(
         return true
     }
 
-    fun onBoxDestroyed(row: Int, col: Int) {
+    fun onBoxDestroyed(row: Int, col: Int, nowMs: Long = -1L) {
         if (!inBounds(row, col)) return
         val idx = cellIndex(row, col)
         val kind = TILE_KINDS[tileKindOrd[idx].toInt()]
-        if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX || kind == TileKind.WALL) {
+        if (kind == TileKind.BOX || kind == TileKind.MOVABLE_BOX) {
+            val breakDurationMs = if (nowMs >= 0L) resolveBoxBreakDurationMs(blockTileId[idx].toInt()) else 0L
+            tileHp[idx] = 0
+            blockTileId[idx] = -1
+            movableBoxSeqAtCell[idx] = -1
+            boxSlideUntilAtCell[idx] = 0L
+            hiddenItemSeq[idx] = -1
+            hiddenItemType[idx] = -1
+            if (breakDurationMs > 0L) {
+                markBreakingBoxAtIndex(idx, nowMs + breakDurationMs)
+            } else {
+                clearBreakingBoxAtIndex(idx)
+                tileKindOrd[idx] = TILE_EMPTY_ORD
+            }
+        } else if (kind == TileKind.WALL) {
+            clearBreakingBoxAtIndex(idx)
             tileKindOrd[idx] = TILE_EMPTY_ORD
             tileHp[idx] = 0
             blockTileId[idx] = -1
@@ -275,6 +362,7 @@ class SimBoard(
         val movedSeq = hiddenItemSeq[srcIdx]
         val movedType = hiddenItemType[srcIdx]
         tileKindOrd[srcIdx] = TILE_EMPTY_ORD
+        clearBreakingBoxAtIndex(srcIdx)
         tileHp[srcIdx] = 0
         blockTileId[srcIdx] = -1
         movableBoxSeqAtCell[srcIdx] = -1
@@ -287,6 +375,7 @@ class SimBoard(
             removeGroundItemAtIndex(dstIdx)
         }
 
+        clearBreakingBoxAtIndex(dstIdx)
         tileKindOrd[dstIdx] = TILE_MOVABLE_BOX_ORD
         tileHp[dstIdx] = movedHp
         blockTileId[dstIdx] = movedBlockId
@@ -481,13 +570,19 @@ class SimBoard(
     ) {
         val seq = hiddenItemSeq[idx].toInt()
         val type = hiddenItemType[idx].toInt()
-        tileKindOrd[idx] = TILE_EMPTY_ORD
+        val breakDurationMs = resolveBoxBreakDurationMs(blockTileId[idx].toInt())
         tileHp[idx] = 0
         blockTileId[idx] = -1
         movableBoxSeqAtCell[idx] = -1
         boxSlideUntilAtCell[idx] = 0L
         hiddenItemSeq[idx] = -1
         hiddenItemType[idx] = -1
+        if (breakDurationMs > 0L) {
+            markBreakingBoxAtIndex(idx, nowMs + breakDurationMs)
+        } else {
+            clearBreakingBoxAtIndex(idx)
+            tileKindOrd[idx] = TILE_EMPTY_ORD
+        }
 
         var revealedSeq = -1
         var revealedType = -1
@@ -497,6 +592,28 @@ class SimBoard(
             revealedType = type
         }
         sink?.onBoxDestroyed(row, col, revealedSeq, revealedType, ownerSlotId)
+    }
+
+    private fun markBreakingBoxAtIndex(idx: Int, expireAtMs: Long) {
+        tileKindOrd[idx] = TILE_BREAKING_BOX_ORD
+        breakingBoxUntilAtCell[idx] = expireAtMs
+        if (breakingBoxPosInList[idx] < 0) {
+            breakingBoxPosInList[idx] = activeBreakingBoxCount
+            breakingBoxCells[activeBreakingBoxCount++] = idx
+        }
+    }
+
+    private fun clearBreakingBoxAtIndex(idx: Int) {
+        val pos = breakingBoxPosInList[idx]
+        if (pos >= 0) {
+            val lastIdx = breakingBoxCells[--activeBreakingBoxCount]
+            if (pos < activeBreakingBoxCount) {
+                breakingBoxCells[pos] = lastIdx
+                breakingBoxPosInList[lastIdx] = pos
+            }
+            breakingBoxPosInList[idx] = -1
+        }
+        breakingBoxUntilAtCell[idx] = 0L
     }
 
     fun isCellOnFlame(row: Int, col: Int, nowMs: Long): Boolean {
@@ -857,6 +974,7 @@ class SimBoard(
         private val TILE_KINDS = TileKind.entries.toTypedArray()
         private val TILE_EMPTY_ORD = TileKind.EMPTY.ordinal.toByte()
         private val TILE_MOVABLE_BOX_ORD = TileKind.MOVABLE_BOX.ordinal.toByte()
+        private val TILE_BREAKING_BOX_ORD = TileKind.BREAKING_BOX.ordinal.toByte()
         private val DIR_DR = intArrayOf(-1, 1, 0, 0)
         private val DIR_DC = intArrayOf(0, 0, -1, 1)
 

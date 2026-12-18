@@ -64,6 +64,9 @@ internal class BotSpaceTimeGrid {
     /** 每格箱子在本次模拟中被彻底炸毁的时刻（ms；未炸毁为 [INF_TIME]）。 */
     var boxDestroyMs = IntArray(0)
         private set
+    var boxWalkableMs = IntArray(0)
+        private set
+    private var boxBreakDurationMs = IntArray(0)
 
     /** 每格是否已有活跃泡（存放 bombIdx，无泡为 `-1`）。 */
     var bombAtCell = IntArray(0)
@@ -100,6 +103,8 @@ internal class BotSpaceTimeGrid {
             isPinTile = BooleanArray(count)
             cellFlameRemMs = IntArray(count)
             boxDestroyMs = IntArray(count)
+            boxWalkableMs = IntArray(count)
+            boxBreakDurationMs = IntArray(count)
             bombAtCell = IntArray(count)
             cellBombMask = LongArray(count)
             dangerPrefix = ByteArray(count * BUCKETS)
@@ -145,6 +150,7 @@ internal class BotSpaceTimeGrid {
                 terrain[idx] = when {
                     kind == TileKind.WALL -> TERRAIN_WALL
                     kind == TileKind.BARBED_WIRE -> TERRAIN_BARBED_WIRE
+                    kind == TileKind.BREAKING_BOX -> TERRAIN_BREAKING_BOX
                     kind.destructible -> TERRAIN_BOX
                     else -> TERRAIN_EMPTY
                 }
@@ -152,12 +158,19 @@ internal class BotSpaceTimeGrid {
                 isMovableBox[idx] = movable
                 if (movable) mBoxCount++
                 simBoxHp[idx] = if (kind.destructible) obs.tileHpAt(r, c).coerceAtLeast(1) else 0
+                boxBreakDurationMs[idx] = if (kind.destructible) obs.boxBreakDurationMsAt(r, c).coerceAtLeast(0) else 0
                 hasObstacle[idx] = obs.hasObstacleAt(r, c)
                 isPinTile[idx] = obs.isPinTileAt(r, c)
                 val fRem = obs.flameRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
                 cellFlameRemMs[idx] = fRem
                 if (fRem > maxEvent) maxEvent = fRem
-                boxDestroyMs[idx] = INF_TIME
+                if (kind == TileKind.BREAKING_BOX) {
+                    boxDestroyMs[idx] = 0
+                    boxWalkableMs[idx] = obs.boxBreakRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
+                } else {
+                    boxDestroyMs[idx] = INF_TIME
+                    boxWalkableMs[idx] = INF_TIME
+                }
                 bombAtCell[idx] = -1
                 cellBombMask[idx] = 0L
                 idx++
@@ -174,12 +187,15 @@ internal class BotSpaceTimeGrid {
                 return false
             }
             val movedHp = simBoxHp[pushFromCell].coerceAtLeast(1)
+            val movedBreakDur = boxBreakDurationMs[pushFromCell]
             terrain[pushFromCell] = TERRAIN_EMPTY
             isMovableBox[pushFromCell] = false
             simBoxHp[pushFromCell] = 0
+            boxBreakDurationMs[pushFromCell] = 0
             terrain[pushToCell] = TERRAIN_BOX
             isMovableBox[pushToCell] = true
             simBoxHp[pushToCell] = movedHp
+            boxBreakDurationMs[pushToCell] = movedBreakDur
         }
 
         // 1) 装载场上真实活跃水泡
@@ -291,6 +307,12 @@ internal class BotSpaceTimeGrid {
                         simBoxHp[ncIdx]--
                         if (simBoxHp[ncIdx] == 0 && bestTime < boxDestroyMs[ncIdx]) {
                             boxDestroyMs[ncIdx] = bestTime
+                            val dur = boxBreakDurationMs[ncIdx]
+                            boxWalkableMs[ncIdx] = if (dur > 0) {
+                                (bestTime + dur).coerceAtMost(MAX_HORIZON_MS)
+                            } else {
+                                (bestTime + 1).coerceAtMost(MAX_HORIZON_MS)
+                            }
                         }
                         break
                     }
@@ -459,7 +481,7 @@ internal class BotSpaceTimeGrid {
         if (cell !in 0 until cellCount) return false
         val t = terrain[cell]
         if (blocksMove(t)) return false
-        if (t == TERRAIN_BOX && !canPassBox && boxDestroyMs[cell] >= timeMs) return false
+        if ((t == TERRAIN_BOX || t == TERRAIN_BREAKING_BOX) && !canPassBox && timeMs < boxWalkableMs[cell]) return false
         val bIdx = bombAtCell[cell]
         if (bIdx >= 0 && bombExplodeMs[bIdx] >= timeMs) return false
         if (avoidObstacles && hasObstacle[cell]) return false
@@ -593,6 +615,7 @@ internal class BotSpaceTimeGrid {
         const val TERRAIN_WALL: Byte = 1
         const val TERRAIN_BOX: Byte = 2
         const val TERRAIN_BARBED_WIRE: Byte = 3
+        const val TERRAIN_BREAKING_BOX: Byte = 4
 
         /** 该地形是否阻挡角色移动（墙与铁丝网；箱子另按耐久/穿箱能力单独判定）。 */
         fun blocksMove(t: Byte): Boolean = t == TERRAIN_WALL || t == TERRAIN_BARBED_WIRE

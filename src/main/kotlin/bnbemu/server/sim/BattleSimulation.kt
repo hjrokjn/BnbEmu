@@ -30,7 +30,13 @@ class BattleSimulation(
     var mapId: Int = 0,
     var config: SimConfig = SimConfig(),
 ) {
-    val board: SimBoard = SimBoard(width = width, height = height, flameWindowMs = config.flameWindowMs)
+    val board: SimBoard = SimBoard(
+        width = width,
+        height = height,
+        flameWindowMs = config.flameWindowMs,
+        defaultBoxBreakMs = config.defaultBoxBreakMs,
+        enableBoxBreakDelay = config.enableBoxBreakDelay,
+    )
 
     val slots: Array<SimSlotState> = Array(MAX_SESSION_SLOTS) { SimSlotState(it) }
 
@@ -142,6 +148,8 @@ class BattleSimulation(
         this.mapId = mapId
         this.config = config
         board.flameWindowMs = config.flameWindowMs
+        board.defaultBoxBreakMs = config.defaultBoxBreakMs
+        board.enableBoxBreakDelay = config.enableBoxBreakDelay
         board.reset(initialTiles, precomputedItems)
         clearBombs()
         nextBombId = SimConfig.SERVER_BOMB_ID_FIRST
@@ -296,6 +304,7 @@ class BattleSimulation(
     fun syncClock(newNowMs: Long, resetElapsed: Boolean = false) {
         nowMs = newNowMs
         if (resetElapsed) elapsedMs = 0L
+        board.advanceBreakingBoxes(nowMs)
         invalidateDangerCache()
     }
 
@@ -422,6 +431,9 @@ class BattleSimulation(
         tickCount++
         invalidateDangerCache()
 
+        // 0. 推进破箱 Broken 动画计时，到期解锁格子通行碰撞（对齐 CA.exe sub_476E27/sub_4770DE）
+        board.advanceBreakingBoxes(nowMs)
+
         // 1. 炸弹推进与服务端连锁引爆
         advanceBombs(sink)
 
@@ -452,6 +464,7 @@ class BattleSimulation(
         this.elapsedMs += clampedDt
         this.tickCount++
         invalidateDangerCache()
+        board.advanceBreakingBoxes(this.nowMs)
         stepActorsInternal(clampedDt, sink)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
@@ -465,6 +478,7 @@ class BattleSimulation(
     fun advanceBombsAt(nowMs: Long, sink: BattleEventSink? = null) {
         this.nowMs = nowMs
         invalidateDangerCache()
+        board.advanceBreakingBoxes(this.nowMs)
         advanceBombs(sink)
     }
 
@@ -799,7 +813,7 @@ class BattleSimulation(
                 height = height,
                 canPassBox = canPassBox,
                 isWalkable = { r, c -> board.isWalkable(r, c) },
-                isDestructible = { r, c -> board.isDestructible(r, c) },
+                isDestructible = { r, c -> board.isBoxOrBreaking(r, c) },
                 hasActiveBomb = { r, c -> hasActiveBombAt(r, c) },
                 canAlignMovableBox = { boxRow, boxCol, pushDir ->
                     canPushMovableBox(slot.slotId, boxRow, boxCol, pushDir) ||
@@ -855,7 +869,7 @@ class BattleSimulation(
                 height = height,
                 canPassBox = false,
                 isWalkable = { r, c -> board.isWalkable(r, c) },
-                isDestructible = { r, c -> board.isDestructible(r, c) },
+                isDestructible = { r, c -> board.isBoxOrBreaking(r, c) },
                 hasActiveBomb = { r, c -> hasActiveBombAt(r, c) },
                 tickDivisorMs = SimConfig.TRAPPED_MOVE_TICK_MS,
             )
@@ -1076,8 +1090,8 @@ class BattleSimulation(
     // 权威状态操作接口（供内部逻辑与在线协议适配器共用）
     // ========================================================================
 
-    fun onBoxDestroyed(row: Int, col: Int) {
-        board.onBoxDestroyed(row, col)
+    fun onBoxDestroyed(row: Int, col: Int, nowMs: Long = -1L) {
+        board.onBoxDestroyed(row, col, nowMs = nowMs)
         invalidateDangerCache()
     }
 
@@ -2088,6 +2102,12 @@ class BattleSimulation(
 
         override fun boxSlideRemainingMsAt(row: Int, col: Int): Int =
             board.boxSlideRemainingMsAt(row, col, this@BattleSimulation.nowMs)
+
+        override fun boxBreakDurationMsAt(row: Int, col: Int): Int =
+            board.boxBreakDurationMsAt(row, col).toInt()
+
+        override fun boxBreakRemainingMsAt(row: Int, col: Int): Int =
+            board.boxBreakRemainingMsAt(row, col, this@BattleSimulation.nowMs)
 
         override fun canPushMovableBox(slotId: Int, boxRow: Int, boxCol: Int, dir: BotMoveDirection): Boolean =
             this@BattleSimulation.canPushMovableBox(slotId, boxRow, boxCol, dir)

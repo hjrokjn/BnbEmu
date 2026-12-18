@@ -140,4 +140,28 @@ class TileInfoAndMapTemplateTest {
         assertEquals(BattleItemCategory.SUPERMAN, BattleAttrCatalog.itemCategory(10))
         assertEquals(BattleItemCategory.MAX_SPEED, BattleAttrCatalog.itemCategory(11))
     }
+
+    @Test
+    fun `ObjectTableCatalog extracts exact per-tile Broken durations for all destructible boxes`() {
+        // 对齐 CA.exe ObjectTable.bin Broken 动作（action 0）逐砖帧数 × 30ms
+        assertEquals(7, ObjectTableCatalog.brokenTicksOf(307), "Tile00_Box/BoxGray 应为 7 帧")
+        assertEquals(210L, ObjectTableCatalog.brokenDurationMsOf(307))
+        assertEquals(15, ObjectTableCatalog.brokenTicksOf(308), "Tile00_Box/BoxOrange 应为 15 帧")
+        assertEquals(450L, ObjectTableCatalog.brokenDurationMsOf(308))
+        assertEquals(15, ObjectTableCatalog.brokenTicksOf(309), "Tile00_Box/BoxRed 应为 15 帧")
+        assertEquals(450L, ObjectTableCatalog.brokenDurationMsOf(309))
+        assertEquals(0, ObjectTableCatalog.brokenTicksOf(-1))
+        assertEquals(0L, ObjectTableCatalog.brokenDurationMsOf(-1))
+
+        var boxCount = 0
+        for (id in ObjectTableCatalog.names.indices) {
+            val spec = TileInfoCatalog.ofObjectId(id) ?: continue
+            if (spec.kind.destructible) {
+                boxCount++
+                val ticks = ObjectTableCatalog.brokenTicksOf(id)
+                assertTrue(ticks in 7..18, "箱子 #$id (${spec.name}) Broken 帧数异常: $ticks")
+            }
+        }
+        assertTrue(boxCount >= 290, "应覆盖全部 ObjectTable 可破坏方块: $boxCount")
+    }
 }

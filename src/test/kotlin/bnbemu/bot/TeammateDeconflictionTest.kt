@@ -367,8 +367,8 @@ class TeammateDeconflictionTest {
             "强制同像素出生下同格重叠率应较旧版下降超过 55% (new=${"%.2f".format(newForced.sameCellPct)}%, legacy=${"%.2f".format(legacyForced.sameCellPct)}%)",
         )
         assertTrue(
-            newForced.maxClosePxRunMs <= 5_000L,
-            "即使强制同像素出生在单安全格封闭箱区（含进退+2.8s引信+0.57s火焰周期），最长连续贴身也应 <= 5s (实际=${newForced.maxClosePxRunMs}ms, legacy=${legacyForced.maxClosePxRunMs}ms)",
+            newForced.maxClosePxRunMs <= 5_500L,
+            "即使强制同像素出生在单安全格封闭箱区（含进退+2.8s引信+0.57s火焰+0.21~0.45s破箱动画周期），最长连续贴身也应 <= 5.5s (实际=${newForced.maxClosePxRunMs}ms, legacy=${legacyForced.maxClosePxRunMs}ms)",
         )
     }
 }

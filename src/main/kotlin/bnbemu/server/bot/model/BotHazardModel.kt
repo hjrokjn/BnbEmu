@@ -53,6 +53,15 @@ internal class BotHazardModel {
         private set
     var boxDestroyMs = IntArray(0)
         private set
+    /**
+     * 箱子/正在碎裂箱子解除碰撞阻挡、角色可正式踏入的最早时刻（相对当前帧 ms，[INF_TIME] 表示不会解锁）：
+     * - 正在播放 `Broken` 动画的格：等于 `obs.boxBreakRemainingMsAt(r, c)`；
+     * - 未来在 `waveTime` 被炸毁的格：等于 `waveTime + boxBreakDurationMs`（时长为 0 时回退 `waveTime + 1`）；
+     * - 火焰传播仍看 [boxDestroyMs]（爆炸当帧立即清除挡火标志，对齐 CA.exe `sub_5608CF`）。
+     */
+    var boxWalkableMs = IntArray(0)
+        private set
+    private var boxBreakDurationMs = IntArray(0)
     var simBoxHp = IntArray(0)
         private set
     private var boxLastHitWaveMs = IntArray(0)
@@ -94,6 +103,8 @@ internal class BotHazardModel {
             isPinTile = BooleanArray(count)
             cellFlameRemMs = IntArray(count)
             boxDestroyMs = IntArray(count)
+            boxWalkableMs = IntArray(count)
+            boxBreakDurationMs = IntArray(count)
             simBoxHp = IntArray(count)
             boxLastHitWaveMs = IntArray(count)
             bombAtCell = IntArray(count)
@@ -138,6 +149,7 @@ internal class BotHazardModel {
                 terrain[idx] = when {
                     kind == TileKind.WALL -> TERRAIN_WALL
                     kind == TileKind.BARBED_WIRE -> TERRAIN_BARBED_WIRE
+                    kind == TileKind.BREAKING_BOX -> TERRAIN_BREAKING_BOX
                     kind.destructible -> TERRAIN_BOX
                     else -> TERRAIN_EMPTY
                 }
@@ -145,13 +157,21 @@ internal class BotHazardModel {
                 isMovableBox[idx] = movable
                 if (movable) mBoxCount++
                 simBoxHp[idx] = if (kind.destructible) obs.tileHpAt(r, c).coerceAtLeast(1) else 0
+                boxBreakDurationMs[idx] = if (kind.destructible) obs.boxBreakDurationMsAt(r, c).coerceAtLeast(0) else 0
                 boxLastHitWaveMs[idx] = -1
                 hasObstacle[idx] = obs.hasObstacleAt(r, c)
                 isPinTile[idx] = obs.isPinTileAt(r, c)
                 val fRem = obs.flameRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
                 cellFlameRemMs[idx] = fRem
                 if (fRem > maxEvent) maxEvent = fRem
-                boxDestroyMs[idx] = INF_TIME
+                if (kind == TileKind.BREAKING_BOX) {
+                    val breakRem = obs.boxBreakRemainingMsAt(r, c).coerceIn(0, MAX_HORIZON_MS)
+                    boxDestroyMs[idx] = 0
+                    boxWalkableMs[idx] = breakRem
+                } else {
+                    boxDestroyMs[idx] = INF_TIME
+                    boxWalkableMs[idx] = INF_TIME
+                }
                 bombAtCell[idx] = -1
                 cellBombMask[idx] = 0L
                 idx++
@@ -168,12 +188,15 @@ internal class BotHazardModel {
                 return false
             }
             val movedHp = simBoxHp[pushFromCell].coerceAtLeast(1)
+            val movedBreakDur = boxBreakDurationMs[pushFromCell]
             terrain[pushFromCell] = TERRAIN_EMPTY
             isMovableBox[pushFromCell] = false
             simBoxHp[pushFromCell] = 0
+            boxBreakDurationMs[pushFromCell] = 0
             terrain[pushToCell] = TERRAIN_BOX
             isMovableBox[pushToCell] = true
             simBoxHp[pushToCell] = movedHp
+            boxBreakDurationMs[pushToCell] = movedBreakDur
         }
 
         // 1) 装载真实水泡
@@ -302,6 +325,12 @@ internal class BotHazardModel {
                                 simBoxHp[ncIdx]--
                                 if (simBoxHp[ncIdx] == 0 && waveTime < boxDestroyMs[ncIdx]) {
                                     boxDestroyMs[ncIdx] = waveTime
+                                    val dur = boxBreakDurationMs[ncIdx]
+                                    boxWalkableMs[ncIdx] = if (dur > 0) {
+                                        (waveTime + dur).coerceAtMost(MAX_HORIZON_MS)
+                                    } else {
+                                        (waveTime + 1).coerceAtMost(MAX_HORIZON_MS)
+                                    }
                                 }
                             }
                             break
@@ -633,7 +662,7 @@ internal class BotHazardModel {
         val idx = row * cols + col
         return when (terrain[idx]) {
             TERRAIN_EMPTY -> true
-            TERRAIN_BOX -> boxDestroyMs[idx] < timeMs
+            TERRAIN_BOX, TERRAIN_BREAKING_BOX -> timeMs >= boxWalkableMs[idx]
             else -> false
         }
     }
@@ -641,7 +670,8 @@ internal class BotHazardModel {
     fun isDestructibleAt(row: Int, col: Int, timeMs: Int): Boolean {
         if (row !in 0 until rows || col !in 0 until cols) return false
         val idx = row * cols + col
-        return terrain[idx] == TERRAIN_BOX && boxDestroyMs[idx] >= timeMs
+        val t = terrain[idx]
+        return (t == TERRAIN_BOX || t == TERRAIN_BREAKING_BOX) && timeMs < boxWalkableMs[idx]
     }
 
     fun hasActiveBombAt(row: Int, col: Int, timeMs: Int): Boolean {
@@ -654,7 +684,7 @@ internal class BotHazardModel {
         if (cell !in 0 until cellCount) return false
         val t = terrain[cell]
         if (blocksMove(t)) return false
-        if (t == TERRAIN_BOX && !canPassBox && boxDestroyMs[cell] >= timeMs) return false
+        if ((t == TERRAIN_BOX || t == TERRAIN_BREAKING_BOX) && !canPassBox && timeMs < boxWalkableMs[cell]) return false
         val bIdx = bombAtCell[cell]
         if (bIdx >= 0 && bombExplodeMs[bIdx] > timeMs) return false
         if (avoidObstacles && hasObstacle[cell]) return false
@@ -727,7 +757,10 @@ internal class BotHazardModel {
         avoidObstacles: Boolean = false,
     ): Boolean {
         if (cell !in 0 until cellCount) return false
-        if (terrain[cell] != TERRAIN_EMPTY || bombAtCell[cell] >= 0) return false
+        val tc = terrain[cell]
+        if ((tc != TERRAIN_EMPTY && tc != TERRAIN_BREAKING_BOX) || bombAtCell[cell] >= 0) return false
+        val checkMs = if (tc == TERRAIN_BREAKING_BOX) boxWalkableMs[cell] else 0
+        if (checkMs >= INF_TIME) return false
         val maxSteps = maxEscapeSteps.coerceAtLeast(1)
         val effPower = power.coerceIn(1, 15)
         val scanLimit = min(effPower + 1, maxSteps)
@@ -741,16 +774,16 @@ internal class BotHazardModel {
                 val nc = c + dc * step
                 if (nr !in 0 until rows || nc !in 0 until cols) break
                 val nCell = nr * cols + nc
-                if (!isPassableAt(nCell, 0, canPassBox, avoidObstacles)) break
-                if (isCellUnsafeMsRange(nCell, 0, 220)) break
+                if (!isPassableAt(nCell, checkMs, canPassBox, avoidObstacles)) break
+                if (isCellUnsafeMsRange(nCell, checkMs, checkMs + 220)) break
                 if (step > effPower) return true
                 if (step + 1 <= maxSteps) {
                     val pr1 = nr + dc
                     val pc1 = nc + dr
                     if (pr1 in 0 until rows && pc1 in 0 until cols) {
                         val pCell1 = pr1 * cols + pc1
-                        if (isPassableAt(pCell1, 0, canPassBox, avoidObstacles) &&
-                            isCellSafeMsRange(pCell1, 0, 220)
+                        if (isPassableAt(pCell1, checkMs, canPassBox, avoidObstacles) &&
+                            isCellSafeMsRange(pCell1, checkMs, checkMs + 220)
                         ) {
                             return true
                         }
@@ -759,8 +792,8 @@ internal class BotHazardModel {
                     val pc2 = nc - dr
                     if (pr2 in 0 until rows && pc2 in 0 until cols) {
                         val pCell2 = pr2 * cols + pc2
-                        if (isPassableAt(pCell2, 0, canPassBox, avoidObstacles) &&
-                            isCellSafeMsRange(pCell2, 0, 220)
+                        if (isPassableAt(pCell2, checkMs, canPassBox, avoidObstacles) &&
+                            isCellSafeMsRange(pCell2, checkMs, checkMs + 220)
                         ) {
                             return true
                         }
@@ -772,7 +805,9 @@ internal class BotHazardModel {
     }
 
     fun countNewBoxesHitAt(cell: Int, power: Int): Int {
-        if (cell !in 0 until cellCount || terrain[cell] != TERRAIN_EMPTY) return 0
+        if (cell !in 0 until cellCount) return 0
+        val tc = terrain[cell]
+        if (tc != TERRAIN_EMPTY && tc != TERRAIN_BREAKING_BOX) return 0
         val r = cell / cols
         val c = cell % cols
         var hits = 0
@@ -806,6 +841,7 @@ internal class BotHazardModel {
         const val TERRAIN_WALL: Byte = 1
         const val TERRAIN_BOX: Byte = 2
         const val TERRAIN_BARBED_WIRE: Byte = 3
+        const val TERRAIN_BREAKING_BOX: Byte = 4
 
         /**
          * 格心轨道边 `u -> v`（40px）上的精确非对称 `32×15` 受火脱离/踏入像素常数：

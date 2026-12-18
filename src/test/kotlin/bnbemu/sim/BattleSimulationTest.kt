@@ -148,11 +148,16 @@ class BattleSimulationTest {
         sim.slots[0].gridCol = 2
         sim.registerBomb(bombId = 1, ownerSlotId = 0, row = 2, col = 1, power = 2, fuseMs = 300L)
 
-        // 推进 600ms 让炸弹爆炸并等火焰散去
+        // 推进 600ms（爆炸在 300ms，破箱默认动画 360ms 至 660ms）：此时道具已揭示，但箱子仍在破坏动画中阻挡通行
         repeat(20) { sim.step(30L, metrics) }
-        assertTrue(sim.board.isWalkable(2, 3), "箱子应已被炸毁")
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(2, 3), "破箱动画结束前箱子格应处于 BREAKING_BOX")
+        assertFalse(sim.board.isWalkable(2, 3), "破箱动画播完前不得提前放行")
         assertEquals(1, metrics.boxesDestroyed[0])
         assertEquals(5, sim.board.itemSeqAt(2, 3), "箱内隐藏道具应已揭示在地面")
+
+        // 再推进 2 帧至 660ms，破箱动画播完解锁通行
+        repeat(2) { sim.step(30L, metrics) }
+        assertTrue(sim.board.isWalkable(2, 3), "破箱动画播完后箱子应解锁通行")
 
         // 控制 slot 0 向下走一格到 (2,2) 再向右走一格到 (2,3) 拾取道具（5 档移速 5px/30ms -> 8 tick = 40px）
         sim.setIntent(0, BotMoveDirection.DOWN, placeBomb = false)
@@ -643,7 +648,8 @@ class BattleSimulationTest {
         sim.step(16L, sink)
         assertEquals(1, explodedCount, "钉子格放泡必须在下一帧立即引爆")
         assertEquals(0, sim.activeBombCount)
-        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 4), "引爆水柱必须正常炸毁邻格箱子")
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(3, 4), "引爆水柱必须正常炸毁邻格箱子并进入破坏动画")
+        assertFalse(sim.board.tileKindAt(3, 4).blocksFlame, "破坏当帧即清除挡火标志")
 
         // 2) 踢/抛移动泡落地在钉子格 (1,5)：到达后同帧立即引爆，不等 2000ms landingFuse
         var movingExploded = false
@@ -813,9 +819,13 @@ class BattleSimulationTest {
         sim.advanceBombsAt(1_000L)
 
         assertEquals(0, sim.activeBombCount)
-        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 4), "第一层箱 (3,4) 应被炸毁")
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(3, 4), "第一层箱 (3,4) 应被炸毁并进入破坏动画")
         assertEquals(TileKind.BOX, sim.board.tileKindAt(3, 5), "第二层箱 (3,5) 必须被第一层箱挡住，不得在同波穿透炸毁")
         assertFalse(sim.board.isCellOnFlame(3, 5, 1_000L), "同波水柱不得进入被首层箱阻挡后的 (3,5)")
+
+        // 推进满破箱动画时长后第一层箱解锁为空地
+        sim.advanceBombsAt(1_000L + SimConfig.DEFAULT_BOX_BREAK_MS)
+        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 4), "破箱动画结束后第一层箱应解锁为空地")
 
         // explodeAt(applyChain=true) 同理：两泡 (1,1) 与 (1,3) 同波命中 2HP 箱 (1,4)，整波只扣 1 点耐久
         sim.registerBomb(bombId = 20, ownerSlotId = 1, row = 1, col = 3, power = 5, expireAtOverrideMs = 3_000L)
@@ -1473,5 +1483,110 @@ class BattleSimulationTest {
             assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 3), "顶满 180ms 后应成功推动可移动箱子")
             assertEquals(TileKind.MOVABLE_BOX, sim.board.tileKindAt(3, 4))
         }
+    }
+
+    @Test
+    fun `walking actor is blocked during exact per-tile Broken animation while UFO passes and BotHazardModel separates flame vs walk unlock`() {
+        // 1) BoxGray (#307, 7 帧 = 210ms) 与 BoxOrange (#308, 15 帧 = 450ms) 精确逐砖阻挡角色步行
+        val grid = openGrid(7, 7) { g ->
+            g[3 * 7 + 3] = InitialCellTile(TileKind.MOVABLE_BOX, durability = 1, blockTileId = 307) // 210ms
+            g[1 * 7 + 3] = InitialCellTile(TileKind.BOX, durability = 1, blockTileId = 308)         // 450ms
+        }
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, flameWindowMs = 0L),
+        )
+        val (p0x, p0y) = px(3, 2)
+        val (p1x, p1y) = px(1, 2)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = p1x, spawnPosY = p1y),
+            ),
+        )
+
+        // 先在 BotHazardModel 验证未炸前就能预测「火焰穿透时刻 != 角色解锁时刻」
+        sim.registerBomb(bombId = 10, ownerSlotId = 0, row = 3, col = 4, power = 1, fuseMs = 1_000L)
+        val hazardBefore = bnbemu.server.bot.model.BotHazardModel()
+        assertTrue(hazardBefore.build(sim.observationView(0)))
+        val grayCell = 3 * 7 + 3
+        assertEquals(1_000, hazardBefore.boxDestroyMs[grayCell], "火焰穿透时刻应为引爆当帧 1000ms")
+        assertEquals(1_210, hazardBefore.boxWalkableMs[grayCell], "角色可通行时刻应叠加 BoxGray 210ms Broken 动画")
+        assertFalse(hazardBefore.isWalkableAt(3, 3, timeMs = 1_200))
+        assertTrue(hazardBefore.isWalkableAt(3, 3, timeMs = 1_210))
+
+        // 在 t=0 直接用爆炸引爆两处箱子，验证角色步行阻挡边界
+        sim.explodeAt(centerRow = 3, centerCol = 4, power = 1, nowMs = 0L, ownerSlotId = 0, applyChain = false)
+        sim.explodeAt(centerRow = 1, centerCol = 4, power = 1, nowMs = 0L, ownerSlotId = 1, applyChain = false)
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(3, 3))
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(1, 3))
+
+        // 客户端在动画中途补报 op 154:4 (onBoxDestroyed with nowMs) 不得提前清掉 BREAKING_BOX
+        sim.onBoxDestroyed(3, 3, nowMs = 30L)
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(3, 3), "已处于 BREAKING_BOX 时客户端上报不得提前解锁")
+
+        // 校验正在碎裂状态下 BotHazardModel 读取剩余阻塞时间且不挡火
+        val hazardDuring = bnbemu.server.bot.model.BotHazardModel()
+        assertTrue(hazardDuring.build(sim.observationView(0)))
+        assertEquals(bnbemu.server.bot.model.BotHazardModel.TERRAIN_BREAKING_BOX, hazardDuring.terrain[grayCell])
+        assertEquals(210, hazardDuring.boxWalkableMs[grayCell])
+        assertFalse(hazardDuring.isWalkableAt(3, 3, timeMs = 180))
+        assertTrue(hazardDuring.isWalkableAt(3, 3, timeMs = 210))
+
+        // 前 6 tick (30..180ms)：两个角色均被各自 BREAKING_BOX 挡在 col=2（x=80）
+        repeat(6) {
+            sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+            sim.setIntent(1, BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(p0x, sim.slots[0].posX, "BoxGray 第 6 帧 (180ms) 尚未结束，slot0 仍应被阻挡")
+        assertEquals(p1x, sim.slots[1].posX, "BoxOrange 第 6 帧 (180ms) 尚未结束，slot1 仍应被阻挡")
+
+        // 第 7 tick (210ms)：BoxGray 播完解锁，slot0 立即向右迈出，而 BoxOrange 仍阻挡 slot1
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.setIntent(1, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L)
+        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(3, 3))
+        assertTrue(sim.slots[0].posX > p0x, "BoxGray 第 7 帧 (210ms) 播完后 slot0 应立即踏入")
+        assertEquals(TileKind.BREAKING_BOX, sim.board.tileKindAt(1, 3))
+        assertEquals(p1x, sim.slots[1].posX, "BoxOrange 在 210ms 时仍应阻挡 slot1")
+
+        // 推进至第 14 tick (420ms) slot1 仍受阻，第 15 tick (450ms) BoxOrange 播完后 slot1 踏入
+        repeat(7) {
+            sim.setIntent(1, BotMoveDirection.RIGHT, placeBomb = false)
+            sim.step(30L)
+        }
+        assertEquals(p1x, sim.slots[1].posX, "BoxOrange 第 14 帧 (420ms) 仍应阻挡 slot1")
+        sim.setIntent(1, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L)
+        assertEquals(TileKind.EMPTY, sim.board.tileKindAt(1, 3))
+        assertTrue(sim.slots[1].posX > p1x, "BoxOrange 第 15 帧 (450ms) 播完后 slot1 应立即踏入")
+
+        // 2) 穿箱载具（飞艇 canPassBox=true）应可顺畅穿过 BREAKING_BOX，不得撞隐形墙
+        val ufoGrid = openGrid(7, 7) { g ->
+            g[3 * 7 + 3] = InitialCellTile(TileKind.BOX, durability = 1, blockTileId = 308)
+        }
+        val ufoSim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, flameWindowMs = 0L),
+        )
+        ufoSim.reset(
+            initialTiles = ufoGrid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = p0x, spawnPosY = p0y),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        // 骑乘飞艇 (vehicleItemType=29, 破飞艇, canPassBox=true)
+        ufoSim.setRiding(0, riding = true, vehicleItemType = 29)
+        assertTrue(ufoSim.slots[0].stats.canPassBox, "飞艇载具应具备穿箱能力")
+        ufoSim.explodeAt(centerRow = 3, centerCol = 4, power = 1, nowMs = 0L, ownerSlotId = 1, applyChain = false)
+        assertEquals(TileKind.BREAKING_BOX, ufoSim.board.tileKindAt(3, 3))
+        ufoSim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        ufoSim.step(30L)
+        assertTrue(ufoSim.slots[0].posX > p0x, "飞艇载具应能直接飞越正在播放破坏动画的 BREAKING_BOX")
     }
 }

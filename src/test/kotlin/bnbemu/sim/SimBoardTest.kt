@@ -7,6 +7,7 @@ import bnbemu.server.sim.ActorBattleStats
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBoard
 import bnbemu.server.sim.SimBomb
+import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimSlotSpec
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -263,11 +264,15 @@ class SimBoardTest {
         assertEquals(0, board.flameRemainingMsAt(3, 3, nowMs = 1_571L))
         assertEquals(0, board.flameRemainingMsAt(-1, 0, nowMs = 1_000L))
 
-        // 多耐久箱第一次命中血量 2 -> 1，仍不可通行；第二次命中血量 1 -> 0 且清为空地
+        // 多耐久箱第一次命中血量 2 -> 1，仍不可通行；第二次命中血量 1 -> 0 进入 BREAKING_BOX，动画结束后清为空地
         assertEquals(1, board.tileHpAt(3, 4))
         assertEquals(TileKind.BOX, board.tileKindAt(3, 4))
         board.explodeAt(centerRow = 3, centerCol = 3, power = 2, nowMs = 2_000L)
         assertEquals(0, board.tileHpAt(3, 4))
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 4))
+        assertFalse(board.isWalkable(3, 4), "破坏动画播完前仍应阻挡通行")
+        assertFalse(board.tileKindAt(3, 4).blocksFlame, "破坏当帧必须立即清除挡火标志")
+        assertEquals(1, board.advanceBreakingBoxes(2_000L + SimConfig.DEFAULT_BOX_BREAK_MS))
         assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
     }
 
@@ -282,8 +287,11 @@ class SimBoardTest {
         assertTrue(board.isPinTileAt(3, 5))
         assertFalse(board.isPinTileAt(3, 3))
 
-        // 炸毁 (3,4) 上的箱子后，钉子属性必须依然保留
+        // 炸毁 (3,4) 上的箱子后进入 BREAKING_BOX 且钉子属性必须保留；破箱动画结束后转为 EMPTY
         board.explodeAt(centerRow = 3, centerCol = 3, power = 1, nowMs = 1_000L)
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 4))
+        assertTrue(board.isPinTileAt(3, 4))
+        board.advanceBreakingBoxes(1_000L + SimConfig.DEFAULT_BOX_BREAK_MS)
         assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
         assertTrue(board.isPinTileAt(3, 4))
 
@@ -299,5 +307,49 @@ class SimBoardTest {
         assertEquals(4, hit and 0xFFFF)
         assertEquals(-1, board.findFirstPinTileOnRay(fromRow = 1, fromCol = 1, toRow = 1, toCol = 6))
         assertEquals(-1, board.findFirstPinTileOnRay(fromRow = 0, fromCol = 0, toRow = 3, toCol = 5))
+    }
+
+    @Test
+    fun `breaking box blocks walking for exact per-tile Broken duration while immediately letting flame through`() {
+        val board = buildBoard { g ->
+            // BoxGray (#307): 7 帧 = 210ms；BoxOrange (#308): 15 帧 = 450ms
+            g[3 * 7 + 4] = InitialCellTile(TileKind.MOVABLE_BOX, durability = 1, blockTileId = 307)
+            g[3 * 7 + 5] = InitialCellTile(TileKind.BOX, durability = 1, blockTileId = 308)
+        }
+        assertEquals(210L, board.boxBreakDurationMsAt(3, 4))
+        assertEquals(450L, board.boxBreakDurationMsAt(3, 5))
+
+        // t=1000 炸毁 (3,4) BoxGray：当帧转为 BREAKING_BOX（挡通行、不挡火），(3,5) 同波仍被首层挡住
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 3, nowMs = 1_000L)
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 4))
+        assertFalse(board.isWalkable(3, 4))
+        assertFalse(board.isDestructible(3, 4))
+        assertFalse(board.tileKindAt(3, 4).blocksFlame)
+        assertEquals(210, board.boxBreakRemainingMsAt(3, 4, nowMs = 1_000L))
+        assertEquals(TileKind.BOX, board.tileKindAt(3, 5))
+
+        // t=1030 下一帧第二波水柱必须直接穿透正在碎裂的 (3,4) 并炸毁 (3,5) BoxOrange（对齐 CA.exe sub_5608CF）
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 3, nowMs = 1_030L)
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 5))
+        assertEquals(450, board.boxBreakRemainingMsAt(3, 5, nowMs = 1_030L))
+        assertEquals(2, board.activeBreakingBoxCount)
+
+        // t=1209 BoxGray 尚差 1ms 未结束，仍不可通行
+        assertEquals(0, board.advanceBreakingBoxes(1_209L))
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 4))
+        assertEquals(1, board.boxBreakRemainingMsAt(3, 4, nowMs = 1_209L))
+
+        // t=1210 BoxGray 恰好满 210ms 解锁，而 BoxOrange 仍需等到 1480ms
+        assertEquals(1, board.advanceBreakingBoxes(1_210L))
+        assertEquals(TileKind.EMPTY, board.tileKindAt(3, 4))
+        assertTrue(board.isWalkable(3, 4))
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 5))
+        assertEquals(1, board.activeBreakingBoxCount)
+
+        assertEquals(0, board.advanceBreakingBoxes(1_479L))
+        assertEquals(TileKind.BREAKING_BOX, board.tileKindAt(3, 5))
+        assertEquals(1, board.advanceBreakingBoxes(1_480L))
+        assertEquals(TileKind.EMPTY, board.tileKindAt(3, 5))
+        assertEquals(0, board.activeBreakingBoxCount)
     }
 }
