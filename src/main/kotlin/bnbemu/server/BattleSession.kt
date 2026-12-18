@@ -1715,6 +1715,10 @@ class BattleSession(
             Logger.warn("[BattleSession] addBomb 失败: 无法分配有效 bombId")
             return -1
         }
+        // 遥控水泡 (C→S op 106 bombFlags & 0x40)：挂起自动引信，永不到期，等待客户端按放泡键
+        // (CA.exe sub_45EA06 -> sub_46DE5B) 上报 C→S op 108 经 onBombHit 引爆；
+        // 例外：落在固定钉子格时 BattleSimulation.addBombInternal 仍把 expireAtMs 置为 nowMs（落钉即爆）。
+        val expireAtOverrideMs = if (isRemote) Long.MAX_VALUE else now + fuseMs.coerceAtLeast(0L)
         val registered = sim.registerBomb(
             bombId = id,
             ownerSlotId = slotId,
@@ -1726,7 +1730,7 @@ class BattleSession(
             isMoving = isMoving,
             isRemote = isRemote,
             isSpecial = isSpecial,
-            expireAtOverrideMs = now + fuseMs.coerceAtLeast(0L),
+            expireAtOverrideMs = expireAtOverrideMs,
         )
         if (registered == null) {
             Logger.warn("[BattleSession] addBomb 失败: 仿真内核水泡池已满 (count=${sim.activeBombCount}) id=$id")

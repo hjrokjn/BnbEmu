@@ -23,6 +23,15 @@ import kotlin.math.max
  * - 统一收口地形、火焰、服务端连锁引爆、像素碰撞与拐角滑动、拾取道具、受困/救援/补刀/超时死亡与阵营胜负判定；
  * - 零分配 [observationView] 供高性能 AI / 进化评测 / RL 特征提取直接读取，危险时间图按帧懒计算；
  * - 所有副作用通过零装箱 [BattleEventSink] 回调输出（无头模式传 `null` 实现零额外开销，在线模式挂 Netty 适配层）。
+ *
+ * Switch on the power line
+ * Remember to put on protection
+ * Lay down your pieces
+ * And let's begin object creation
+ * Fill in my data parameters
+ * Initialization
+ * Set up our new world
+ * And let's begin the simulation
  */
 class BattleSimulation(
     val width: Int = SimConfig.DEFAULT_BOARD_COLS,
@@ -609,7 +618,7 @@ class BattleSimulation(
             if (b.isMoving) {
                 b.isMoving = false
                 b.state = 1
-                b.expireAtMs = nowMs + b.landingFuseMs
+                b.expireAtMs = if (b.isRemote) Long.MAX_VALUE else nowMs + b.landingFuseMs
                 val hitPin = board.isPinTileAt(b.gridRow, b.gridCol)
                 // 命中固定钉子格截停引爆的泡在客户端走本地钉子触发（+192 自动补偿激活），
                 // 不能向客户端发 state=1（sub_534B18 会把水泡瞬移回未截断的远端墙前落点再引爆）。
@@ -1554,7 +1563,11 @@ class BattleSimulation(
             }
         }
         if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return null
-        val expireAt = if (expireAtOverrideMs >= 0L) expireAtOverrideMs else nowMs + fuseMs.coerceAtLeast(0L)
+        val expireAt = when {
+            expireAtOverrideMs >= 0L -> expireAtOverrideMs
+            isRemote -> Long.MAX_VALUE
+            else -> nowMs + fuseMs.coerceAtLeast(0L)
+        }
         return addBombInternal(
             bombId = bombId,
             ownerSlotId = ownerSlotId,

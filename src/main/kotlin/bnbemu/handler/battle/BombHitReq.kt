@@ -13,7 +13,9 @@ import org.tinylog.kotlin.Logger
 //   * EN 客户端全部 5 个 C→S 108 发包点共用同一 6B 结构 (CSendPacket_CtorWithOp(v, 108)):
 //       0x00465EC8 飞镖命中: delay = 1200*射程px/1000 - 2*ping, 命中格 = 射线 trace 到的那一格
 //       0x0046D546 C2S_Op108_And_Op154_Action1: delay 恒 0, 同函数还发 op154 action=1
-//       0x0046DE5B 通用上报: 参数 (对象, delayMs), 坐标取对象 +156/+168
+//       0x0046DE5B 通用上报 (CGOGameBomber 虚表 slot 72 / +288): 参数 (对象, delayMs), 坐标取对象 +156/+168;
+//                  遥控水泡手动引爆路径: 按放泡键 0x46DFAD -> 0x45F8F8 -> 0x45EA06 遍历全部已确认遥控泡
+//                  (+8!=0 && +192!=0 && +228!=0) 逐个调用 0x46DE5B，delayMs = 2 * max(0, 100 - ping)
 //       0x0054CABA 碰撞/推挤路径: delay=300
 //       0x0046DFAD 起的水泡命中路径: delay=0, 发完随即 sub_565E9F 本地引爆炸弹
 //     字段宽度用 op126 DestroyBoxReq (3×Packet_Write_v68_Alias + 1×Packet_Write_v72 = 5B)

@@ -31,6 +31,9 @@ import org.tinylog.kotlin.Logger
 //
 // 服务端处理:
 //   1) 用落点格 (无扩展时退回发射格) 调用 BattleSession.addBomb 注册水泡 2.8s 倒计时;
+//      遥控泡 (bombFlags & 0x40) 挂起自动引信 (expireAt = Long.MAX_VALUE)，允许多颗并存；
+//      手动引爆由客户端按放泡键 (CGOGameBomber::PlaceBomb 0x46DFAD -> 0x45F8F8 -> 0x45EA06 ->
+//      0x46DE5B) 为所有已确认遥控泡发送 C→S op 108，走 BombHitReq -> BattleSession.onBombHit 引爆。
 //   2) 回显 S→C op 139 (SetBomberEvent)，原样带回 bombToken / bombFlags / 落点扩展及服务端分配的 bombId，
 //      客户端在 0x0054A3EA -> 0x0044BD9B 匹配 bombToken 后将 bombId 写入水泡对象 (+0x90) 并扣减待确认计数。
 //   3) ⚠️ 发射型水泡需要延时补一包 S→C op 138 SetBombState(bombId, state=1)「落地激活」:

@@ -168,10 +168,18 @@
        （`E1(slot|0x80) E2(x) E2(y) E1(x2) E2(y2) E1((count<<4)|dir)`，弹跳落点）。⚠️ `BomberActionReq`
        只分派 0x20/0x40/0x60，0x80 被忽略 —— 本人本地跳没问题，只是别的客户端要靠后续移动包才看到。
     3. **action 27 电钻**（`Drill`）→ C→S op 124。✅ 本条。
-    4. **action 28 遥控水泡**（`RemoteBomb` / `RemoteBombG`）→ `0x46649B` 走 `CGameMsgCache::0x005391AB` 队列发
+    4. **action 28 遥控水泡**（`RemoteBomb` / `RemoteBombG`）→ `0x46649B` 先经 `CBombBag` 虚表 slot 15
+       （`0x45E848 → sub_44C056`）本地分配遥控泡，再走 `CGameMsgCache::0x005391AB` 队列发
        **C→S op 106**，第 9 参数传 1 → `0x00539A4B` 把它写进 `bombFlags` 的 **0x40** 位
-       （队列项 +28 = 0x40 / +24 = 0x80 / +32 = 0x20 即发射泡扩展）。⚠️ 服务端 `SetBomberEventReq`
-       只认 0x20，0x40 也照常挂 2.8s 引信 → **遥控泡会自己提前炸**，要做到"手动引爆"必须按 flag 挂起倒计时。
+       （队列项 +28 = 0x40 / +24 = 0x80 / +32 = 0x20 即发射泡扩展）。
+       **手动引爆触发**：按普通放泡键进入 `CGOGameBomber::PlaceBomb`（`0x46DFAD`）→ 虚表 +352（`0x45F8F8`）→
+       `0x45EA06` 遍历全部已确认遥控泡（`+8!=0 && +192!=0 && +228!=0`）→ 调虚表 +288（`0x46DE5B`）
+       逐颗发送 **C→S op 108**（`delayMs = 2 * max(0, 100 - ping)`），同时拦截本次普通放泡。
+       ✅ 已实现：`BattleSession.addBomb` / `BattleSimulation.registerBomb` 对 `isRemote` 挂起自动引信
+       （`expireAtMs = Long.MAX_VALUE`，踢动滑行落地同样保持挂起，仅固定钉子格落钉即爆）；
+       每次 `op 106/0x40` 正常登记并回 `op 139`（允许多颗遥控泡并存），手动引爆直接由现有
+       `BombHitReq`（`op 108`）→ `BattleSession.onBombHit` 广播 `op 138 state=0` 并走正常爆炸链路；
+       回归测试 `RemoteBombTest.kt`。
     5. 另外每条道具**用成功后**都会补一包 C→S op 112 `action=0x00`（`0x00461479` 尾部：
        `E1(slot) E2(x) E2(y) E1(用掉数量) E1(itemId) E1(剩余) [E4(bagItemSeq)]`）—— 这是"背包/快捷栏扣减"的唯一上报点；其中 `action 23/46`（自救针）已映射至 `BattleSession.onHumanSelfNeedle(slotId)`（受困时清状态并广播 `op 146 state=12`）。
     6. **action 45 情侣针**（`ItemCpNiddle`）→ `0x46271B` 发 **C→S op 112 `action=0xB0`**
