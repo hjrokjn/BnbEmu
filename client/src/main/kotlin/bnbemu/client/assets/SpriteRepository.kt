@@ -104,6 +104,12 @@ interface SpriteRepository : Disposable {
         elapsedMs: Float,
     ): Pair<SpriteFrame?, SpriteFrame?>? = null
 
+    /**
+     * 原版 `Item/ThrownDart.bin` 飞镖飞行精灵帧（对齐 `ObjectTable.bin` `Item/ThrownDart`）：
+     * `dirIndex`: `0 = Left`, `1 = Up`, `2 = Right`, `3 = Down`。
+     */
+    fun thrownDartFrame(dirIndex: Int): SpriteFrame? = null
+
     fun groundColor(groundTileId: Int, row: Int, col: Int): Color
     fun wallColor(blockTileId: Int): Color
     fun boxColor(blockTileId: Int, hp: Int): Color

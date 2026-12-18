@@ -368,6 +368,22 @@ class BnbSpriteDecoderTest {
         }
     }
 
+    @Test
+    fun `decodes Item ThrownDart 4-direction flight sprites with valid dimensions and pixels`() {
+        val sheet = BnbSpriteDecoder.decode(fxFile("Item/ThrownDart.bin"))
+        assertEquals(4, sheet.frames.size, "Item/ThrownDart.bin should have 4 direction frames (L/U/R/D)")
+        assertEquals(29 to 11, sheet.frames[0].srcW to sheet.frames[0].srcH) // Left
+        assertEquals(11 to 29, sheet.frames[1].srcW to sheet.frames[1].srcH) // Up
+        assertEquals(29 to 11, sheet.frames[2].srcW to sheet.frames[2].srcH) // Right
+        assertEquals(11 to 29, sheet.frames[3].srcW to sheet.frames[3].srcH) // Down
+        for (dirIdx in 0..3) {
+            val f = sheet.frames[dirIdx]
+            val surf = sheet.surfaces[f.surfaceIndex]
+            assertNotNull(surf, "Missing surface for ThrownDart dir=$dirIdx")
+            assertTrue(countOpaquePixels(surf!!.rgba8888) > 50, "Expected opaque pixels in ThrownDart dir=$dirIdx")
+        }
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

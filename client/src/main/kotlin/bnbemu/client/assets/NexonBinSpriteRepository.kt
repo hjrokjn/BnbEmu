@@ -281,6 +281,11 @@ class NexonBinSpriteRepository(
         return sf to af
     }
 
+    override fun thrownDartFrame(dirIndex: Int): SpriteFrame? {
+        if (dirIndex !in 0..3) return null
+        return loadAnim("Item/ThrownDart.bin")?.frames?.getOrNull(dirIndex)
+    }
+
     private fun loadActorDieAnims(slotId: Int, bomberId: Int): Pair<LoadedAnim?, LoadedAnim?>? {
         val charGroup = resolveCharacterGroup(bomberId)
         val staticAnim = loadAnim("Character/$charGroup-DieLayerStatic.bin")

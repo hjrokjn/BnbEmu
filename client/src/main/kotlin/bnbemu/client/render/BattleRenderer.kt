@@ -511,10 +511,11 @@ class BattleRenderer : Disposable {
                     shape.circle(boardX + fx.worldX, boardY + fx.worldY, 6f + fx.maxRadius * t)
                 }
                 is VisualEffect.DartShot -> {
+                    if (useSprites && sprites.thrownDartFrame(fx.dirIndex) != null) continue
                     val t = (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
                     val dx = when (fx.dirIndex) { 0 -> -1f; 2 -> 1f; else -> 0f }
                     val dy = when (fx.dirIndex) { 1 -> -1f; 3 -> 1f; else -> 0f }
-                    val sx = boardX + fx.startX
+                    val sx = boardX + fx.startX + 20f
                     val sy = boardY + fx.startY
                     val ex = sx + dx * fx.rangePx * t
                     val ey = sy + dy * fx.rangePx * t
@@ -838,6 +839,19 @@ class BattleRenderer : Disposable {
                         batch.setColor(1f, 1f, 1f, BUBBLE_POP_ALPHA)
                         drawSpriteFrame(popFrame, px, py)
                         batch.setColor(Color.WHITE)
+                    }
+                }
+                is VisualEffect.DartShot -> {
+                    val dartFrame = sprites.thrownDartFrame(fx.dirIndex) ?: continue
+                    val dx = when (fx.dirIndex) { 0 -> -1f; 2 -> 1f; else -> 0f }
+                    val dy = when (fx.dirIndex) { 1 -> -1f; 3 -> 1f; else -> 0f }
+                    val traveled = (fx.elapsedMs * PresentationBridge.DART_SPEED_PX_PER_MS)
+                        .coerceIn(0f, fx.rangePx.toFloat())
+                    val px = boardX + fx.startX + dx * traveled
+                    val py = boardY + fx.startY + dy * traveled
+                    sortQueue += SortItem(sortRow = sortRowOf(py), layer = 4, sortY = py, tieBreaker = 200) {
+                        batch.setColor(Color.WHITE)
+                        drawSpriteFrame(dartFrame, px, py)
                     }
                 }
                 else -> Unit

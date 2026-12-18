@@ -57,6 +57,7 @@ class BattleAudioTest {
             "Wave/Itm_TakeCoin.bin",
             "Wave/Cha_LockedIn.bin",
             "Wave/Cha_Die.bin",
+            "Wave/Itm_ThrowDart.bin",
         )
         for (rel in sfxPaths) {
             val file = File(fxRoot, rel)
@@ -92,6 +93,7 @@ class BattleAudioTest {
         var coinCount = 0
         var trappedCount = 0
         var diedCount = 0
+        var dartCount = 0
 
         val spyAudio = object : BattleAudio {
             override var muted: Boolean = false
@@ -105,6 +107,7 @@ class BattleAudioTest {
             }
             override fun playActorTrapped() { trappedCount++ }
             override fun playActorDied() { diedCount++ }
+            override fun playDartThrow() { dartCount++ }
             override fun dispose() = Unit
         }
 
@@ -132,5 +135,22 @@ class BattleAudioTest {
         val diedBefore = diedCount
         bridge.onActorDied(slotId = 1, killerSlotId = 0)
         assertEquals(diedBefore + 1, diedCount, "Expected died SFX to trigger")
+
+        val dartBefore = dartCount
+        bridge.onActorThrewDart(
+            slotId = 0,
+            startX = 160,
+            startY = 240,
+            dirIndex = 2,
+            rangePx = 120,
+            targetBombId = -1,
+            delayMs = 0,
+        )
+        assertEquals(dartBefore + 1, dartCount, "Expected dart throw SFX to trigger")
+        val dartFx = bridge.effects.filterIsInstance<bnbemu.client.bridge.VisualEffect.DartShot>().lastOrNull()
+        assertNotNull(dartFx, "Expected VisualEffect.DartShot to be queued")
+        assertEquals(160f, dartFx!!.startX)
+        assertEquals(220f, dartFx.startY)
+        assertEquals(120f, dartFx.durationMs)
     }
 }

@@ -57,13 +57,19 @@ sealed interface VisualEffect {
         override val durationMs: Float = NexonBinSpriteRepository.ACTOR_DIE_DURATION_MS,
     ) : VisualEffect
 
+    /**
+     * 原版 `CGODart`（`CA.exe sub_44CBC9 / sub_452BC3`）飞镖飞行动画：
+     * - 起始锚点 `(40 * col, 40 * (row + 1) - 20)`；
+     * - 速度对齐原版每 30ms tick 推进 30px（`1.0 px/ms`），总时长为 `rangePx / 1.0f`。
+     */
     data class DartShot(
         val startX: Float,
         val startY: Float,
         val dirIndex: Int,
         val rangePx: Int,
         override var elapsedMs: Float = 0f,
-        override val durationMs: Float = 220f,
+        override val durationMs: Float =
+            rangePx.coerceAtLeast(SimConfig.CELL_PX).toFloat() / PresentationBridge.DART_SPEED_PX_PER_MS,
     ) : VisualEffect
 
     data class BoxSlide(
@@ -489,9 +495,10 @@ class PresentationBridge(
         targetBombId: Int,
         delayMs: Int,
     ) {
+        audio.playDartThrow()
         _effects += VisualEffect.DartShot(
-            startX = startX + 20f,
-            startY = startY - 14f,
+            startX = startX.toFloat(),
+            startY = (startY - DART_START_Y_OFFSET_PX).toFloat(),
             dirIndex = dirIndex,
             rangePx = rangePx,
         )
@@ -548,6 +555,8 @@ class PresentationBridge(
         private const val FLAME_ARM_FRAME_COUNT = 19
         const val DEFAULT_BOX_BREAK_MS = 280f
         const val ITEM_POP_IN_MS = 150f // 对齐 CA.exe CGOItem_Init: 5 tick × 30ms
+        const val DART_START_Y_OFFSET_PX = 20 // 对齐 CA.exe CGODart sub_44CBC9: SetPos(x, y - 20)
+        const val DART_SPEED_PX_PER_MS = 1.0f // 对齐 CA.exe CGODart sub_452BC3: 每 30ms tick 推进 30px
         private val FLAME_DIR_DR = intArrayOf(0, -1, 0, 1) // Left, Up, Right, Down
         private val FLAME_DIR_DC = intArrayOf(-1, 0, 1, 0)
     }
