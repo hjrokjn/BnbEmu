@@ -1,6 +1,7 @@
 package bnbemu.client.driver
 
 import bnbemu.client.assets.NexonBinSpriteRepository
+import bnbemu.client.assets.ShipAnimTable
 import bnbemu.client.assets.TileAnimTable
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.bridge.VisualEffect
@@ -284,5 +285,61 @@ class LocalPlayDriverTest {
         assertTrue(driver.currentSegmentSummary.contains("+BOMB"), "re-pressing after release must fire immediately")
         driver.stepOneTick()
         assertFalse(driver.currentSegmentSummary.contains("+BOMB"), "re-pressing must restart initial repeat delay")
+    }
+
+    @Test
+    fun `riding move holds idle frame 0 for 6 ticks before playing mount animation and resets on turn`() {
+        val shipTable = ShipAnimTable.load(NexonBinSpriteRepository.resolveFxRoot())
+        assertNotNull(shipTable)
+        val shipAction = requireNotNull(shipTable!!.action("Ship/Airship", BotMoveDirection.DOWN, isMoving = true))
+
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 7)
+        driver.sim.applyItemToSlot(0, 25) // 飞艇 (Ship/Airship)
+        assertTrue(driver.sim.slots[0].isRiding)
+
+        val bridge = PresentationBridge()
+        bridge.syncImmediate(driver.sim)
+
+        fun stepOnce() {
+            bridge.capturePreStep(driver.sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(driver.sim)
+        }
+
+        // 先等完上马硬直（450ms = 15 tick）再额外静止数 tick，确保静止累积时长不会污染后续起步动画
+        repeat(20) { stepOnce() }
+        assertFalse(driver.sim.slots[0].isRideAnimLocked(driver.sim.nowMs))
+        assertTrue(bridge.actionElapsedMs(0) >= 570f)
+
+        // 起步向下移动：首 6 tick（t=0..150ms）保持帧 0（静止漂移），第 7 tick（t=180ms）进入帧 1
+        driver.setMoveDirection(BotMoveDirection.DOWN)
+        for (tick in 0 until 6) {
+            stepOnce()
+            val elapsed = bridge.actionElapsedMs(0)
+            assertEquals(tick * 30f, elapsed, "tick $tick elapsed should match action duration")
+            assertEquals(
+                0,
+                NexonBinSpriteRepository.ACTOR_RIDE_ACTION.frameIdAtElapsedMs(elapsed, loop = true),
+                "rider should stay on static frame 0 during initial 6-tick glide (tick=$tick)",
+            )
+            assertEquals(
+                0,
+                shipAction.frameIdAtElapsedMs(elapsed, loop = true),
+                "ship should stay on static frame 0 during initial 6-tick glide (tick=$tick)",
+            )
+        }
+
+        // 第 7 tick（累计 180ms）：角色与坐骑同步进入帧 1 开始播放动作动画
+        stepOnce()
+        val animStartMs = bridge.actionElapsedMs(0)
+        assertEquals(180f, animStartMs)
+        assertEquals(1, NexonBinSpriteRepository.ACTOR_RIDE_ACTION.frameIdAtElapsedMs(animStartMs, loop = true))
+        assertEquals(1, shipAction.frameIdAtElapsedMs(animStartMs, loop = true))
+
+        // 骑乘中转向：动作切换归零，重新进入 6 tick 静止漂移起步
+        driver.setMoveDirection(BotMoveDirection.RIGHT)
+        stepOnce()
+        assertEquals(0f, bridge.actionElapsedMs(0), "turning while riding must reset action timer to 0")
+        assertEquals(0, shipAction.frameIdAtElapsedMs(bridge.actionElapsedMs(0), loop = true))
     }
 }

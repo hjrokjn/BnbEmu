@@ -422,7 +422,7 @@ class BattleRenderer : Disposable {
                         shipName = shadowShipSpec.name,
                         dir = s.lastMoveDir,
                         isMoving = s.isRiding && isActorMoving(s.action),
-                        animTimeSec = animTimeSec,
+                        animTimeSec = bridge.actionElapsedMs(slotId) / 1000f,
                     )
                     if (shipFrame != null) {
                         sprites.shadowFrame(shipFrame.shadowIndex)
@@ -760,13 +760,14 @@ class BattleRenderer : Disposable {
                 val isMoving = s.isRiding && isActorMoving(s.action) || (!s.isRiding && !isDismounting && isActorMoving(s.action))
                 val isRidingPose = s.isRiding || isDismounting
                 val rideJumpY = rideJumpOffsetY(rideCount)
+                val actionAnimTimeSec = bridge.actionElapsedMs(slotId) / 1000f
                 val layers = sprites.actorFrames(
                     slotId = slotId,
                     bomberId = s.bomberId,
                     dir = s.lastMoveDir,
                     isMoving = isMoving,
                     isRiding = isRidingPose,
-                    animTimeSec = animTimeSec,
+                    animTimeSec = actionAnimTimeSec,
                 )
                 val activeShipSpec = when {
                     s.isRiding -> s.stats.activeShipSpec
@@ -778,7 +779,7 @@ class BattleRenderer : Disposable {
                         shipName = activeShipSpec.name,
                         dir = s.lastMoveDir,
                         isMoving = s.isRiding && isMoving,
-                        animTimeSec = animTimeSec,
+                        animTimeSec = actionAnimTimeSec,
                     )
                 } else {
                     null

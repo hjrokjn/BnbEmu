@@ -120,6 +120,8 @@ class PresentationBridge(
     private val prevPosY = IntArray(MAX_SESSION_SLOTS)
     private val currPosX = IntArray(MAX_SESSION_SLOTS)
     private val currPosY = IntArray(MAX_SESSION_SLOTS)
+    private val prevAction = IntArray(MAX_SESSION_SLOTS) { -1 }
+    private val actionElapsedTicks = IntArray(MAX_SESSION_SLOTS)
     private val trappedElapsedMs = FloatArray(MAX_SESSION_SLOTS) { -1f }
     private val prevShipSpec = arrayOfNulls<ShipSpec>(MAX_SESSION_SLOTS)
     private val dismountShipSpec = arrayOfNulls<ShipSpec>(MAX_SESSION_SLOTS)
@@ -156,6 +158,8 @@ class PresentationBridge(
             prevPosY[i] = s.posY
             currPosX[i] = s.posX
             currPosY[i] = s.posY
+            prevAction[i] = s.action
+            actionElapsedTicks[i] = 0
             trappedElapsedMs[i] = if (s.hasSeat && s.isAlive && s.isTrapped) {
                 NexonBinSpriteRepository.BUBBLE_LOCK_WRAP_MS
             } else {
@@ -181,6 +185,7 @@ class PresentationBridge(
             val s = sim.slots[i]
             prevPosX[i] = s.posX
             prevPosY[i] = s.posY
+            prevAction[i] = s.action
             prevShipSpec[i] = s.stats.activeShipSpec
         }
         snapshotBoardBlocks(sim)
@@ -221,6 +226,11 @@ class PresentationBridge(
                 prevPosX[i] = currPosX[i]
                 prevPosY[i] = currPosY[i]
             }
+            if (!s.hasSeat || !s.isAlive || s.action != prevAction[i]) {
+                actionElapsedTicks[i] = 0
+            } else {
+                actionElapsedTicks[i]++
+            }
             if (!s.hasSeat || !s.isAlive || !s.isTrapped) {
                 trappedElapsedMs[i] = -1f
             } else if (trappedElapsedMs[i] < 0f) {
@@ -231,6 +241,16 @@ class PresentationBridge(
             }
         }
     }
+
+    /**
+     * 当前动作已持续的逻辑时长（ms），对齐 `CA.exe CGameObject::SetAction (sub_451A8A)` 与
+     * `CSpriteAnim_StepFrame (sub_47A7EC)`：动作切换时归零，动作保持时逐 tick（30ms）累加。
+     *
+     * 骑乘移动动作（`04..07 Ride` 与 `Ship/` `00..03 Move`）首帧延迟为 6 tick（180ms）且与静止帧同姿，
+     * 因此起步与转向后先保持静止姿势漂移 6 tick 再进入后续动画帧。
+     */
+    fun actionElapsedMs(slotId: Int): Float =
+        (actionElapsedTicks.getOrNull(slotId)?.coerceAtLeast(0) ?: 0) * SimConfig.CLIENT_TICK_MS.toFloat()
 
     fun trappedElapsedMs(slotId: Int): Float =
         trappedElapsedMs.getOrNull(slotId)?.takeIf { it >= 0f } ?: 0f
