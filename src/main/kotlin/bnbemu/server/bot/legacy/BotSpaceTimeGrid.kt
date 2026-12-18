@@ -193,6 +193,7 @@ internal class BotSpaceTimeGrid {
             val cell = br * cCount + bc
             if (bombAtCell[cell] >= 0) continue
 
+            val bombId = obs.bombIdAt(i)
             val rawRem = obs.bombRemainingMsAt(i)
             var effectiveRem = when {
                 cellFlameRemMs[cell] > 0 -> 0L
@@ -201,7 +202,17 @@ internal class BotSpaceTimeGrid {
                 obs.bombIsRemoteAt(i) -> min(rawRem, REMOTE_ASSUMED_MS)
                 else -> rawRem
             }.coerceIn(0L, MAX_HORIZON_MS.toLong()).toInt()
-            if (detonateBombId >= 0 && obs.bombIdAt(i) == detonateBombId) {
+            val pendingDarts = obs.pendingDartCount
+            for (d in 0 until pendingDarts) {
+                val targetId = obs.pendingDartBombIdAt(d)
+                val matched = (targetId != 0xFFFF && targetId == bombId) ||
+                    (obs.pendingDartRowAt(d) == br && obs.pendingDartColAt(d) == bc)
+                if (matched) {
+                    val dartRem = obs.pendingDartRemainingMsAt(d).coerceIn(0L, MAX_HORIZON_MS.toLong()).toInt()
+                    if (dartRem < effectiveRem) effectiveRem = dartRem
+                }
+            }
+            if (detonateBombId >= 0 && bombId == detonateBombId) {
                 val forced = detonateAtMs.coerceIn(0, MAX_HORIZON_MS)
                 if (forced < effectiveRem) effectiveRem = forced
             }

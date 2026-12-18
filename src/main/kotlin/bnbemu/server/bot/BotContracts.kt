@@ -337,6 +337,14 @@ interface BattleObservationView {
     fun bombIsMovingAt(index: Int): Boolean = false
     fun bombLandingFuseMsAt(index: Int): Long = 2_000L
 
+    // ---- 飞行中飞镖零分配遍历 ----
+
+    val pendingDartCount: Int get() = 0
+    fun pendingDartBombIdAt(index: Int): Int = -1
+    fun pendingDartRowAt(index: Int): Int = -1
+    fun pendingDartColAt(index: Int): Int = -1
+    fun pendingDartRemainingMsAt(index: Int): Long = Long.MAX_VALUE
+
     // ---- 地面道具零分配遍历 ----
 
     val groundItemCount: Int

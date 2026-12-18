@@ -153,6 +153,8 @@ class TacticalBotBrain(
     private var plannedMove: BotMoveDirection = BotMoveDirection.NONE
     private var lastPlanAtMs: Long = Long.MIN_VALUE / 4
     private var lastBombCount: Int = -1
+    private var lastPendingDartCount: Int = 0
+    private var pendingDartSimHazardActive: Boolean = false
     private var lastSelfCell: Int = -1
     private var lastTrappedMask: Int = 0
 
@@ -183,6 +185,8 @@ class TacticalBotBrain(
         plannedMove = BotMoveDirection.NONE
         lastPlanAtMs = Long.MIN_VALUE / 4
         lastBombCount = -1
+        lastPendingDartCount = 0
+        pendingDartSimHazardActive = false
         lastSelfCell = -1
         lastTrappedMask = 0
         oscAnchorPosX = Int.MIN_VALUE
@@ -327,6 +331,7 @@ class TacticalBotBrain(
         val needReplan = nowMs - lastPlanAtMs >= params.replanIntervalMs ||
             selfCell != lastSelfCell ||
             obs.bombCount != lastBombCount ||
+            obs.pendingDartCount != lastPendingDartCount ||
             trappedMask != lastTrappedMask ||
             macroPlan.mode == MacroPlan.Mode.TOUCH_RECT ||
             obs.selfIsPoseOnFlame ||
@@ -335,10 +340,12 @@ class TacticalBotBrain(
             planHitsNewSandwich ||
             reachedFinalWaypoint
 
+        pendingDartSimHazardActive = false
         if (needReplan) {
             lastPlanAtMs = nowMs
             lastSelfCell = selfCell
             lastBombCount = obs.bombCount
+            lastPendingDartCount = obs.pendingDartCount
             lastTrappedMask = trappedMask
 
             runTacticalPlanner(
@@ -374,13 +381,20 @@ class TacticalBotBrain(
         macroPlan.pendingUseActiveItem = false
         macroPlan.pendingActiveItemDirIdx = -1
 
+        // 发射飞镖的当帧，用预演提前引爆后的 simHazard 复核轨道追踪与运动学安全护盾，防止同帧步入刚狙爆的水柱
+        val execHazard = if (pendingDartSimHazardActive && shouldUseActiveItem && activeItemDirIdx in 0..3) {
+            simHazard
+        } else {
+            hazard
+        }
+
         // 1) 格心轨道追踪器（保证换轴先归心、跨帧自动衔接航点、推箱先对齐格心）
         var chosenDir = if (shouldUseActiveItem && activeItemDirIdx in 0..3 && macroPlan.mode == MacroPlan.Mode.IDLE) {
             -1
         } else {
             railController.track(
                 plan = macroPlan,
-                hazard = hazard,
+                hazard = execHazard,
                 selfCell = selfCell,
                 selfPosX = selfPosX,
                 selfPosY = selfPosY,
@@ -507,7 +521,7 @@ class TacticalBotBrain(
         }
         safetyShield.filter(
             obs = obs,
-            hazard = hazard,
+            hazard = execHazard,
             selfRow = selfRow,
             selfCol = selfCol,
             selfPosX = selfPosX,
@@ -530,7 +544,7 @@ class TacticalBotBrain(
         ) {
             safetyShield.filter(
                 obs = obs,
-                hazard = hazard,
+                hazard = execHazard,
                 selfRow = selfRow,
                 selfCol = selfCol,
                 selfPosX = selfPosX,
@@ -1243,6 +1257,13 @@ class TacticalBotBrain(
                 if (dartDir in 0..3) {
                     macroPlan.pendingUseActiveItem = true
                     macroPlan.pendingActiveItemDirIdx = dartDir
+                    if (activePlanner.outDartBombId >= 0) {
+                        pendingDartSimHazardActive = simHazard.build(
+                            obs,
+                            detonateBombId = activePlanner.outDartBombId,
+                            detonateAtMs = activePlanner.outDartDelayMs,
+                        )
+                    }
                 }
             }
 

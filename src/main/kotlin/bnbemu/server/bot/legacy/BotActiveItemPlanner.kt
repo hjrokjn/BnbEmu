@@ -542,6 +542,8 @@ internal class BotActiveItemPlanner {
                 if (obs.bombRowAt(bi) == targetRow && obs.bombColAt(bi) == targetCol) {
                     targetBombId = obs.bombIdAt(bi)
                     origRemMs = obs.bombRemainingMsAt(bi).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    val effectiveGridRem = grid.bombExplodeMs[hitBombGridIdx]
+                    if (effectiveGridRem < origRemMs) origRemMs = effectiveGridRem
                     break
                 }
             }

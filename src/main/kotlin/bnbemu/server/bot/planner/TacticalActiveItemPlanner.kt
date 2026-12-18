@@ -35,6 +35,10 @@ internal class TacticalActiveItemPlanner {
         private set
     var outScore: Int = Int.MIN_VALUE
         private set
+    var outDartBombId: Int = -1
+        private set
+    var outDartDelayMs: Int = 0
+        private set
 
     fun reset() {
         clearOutput()
@@ -46,6 +50,8 @@ internal class TacticalActiveItemPlanner {
         outFirstWaypointCell = -1
         outStandCell = -1
         outScore = Int.MIN_VALUE
+        outDartBombId = -1
+        outDartDelayMs = 0
     }
 
     private fun ensureBuffers(cellCount: Int) {
@@ -464,6 +470,8 @@ internal class TacticalActiveItemPlanner {
         allyTrapped: BooleanArray,
         allyCount: Int,
     ): Int {
+        outDartBombId = -1
+        outDartDelayMs = 0
         if (!obs.selfCanUseDartNow || obs.bombCount <= 0 || enemyCount <= 0) return -1
         val rows = hazard.rows
         val cols = hazard.cols
@@ -507,6 +515,8 @@ internal class TacticalActiveItemPlanner {
                 if (obs.bombRowAt(bi) == targetRow && obs.bombColAt(bi) == targetCol) {
                     targetBombId = obs.bombIdAt(bi)
                     origRemMs = obs.bombRemainingMsAt(bi).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    val effectiveHazardRem = hazard.bombExplodeMs[hitBombIdx]
+                    if (effectiveHazardRem < origRemMs) origRemMs = effectiveHazardRem
                     break
                 }
             }
@@ -574,6 +584,8 @@ internal class TacticalActiveItemPlanner {
             if (score > bestScore) {
                 bestScore = score
                 bestDir = d
+                outDartBombId = targetBombId
+                outDartDelayMs = delayMs
             }
         }
         return bestDir

@@ -340,6 +340,58 @@ class BotActiveItemTest {
         }
     }
 
+    @Test
+    fun `Tactical bot does not walk into own dart-detonated blast or double-fire dart on same bomb`() {
+        // 复现 12-18 实战日志场景：15x13 空旷棋盘，Bot 在 (5,8) 满速，敌人在 (5,2)，
+        // (5,1) 有威力 5 的水泡（向右水柱恰好覆盖到 (5,6)）。
+        // Bot 向左射出飞镖（range=280px -> delay=336ms）后：
+        // 1) 必须立刻感知飞行中飞镖的提前引爆时间，绝不能继续左移踏入 (5,6) 把自己炸困；
+        // 2) 冷却 250ms 后也不得对同一个即将爆炸的水泡重复射出第 2 枚飞镖。
+        val sim = BattleSimulation(width = 15, height = 13, config = SimConfig(enableAutoOutcome = false))
+        sim.reset(
+            initialTiles = Array(15 * 13) { InitialCellTile.EMPTY },
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = px(5, 8).first, spawnPosY = px(5, 8).second),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true, spawnPosX = px(5, 2).first, spawnPosY = px(5, 2).second),
+            ),
+        )
+        sim.slots[0].stats.speedLevel = 9
+        sim.applyItemToSlot(0, dartItemType)
+        sim.registerBomb(bombId = 1101, ownerSlotId = 1, row = 5, col = 1, power = 5, fuseMs = 2_800L)
+
+        val brain = TacticalBotBrain().also { it.reset() }
+        val metrics = SimMetricsSink()
+        repeat(25) { // 750ms，完整覆盖 336ms 飞镖飞行 + 引爆火焰窗口
+            sim.setIntent(0, brain.decideBattle(sim.observationView(0)))
+            sim.step(30L, metrics)
+        }
+        assertEquals(1, metrics.dartsThrown[0], "对同一颗已被飞镖瞄准的水泡不得重复射出第 2 枚飞镖")
+        assertEquals(0, sim.activeBombCount, "目标水泡应由飞镖提前引爆")
+        assertTrue(sim.slots[1].isTrapped, "飞镖提前引爆应困住 (5,2) 的敌人")
+        assertFalse(sim.slots[0].isTrapped, "Bot 不得走入自己飞镖引爆的 (5,6) 水柱末端把自己炸困")
+        assertTrue(sim.slots[0].isAlive, "Bot 应保持存活")
+
+        // 验证移动中水泡（isMoving=true）被飞镖瞄准时，BotHazardModel 直接采用飞镖剩余时间而不额外叠加 landingFuseMs
+        val simMoving = BattleSimulation(width = 10, height = 5, config = SimConfig(enableAutoOutcome = false))
+        simMoving.reset(
+            initialTiles = Array(10 * 5) { InitialCellTile.EMPTY },
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, spawnPosX = px(2, 6).first, spawnPosY = px(2, 6).second),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = px(2, 2).first, spawnPosY = px(2, 2).second),
+            ),
+        )
+        simMoving.applyItemToSlot(0, dartItemType)
+        simMoving.registerBomb(bombId = 1201, ownerSlotId = 1, row = 2, col = 1, power = 4, fuseMs = 2_800L)
+        simMoving.moveBomb(bombId = 1201, toRow = 2, toCol = 2, moveDurationMs = 900L)
+        assertTrue(simMoving.tryUseDart(0, BotMoveDirection.LEFT), "应成功向移动中水泡射出飞镖")
+        val obs = simMoving.observationView(0)
+        assertEquals(1, obs.pendingDartCount)
+        val hazard = bnbemu.server.bot.model.BotHazardModel()
+        assertTrue(hazard.build(obs))
+        // rangePx = 4 * 40 = 160px -> delayMs = 192ms，远小于 moveDurationMs(900) + landingFuseMs(2000)
+        assertEquals(192, hazard.bombExplodeMs[0], "移动中水泡被飞镖瞄准时，危险模型应使用飞镖引爆时刻而非叠加落地引信")
+    }
+
     // ========================================================================
     // 5. 弹簧鞋（Spring）：物理规则、绝境跳逃 & Camp 真实地图铁丝网跨越
     // ========================================================================

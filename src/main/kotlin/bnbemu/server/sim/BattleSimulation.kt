@@ -2196,6 +2196,12 @@ class BattleSimulation(
         override fun bombIsMovingAt(index: Int): Boolean = bombPool[index].isMoving
         override fun bombLandingFuseMsAt(index: Int): Long = bombPool[index].landingFuseMs
 
+        override val pendingDartCount: Int get() = this@BattleSimulation.pendingDartCount
+        override fun pendingDartBombIdAt(index: Int): Int = pendingDartBombId[index]
+        override fun pendingDartRowAt(index: Int): Int = pendingDartRow[index]
+        override fun pendingDartColAt(index: Int): Int = pendingDartCol[index]
+        override fun pendingDartRemainingMsAt(index: Int): Long = (pendingDartAtMs[index] - nowMs).coerceAtLeast(0L)
+
         override val groundItemCount: Int get() = board.activeItemCount
         override fun groundItemSeqAt(index: Int): Int = board.activeItemSeqAt(index)
         override fun groundItemRowAt(index: Int): Int = board.rowOf(board.activeItemCellAt(index))
