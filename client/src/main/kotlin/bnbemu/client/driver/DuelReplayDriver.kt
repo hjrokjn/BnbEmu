@@ -93,9 +93,9 @@ class DuelReplayDriver(
             BotBrainRegistry.create(session.botBrainId).also { it.reset() }
         }
         val slotSpecs = ArrayList<SimSlotSpec>(session.botCount + 1)
-        slotSpecs += SimSlotSpec(slotId = 0, teamId = 0, isSimulated = true)
+        slotSpecs += SimSlotSpec(slotId = 0, teamId = 0, bomberId = session.playerBomberId, isSimulated = true)
         for (i in 1..session.botCount) {
-            slotSpecs += SimSlotSpec(slotId = i, teamId = 1, isSimulated = true)
+            slotSpecs += SimSlotSpec(slotId = i, teamId = 1, bomberId = session.botBomberId, isSimulated = true)
         }
         sim.resetFromMapTemplate(
             template = mapTemplate,

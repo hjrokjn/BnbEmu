@@ -26,3 +26,6 @@ tools/*.bin
 ### 单机运行时生成的日志与存档 ###
 logs/
 bnb.db
+
+
+client/.idea
