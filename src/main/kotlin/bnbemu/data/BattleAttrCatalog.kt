@@ -38,6 +38,7 @@ enum class BattleItemCategory {
     KICK,
     PUNCH,
     SUPERMAN,
+    RED_DEVIL,
     VEHICLE,
     LUCCI,
     NEEDLE,
@@ -329,7 +330,7 @@ object BattleAttrCatalog {
                 action = action,
                 param0 = p0,
                 param1 = p1,
-                category = classifyItem(action, p0, name),
+                category = classifyItem(action, p0, p1, name),
                 noDropOnDeath = extra2 != 0,
             )
             idx++
@@ -337,17 +338,22 @@ object BattleAttrCatalog {
         return Triple(headerDropPct, ships, out)
     }
 
-    private fun classifyItem(action: Int, param0: Int, name: String): BattleItemCategory = when (action) {
-        1 -> when (param0) {
-            1 -> BattleItemCategory.BOMB
-            2 -> BattleItemCategory.POWER
-            3 -> BattleItemCategory.SPEED
-            4 -> BattleItemCategory.KICK
-            5 -> BattleItemCategory.PUNCH
-            6 -> BattleItemCategory.MAX_POWER
-            11 -> BattleItemCategory.SUPERMAN
-            12 -> BattleItemCategory.MAX_SPEED
-            else -> if (name.contains("Lucci", ignoreCase = true)) BattleItemCategory.LUCCI else BattleItemCategory.OTHER
+    private fun classifyItem(action: Int, param0: Int, param1: Int, name: String): BattleItemCategory = when (action) {
+        1 -> when {
+            (param0 == 4 && param1 == 3) ||
+                name.equals("RedDevil", ignoreCase = true) ||
+                name.equals("Item/RedDevil", ignoreCase = true) -> BattleItemCategory.RED_DEVIL
+            else -> when (param0) {
+                1 -> BattleItemCategory.BOMB
+                2 -> BattleItemCategory.POWER
+                3 -> BattleItemCategory.SPEED
+                4 -> BattleItemCategory.KICK
+                5 -> BattleItemCategory.PUNCH
+                6 -> BattleItemCategory.MAX_POWER
+                11 -> BattleItemCategory.SUPERMAN
+                12 -> BattleItemCategory.MAX_SPEED
+                else -> if (name.contains("Lucci", ignoreCase = true)) BattleItemCategory.LUCCI else BattleItemCategory.OTHER
+            }
         }
         2 -> BattleItemCategory.VEHICLE
         21 -> BattleItemCategory.DART

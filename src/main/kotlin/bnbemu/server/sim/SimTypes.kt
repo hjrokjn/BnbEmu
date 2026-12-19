@@ -346,6 +346,10 @@ data class ActorBattleStats(
                 bombPower = maxBombPower
                 speedLevel = maxSpeedLevel
             }
+            BattleItemCategory.RED_DEVIL -> {
+                speedLevel = maxSpeedLevel
+                canKick = true
+            }
             BattleItemCategory.VEHICLE -> vehicleItemType = itemType
             BattleItemCategory.NEEDLE,
             BattleItemCategory.SHIELD,

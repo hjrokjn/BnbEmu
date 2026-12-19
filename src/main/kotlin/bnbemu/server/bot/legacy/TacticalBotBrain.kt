@@ -1165,6 +1165,12 @@ class TacticalBotBrain(
                     obs.selfSpeedLevel < obs.selfMaxSpeedLevel
                 ) 3200 else 0
             }
+            BattleItemCategory.RED_DEVIL -> when {
+                obs.selfSpeedLevel < obs.selfMaxSpeedLevel && !obs.selfCanKick -> 2950
+                obs.selfSpeedLevel < obs.selfMaxSpeedLevel -> 2700
+                !obs.selfCanKick -> 1100
+                else -> 0
+            }
             BattleItemCategory.VEHICLE -> {
                 if (obs.selfIsRiding) return 0
                 val ship = BattleAttrCatalog.shipSpecForItem(itemType)

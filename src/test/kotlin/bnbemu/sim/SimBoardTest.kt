@@ -175,6 +175,17 @@ class SimBoardTest {
         repeat(10) { stats.applyItem(2) } // clamp to maxSpeed 7
         assertEquals(7, stats.bombPower)
         assertEquals(7, stats.speedLevel)
+
+        val redDevilStats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(0))
+        val redDevilType = BattleAttrCatalog.findItemType("RedDevil")
+        assertTrue(redDevilType >= 0)
+        assertFalse(redDevilStats.canKick)
+        assertEquals(5, redDevilStats.speedLevel)
+        redDevilStats.applyItem(redDevilType)
+        assertEquals(redDevilStats.maxSpeedLevel, redDevilStats.speedLevel)
+        assertTrue(redDevilStats.canKick)
+        assertEquals(1, redDevilStats.bombCapacity)
+        assertEquals(1, redDevilStats.bombPower)
     }
 
     @Test

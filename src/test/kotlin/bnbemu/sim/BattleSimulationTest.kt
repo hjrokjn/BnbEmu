@@ -1589,4 +1589,35 @@ class BattleSimulationTest {
         ufoSim.step(30L)
         assertTrue(ufoSim.slots[0].posX > p0x, "飞艇载具应能直接飞越正在播放破坏动画的 BREAKING_BOX")
     }
+
+    @Test
+    fun `eating RedDevil maxes speed and grants kick ability`() {
+        val redDevilType = BattleAttrCatalog.findItemType("RedDevil")
+        assertTrue(redDevilType >= 0, "ItemAttr.bin 应包含 RedDevil")
+
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = openGrid(7, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 80, spawnPosY = 159), // (row=3, col=2)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        val initStats = sim.slots[0].stats
+        assertTrue(initStats.speedLevel < initStats.maxSpeedLevel)
+        assertFalse(initStats.canKick)
+
+        sim.board.addGroundItem(itemSeq = 500, row = 3, col = 2, itemType = redDevilType, nowMs = 0L)
+        val eatenType = sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = 500, itemType = redDevilType)
+        assertEquals(redDevilType, eatenType)
+
+        assertEquals(initStats.maxSpeedLevel, sim.slots[0].stats.speedLevel, "吃 RedDevil 应将移速拉满至角色上限")
+        assertTrue(sim.slots[0].stats.canKick, "吃 RedDevil 应赋予踢泡能力")
+        assertEquals(1, sim.slots[0].stats.bombCapacity, "吃 RedDevil 不应改动放泡上限")
+        assertEquals(1, sim.slots[0].stats.bombPower, "吃 RedDevil 不应改动水泡威力")
+    }
 }
