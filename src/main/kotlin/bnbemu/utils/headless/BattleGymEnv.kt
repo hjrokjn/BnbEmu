@@ -310,7 +310,7 @@ class BattleGymEnv(
             for (i in scriptedSlots.indices) {
                 val slotId = scriptedSlots[i]
                 val slot = sim.slots[slotId]
-                if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
+                if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isReleaseAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
                 if (slot.isTrapped && slot.stats.activeItemKind != ActiveItemKind.NEEDLE) continue
                 val intent = scriptedBrains[i].decideBattle(sim.observationView(slotId))
                 sim.setIntent(slotId, intent)

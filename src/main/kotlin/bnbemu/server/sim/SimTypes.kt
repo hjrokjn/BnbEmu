@@ -38,6 +38,12 @@ data class SimConfig(
      * 队友触碰救援（`0x54E4EC`）传入 `a2 = 0`，不触发此无敌。
      */
     val rescueInvulnMs: Long = DEFAULT_RESCUE_INVULN_MS,
+    /**
+     * 水泡脱困（自救针 / 情侣针 / 队友触碰救援）后的 `26 Release` 动作硬直时长（ms）。
+     * 对齐 CA.exe `CGOBomber_RescueFromBubble` (`0x4605ED` -> `SetAction(26)`) 与 `ObjectTable.bin`
+     * `26 Release` 帧序 `[(0,8), (3,4), (0,4)]` = 16 帧 × 30ms = 480ms；期间禁止移动、放泡与使用主动道具。
+     */
+    val releaseAnimLockMs: Long = DEFAULT_RELEASE_ANIM_LOCK_MS,
     /** 骑乘上马动画硬直时长（ms，对齐 CA.exe `sub_460990` `m_nShipRideCount = 15` 帧 × 30ms；期间角色禁止移动/放泡，客户端亦拦截 UDP Move）。 */
     val mountLockMs: Long = DEFAULT_MOUNT_LOCK_MS,
     /** 骑乘受击下马后的短暂无敌时长（ms，对齐 CA.exe `m_nShipRideCount = -50` 帧 × 30ms）。 */
@@ -86,6 +92,7 @@ data class SimConfig(
         const val DEFAULT_TRAPPED_TIMEOUT_MS = 7_000L
         const val DEFAULT_BUBBLE_TOUCH_LOCK_MS = 16L * CLIENT_TICK_MS
         const val DEFAULT_RESCUE_INVULN_MS = 33L * CLIENT_TICK_MS
+        const val DEFAULT_RELEASE_ANIM_LOCK_MS = 16L * CLIENT_TICK_MS
         const val DEFAULT_MOUNT_LOCK_MS = 450L
         const val DEFAULT_DISMOUNT_LOCK_MS = 1_500L
         const val DEFAULT_DART_COOLDOWN_MS = 250L
@@ -385,6 +392,8 @@ class SimSlotState(val slotId: Int) {
     var dismountInvulnUntilMs: Long = 0L
     /** 道具脱困（自救针 / 情侣针）后的无敌闪烁截止时刻（ms，对齐 CA.exe `bomber+0x5B4 = 33` 帧 = 990ms）。 */
     var rescueInvulnUntilMs: Long = 0L
+    /** 水泡脱困 `26 Release` 动画硬直截止时刻（ms，对齐 CA.exe 16 帧 = 480ms；期间禁止移动、放泡及用主动道具）。 */
+    var releaseAnimLockUntilMs: Long = 0L
     /** 上马 (`+15` 帧) / 下马 (`-50` 帧) 动画硬直截止时刻（ms，期间禁止移动、放泡及发 UDP Move）。 */
     var rideAnimLockUntilMs: Long = 0L
     /** 护盾生效截止时刻（ms；`nowMs < shieldUntilMs` 时免疫火焰与触碰伤害）。 */
@@ -423,6 +432,8 @@ class SimSlotState(val slotId: Int) {
         get() = stats.vehicleItemType
 
     fun isRideAnimLocked(nowMs: Long): Boolean = nowMs < rideAnimLockUntilMs
+
+    fun isReleaseAnimLocked(nowMs: Long): Boolean = nowMs < releaseAnimLockUntilMs
 
     fun isRescueInvulnActive(nowMs: Long): Boolean = nowMs < rescueInvulnUntilMs
 
@@ -514,6 +525,7 @@ class SimSlotState(val slotId: Int) {
         trappedUntilMs = 0L
         dismountInvulnUntilMs = 0L
         rescueInvulnUntilMs = 0L
+        releaseAnimLockUntilMs = 0L
         rideAnimLockUntilMs = 0L
         clearShield()
         clearSpringJump()

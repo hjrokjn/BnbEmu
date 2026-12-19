@@ -156,7 +156,7 @@ object HeadlessMatchRunner {
                 for (i in brainSlots.indices) {
                     val slotId = brainSlots[i]
                     val slot = sim.slots[slotId]
-                    if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
+                    if (!slot.isAlive || slot.isRideAnimLocked(sim.nowMs) || slot.isReleaseAnimLocked(sim.nowMs) || slot.isSpringJumping(sim.nowMs)) continue
                     if (slot.isTrapped && slot.stats.activeItemKind != ActiveItemKind.NEEDLE) continue
                     val view = sim.observationView(slotId)
                     val intent = brains[i]!!.decideBattle(view)

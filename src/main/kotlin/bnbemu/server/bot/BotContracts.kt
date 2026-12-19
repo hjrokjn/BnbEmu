@@ -42,6 +42,8 @@ enum class BotMoveDirection(
         const val RIDE_IDLE_BASE = 8
         const val WALK_IDLE_BASE = 12
         const val WALK_MOVE_BASE = 20
+        /** 原版 `ObjectTable.bin` `[26] '26 Release'` 脱困欢呼动作（16 tick = 480ms，播完切 `15 Stop Down`）。 */
+        const val RELEASE_ACTION = 26
         const val LOCKED_IN_MOVE_BASE = 52
         const val LOCKED_IN_STOP = 56
 

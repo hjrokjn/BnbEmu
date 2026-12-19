@@ -176,6 +176,7 @@ class BattleSimulation(
             s.trappedUntilMs = 0L
             s.dismountInvulnUntilMs = 0L
             s.rescueInvulnUntilMs = 0L
+            s.releaseAnimLockUntilMs = 0L
             s.rideAnimLockUntilMs = 0L
             s.clearShield()
             s.clearSpringJump()
@@ -712,6 +713,11 @@ class BattleSimulation(
                 handleTrappedActor(slot, sink)
                 continue
             }
+            if (slot.action == BotMoveDirection.RELEASE_ACTION && !slot.isReleaseAnimLocked(nowMs)) {
+                // 对齐 CA.exe CGOBomber::OnUpdate case 26: 16 tick 播完后切回 15 Stop Down
+                slot.lastMoveDir = BotMoveDirection.DOWN
+                slot.action = BotMoveDirection.DOWN.idleAction
+            }
             if (slot.isRescueInvulnActive(nowMs)) {
                 // 对齐 CA.exe CGameStage_CheckFlameHitBomber (0x54C8B3) -> sub_46040D (vt[0x94])：
                 // 道具脱困无敌（bomber+0x5B4 > 0）在火焰与护盾判定之前直接跳过，不触发受困也不消耗护盾。
@@ -762,10 +768,14 @@ class BattleSimulation(
             applyTrappedMovement(slot, slot.intentMove, clampedDt, sink)
             return
         }
-        if (slot.isRideAnimLocked(nowMs)) {
+        if (slot.isRideAnimLocked(nowMs) || slot.isReleaseAnimLocked(nowMs)) {
             slot.moveRemainderSubPx = 0L
             resetPushState(slot)
             return
+        }
+        if (slot.action == BotMoveDirection.RELEASE_ACTION) {
+            slot.lastMoveDir = BotMoveDirection.DOWN
+            slot.action = BotMoveDirection.DOWN.idleAction
         }
         if (slot.intentUseActiveItem) {
             val itemDir = when {
@@ -1169,6 +1179,7 @@ class BattleSimulation(
         s.bomberId = bomberId
         s.dismountInvulnUntilMs = 0L
         s.rescueInvulnUntilMs = 0L
+        s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -1178,6 +1189,8 @@ class BattleSimulation(
     fun isRiding(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRiding ?: false
 
     fun isRideAnimLocked(slotId: Int): Boolean = slots.getOrNull(slotId)?.isRideAnimLocked(nowMs) ?: false
+
+    fun isReleaseAnimLocked(slotId: Int): Boolean = slots.getOrNull(slotId)?.isReleaseAnimLocked(nowMs) ?: false
 
     fun isSpringJumping(slotId: Int): Boolean = slots.getOrNull(slotId)?.isSpringJumping(nowMs) ?: false
 
@@ -1215,7 +1228,7 @@ class BattleSimulation(
     // 主动道具执行：针 (Needle)、盾牌 (Shield)、弹簧鞋 (Spring)、飞镖 (Dart)
     // ========================================================================
 
-    /** 受困角色使用自救针脱困（消耗 1 次口袋计数，清受困态、赋予 33 帧 990ms 脱困无敌并回调 [BattleEventSink.onActorUsedNeedle]）。 */
+    /** 受困角色使用自救针脱困（消耗 1 次口袋计数，清受困态、赋予 33 帧 990ms 脱困无敌与 16 帧 480ms `26 Release` 硬直并回调 [BattleEventSink.onActorUsedNeedle]）。 */
     fun tryUseNeedle(slotId: Int, sink: BattleEventSink? = null): Boolean {
         if (phase == SimPhase.FINISHED) return false
         val s = slots.getOrNull(slotId) ?: return false
@@ -1225,8 +1238,11 @@ class BattleSimulation(
         s.isTrapped = false
         s.trappedAtMs = 0L
         s.trappedUntilMs = 0L
+        s.moveRemainderSubPx = 0L
         s.rescueInvulnUntilMs = if (config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
-        s.action = s.lastMoveDir.idleActionFor(riding = false)
+        s.releaseAnimLockUntilMs = if (config.releaseAnimLockMs > 0L) nowMs + config.releaseAnimLockMs else 0L
+        s.lastMoveDir = BotMoveDirection.DOWN
+        s.action = if (config.releaseAnimLockMs > 0L) BotMoveDirection.RELEASE_ACTION else BotMoveDirection.DOWN.idleAction
         resetPushState(s)
         sink?.onActorUsedNeedle(slotId, s.posX, s.posY)
         return true
@@ -1237,7 +1253,7 @@ class BattleSimulation(
         if (phase == SimPhase.FINISHED) return false
         val s = slots.getOrNull(slotId) ?: return false
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return false
-        if (s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs) || s.isShieldActive(nowMs)) return false
+        if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs) || s.isSpringJumping(nowMs) || s.isShieldActive(nowMs)) return false
         if (s.stats.activeItemKind != ActiveItemKind.SHIELD) return false
         val itemType = s.stats.activeItemType
         if (!s.stats.consumeActiveItem(1)) return false
@@ -1280,7 +1296,7 @@ class BattleSimulation(
         if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return 0
         val s = slots.getOrNull(slotId) ?: return 0
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return 0
-        if (s.isRiding || s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return 0
+        if (s.isRiding || s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return 0
         if (s.stats.activeItemKind != ActiveItemKind.SPRING || s.stats.activeItemCount <= 0) return 0
         val jumpCount = computeSpringJumpCount(s.gridRow, s.gridCol, dir, s.stats.activeItemCount)
         if (jumpCount <= 0) return 0
@@ -1323,7 +1339,7 @@ class BattleSimulation(
         if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return false
         val s = slots.getOrNull(slotId) ?: return false
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return false
-        if (s.isRideAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return false
+        if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs) || s.isSpringJumping(nowMs)) return false
         if (nowMs - s.lastDartAtMs < config.dartCooldownMs) return false
         if (s.stats.activeItemKind != ActiveItemKind.DART) return false
         if (!s.stats.consumeActiveItem(1)) return false
@@ -1416,7 +1432,7 @@ class BattleSimulation(
     fun tryPlaceBotBomb(slotId: Int, sink: BattleEventSink? = null): Int {
         val s = slots.getOrNull(slotId) ?: return -1
         if (phase == SimPhase.FINISHED || !s.hasSeat || !s.isAlive || s.isTrapped) return -1
-        if (s.isRideAnimLocked(nowMs)) return -1
+        if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs)) return -1
         if (activeBombsBySlot[slotId] >= s.stats.bombCapacity) return -1
         return placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
     }
@@ -1431,7 +1447,7 @@ class BattleSimulation(
         if (phase == SimPhase.FINISHED) return -1
         val s = slots.getOrNull(slotId) ?: return -1
         if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return -1
-        if (s.isRideAnimLocked(nowMs)) return -1
+        if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs)) return -1
         if (!board.inBounds(row, col) || !board.isWalkable(row, col)) return -1
         if (hasActiveBombAt(row, col)) return -1
         if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
@@ -1803,6 +1819,7 @@ class BattleSimulation(
         s.stats.vehicleItemType = -1
         s.dismountInvulnUntilMs = 0L
         s.rescueInvulnUntilMs = 0L
+        s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.moveRemainderSubPx = 0L
         s.intentMove = BotMoveDirection.NONE
@@ -1832,6 +1849,10 @@ class BattleSimulation(
         s.trappedUntilMs = 0L
         s.moveRemainderSubPx = 0L
         s.rescueInvulnUntilMs = if (grantInvuln && config.rescueInvulnMs > 0L) nowMs + config.rescueInvulnMs else 0L
+        s.releaseAnimLockUntilMs = if (config.releaseAnimLockMs > 0L) nowMs + config.releaseAnimLockMs else 0L
+        s.lastMoveDir = BotMoveDirection.DOWN
+        s.action = if (config.releaseAnimLockMs > 0L) BotMoveDirection.RELEASE_ACTION else BotMoveDirection.DOWN.idleAction
+        resetPushState(s)
         val rx = if (x >= 0) x else s.posX
         val ry = if (y >= 0) y else s.posY
         sink?.onActorRescued(slotId, saverSlotId, rx, ry)
@@ -1854,6 +1875,7 @@ class BattleSimulation(
         s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
         s.rescueInvulnUntilMs = 0L
+        s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()
@@ -2002,6 +2024,7 @@ class BattleSimulation(
         s.stats.clearActiveItem()
         s.dismountInvulnUntilMs = 0L
         s.rescueInvulnUntilMs = 0L
+        s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
         s.clearSpringJump()

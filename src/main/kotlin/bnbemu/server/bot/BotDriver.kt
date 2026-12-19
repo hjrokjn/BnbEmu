@@ -272,7 +272,7 @@ class BotBattleRunner(
                 sendProbe(bot.slotId)
             }
 
-            if (sim.isRideAnimLocked(bot.slotId) || sim.isSpringJumping(bot.slotId)) continue
+            if (sim.isRideAnimLocked(bot.slotId) || sim.isReleaseAnimLocked(bot.slotId) || sim.isSpringJumping(bot.slotId)) continue
             if (state.isTrapped && sim.slot(bot.slotId)?.stats?.activeItemKind != ActiveItemKind.NEEDLE) continue
 
             val view = sim.observationView(bot.slotId)

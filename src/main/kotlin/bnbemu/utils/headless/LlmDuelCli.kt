@@ -49,7 +49,7 @@ object LlmDuelCli {
     @Serializable
     data class DuelSession(
         val mapName: String = "Village10",
-        val seed: Int = 2026,
+        val seed: Int = 1001,
         val botBrainId: String = "tactical",
         val botCount: Int = 1,
         val dtMs: Long = 30L,
@@ -200,7 +200,7 @@ object LlmDuelCli {
         when (cmd) {
             "new" -> {
                 val mapName = opts["map"] ?: "Village10"
-                val seed = opts["seed"]?.toIntOrNull() ?: 2026
+                val seed = opts["seed"]?.toIntOrNull() ?: 1001
                 val botId = opts["bot"] ?: "tactical"
                 val botCount = (opts["bots"]?.toIntOrNull() ?: 1).coerceIn(1, 7)
                 val dtMs = opts["dt"]?.toLongOrNull()?.coerceIn(10L, 100L) ?: 30L
@@ -1189,7 +1189,7 @@ object LlmDuelCli {
         for (i in bots.indices) {
             val slotId = i + 1
             val botSlot = sim.slots[slotId]
-            if (!botSlot.isAlive || botSlot.isRideAnimLocked(sim.nowMs) || botSlot.isSpringJumping(sim.nowMs)) continue
+            if (!botSlot.isAlive || botSlot.isRideAnimLocked(sim.nowMs) || botSlot.isReleaseAnimLocked(sim.nowMs) || botSlot.isSpringJumping(sim.nowMs)) continue
             if (botSlot.isTrapped && botSlot.stats.activeItemKind != ActiveItemKind.NEEDLE) continue
             sim.setIntent(slotId, bots[i].decideBattle(sim.observationView(slotId)))
         }
@@ -1495,7 +1495,7 @@ object LlmDuelCli {
         println(
             """
             Usage:
-              LlmDuelCli new --map <Patrit10|Village10|Patrit14> [--bots 1..7] [--seed 2026] [--bot tactical] [--player-bomber Sue] [--bot-bomber PoshEvie] [--session logs/llm-duel.json]
+              LlmDuelCli new --map <Patrit10|Village10|Patrit14> [--bots 1..7] [--seed 1001] [--bot tactical] [--player-bomber Sue] [--bot-bomber PoshEvie] [--session logs/llm-duel.json]
               LlmDuelCli step --dir <NONE|LEFT|UP|RIGHT|DOWN> [--bomb] [--item] [--item-dir <DIR>] [--ticks 16] [--stop-on-center true|false] [--stop-on-cell true|false] [--stop-on-bomb true|false] [--danger-ms 650] [--session logs/llm-duel.json]
               LlmDuelCli align [--bomb] [--danger-ms 650] [--session logs/llm-duel.json]
               LlmDuelCli push --dir <LEFT|UP|RIGHT|DOWN> [--danger-ms 650] [--session logs/llm-duel.json]
