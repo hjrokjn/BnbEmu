@@ -655,6 +655,7 @@ class BattleRenderer : Disposable {
             val cell = board.activeItemCellAt(i)
             val r = board.rowOf(cell)
             val c = board.colOf(cell)
+            if (bridge.isItemPopWaiting(r, c)) continue
             val itemType = board.activeItemTypeAt(i)
             val anchorX = boardX + c * cellPx
             val anchorY = boardY + r * cellPx + (cellPx - 1f)
@@ -989,6 +990,7 @@ class BattleRenderer : Disposable {
             val cell = board.activeItemCellAt(i)
             val r = board.rowOf(cell)
             val c = board.colOf(cell)
+            if (bridge.isItemPopWaiting(r, c)) continue
             val itemType = board.activeItemTypeAt(i)
             val cx = boardX + c * cellPx + cellPx * 0.5f
             val cy = boardY + r * cellPx + cellPx * 0.52f

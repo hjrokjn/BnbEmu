@@ -109,6 +109,39 @@ class LocalPlayDriverTest {
     }
 
     @Test
+    fun `item pop-in waits until box break animation finishes before scaling in`() {
+        val breakMs = 270f
+        val bridge = PresentationBridge(boxBreakDurationMsProvider = { breakMs })
+        bridge.onBoxDestroyed(row = 3, col = 4, revealedItemSeq = 12, revealedItemType = 1, ownerSlotId = 0)
+
+        val popFx = bridge.effects.filterIsInstance<VisualEffect.ItemPopIn>().single()
+        assertEquals(breakMs, popFx.delayMs)
+        assertTrue(bridge.isItemPopWaiting(3, 4))
+        assertEquals(0f, bridge.findItemPopProgress(3, 4))
+
+        // 碎裂动画尚未播完前，道具继续处于等待隐藏状态
+        bridge.updateEffects(breakMs - 30f)
+        assertTrue(bridge.isItemPopWaiting(3, 4))
+        assertEquals(0f, bridge.findItemPopProgress(3, 4))
+        assertFalse(popFx.isFinished)
+
+        // 碎裂动画恰好播完，开始弹出（进度 0 -> 1）
+        bridge.updateEffects(30f)
+        assertFalse(bridge.isItemPopWaiting(3, 4))
+        assertEquals(0f, bridge.findItemPopProgress(3, 4))
+
+        bridge.updateEffects(PresentationBridge.ITEM_POP_IN_MS * 0.5f)
+        assertFalse(bridge.isItemPopWaiting(3, 4))
+        assertEquals(0.5f, bridge.findItemPopProgress(3, 4)!!, 0.001f)
+
+        // 弹出动画播完后移除
+        bridge.updateEffects(PresentationBridge.ITEM_POP_IN_MS * 0.5f)
+        assertFalse(bridge.isItemPopWaiting(3, 4))
+        assertEquals(null, bridge.findItemPopProgress(3, 4))
+        assertTrue(bridge.effects.filterIsInstance<VisualEffect.ItemPopIn>().isEmpty())
+    }
+
+    @Test
     fun `presentation bridge tracks trapped timer and spawns ActorDie and BubblePop effects`() {
         val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
         val bridge = PresentationBridge()

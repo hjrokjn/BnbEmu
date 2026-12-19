@@ -136,14 +136,28 @@ sealed interface VisualEffect {
         }
     }
 
-    /** 对齐原版 `CGOItem_Init` (`a1[40] = 5` tick = 150ms)：箱子炸毁后爆出的道具从极小缩放到正常大小。 */
+    /**
+     * 对齐原版 `CGOItem_Init` (`a1[31] = Broken 总帧数`, `a1[40] = 5` tick = 150ms)：
+     * 箱子炸毁后先等待方块碎裂动画播完（`delayMs`），再从极小缩放到正常大小。
+     */
     data class ItemPopIn(
         val row: Int,
         val col: Int,
         val itemSeq: Int,
+        val delayMs: Float = 0f,
         override var elapsedMs: Float = 0f,
         override val durationMs: Float = PresentationBridge.ITEM_POP_IN_MS,
-    ) : VisualEffect
+    ) : VisualEffect {
+        override val isFinished: Boolean
+            get() = elapsedMs >= delayMs + durationMs
+
+        val isWaiting: Boolean
+            get() = elapsedMs < delayMs
+
+        /** 等待期间返回 `0f`，弹出期间返回 `[0f..1f]`。 */
+        val progress: Float
+            get() = if (durationMs <= 0f) 1f else ((elapsedMs - delayMs) / durationMs).coerceIn(0f, 1f)
+    }
 }
 
 /**
@@ -373,11 +387,21 @@ class PresentationBridge(
         return null
     }
 
+    /** 返回 `(row, col)` 处道具是否仍在等待方块碎裂动画播完（对齐 CA.exe `a1[31] != 0` 不渲染）。 */
+    fun isItemPopWaiting(row: Int, col: Int): Boolean {
+        for (fx in _effects) {
+            if (fx is VisualEffect.ItemPopIn && fx.row == row && fx.col == col) {
+                return fx.isWaiting
+            }
+        }
+        return false
+    }
+
     /** 返回 `(row, col)` 处道具爆出缩放动画进度 `[0f..1f]`；已完成或无动画时返回 `null`。 */
     fun findItemPopProgress(row: Int, col: Int): Float? {
         for (fx in _effects) {
             if (fx is VisualEffect.ItemPopIn && fx.row == row && fx.col == col) {
-                return (fx.elapsedMs / fx.durationMs).coerceIn(0f, 1f)
+                return fx.progress
             }
         }
         return null
@@ -500,7 +524,12 @@ class PresentationBridge(
             durationMs = durationMs,
         )
         if (revealedItemSeq >= 0) {
-            _effects += VisualEffect.ItemPopIn(row = row, col = col, itemSeq = revealedItemSeq)
+            _effects += VisualEffect.ItemPopIn(
+                row = row,
+                col = col,
+                itemSeq = revealedItemSeq,
+                delayMs = durationMs,
+            )
         }
     }
 
