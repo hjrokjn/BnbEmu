@@ -197,6 +197,7 @@ class BattleSimulation(
             s.pushTargetCell = -1
             s.pushDir = BotMoveDirection.NONE
             s.pushHoldMs = 0L
+            s.clearPendingKick()
             s.intentMove = BotMoveDirection.NONE
             s.intentPlaceBomb = false
             s.intentUseActiveItem = false
@@ -605,6 +606,13 @@ class BattleSimulation(
             }
         }
 
+        // 0.5) 到期的坦克待发射水泡（先在炮口格短暂驻留 bombKickDelayMs，再正式射出）
+        for (k in 0 until activeBombCount) {
+            val b = bombPool[k]
+            if (!b.active || b.state == 0 || b.pendingLaunchAtMs <= 0L || nowMs < b.pendingLaunchAtMs) continue
+            launchPendingTankBomb(b, sink)
+        }
+
         var i = 0
         while (i < activeBombCount) {
             val b = bombPool[i]
@@ -751,6 +759,7 @@ class BattleSimulation(
     fun stepSingleActorIntent(slotId: Int, dtMs: Long, sink: BattleEventSink? = null) {
         val slot = slots.getOrNull(slotId) ?: return
         if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive) return
+        flushPendingBombKickIfDue(slot, sink)
         if (slot.hasPendingSpringLanding()) {
             if (nowMs < slot.springJumpUntilMs) {
                 slot.moveRemainderSubPx = 0L
@@ -1454,11 +1463,10 @@ class BattleSimulation(
     }
 
     /**
-     * 坦克骑乘状态下沿指定方向发射水泡（对齐 CA.exe 坦克炮泡 `bombFlags & 0x20`）：
-     * - 从炮口 `(s.gridRow, s.gridCol)` 沿 `dir` 追踪最远无阻挡落点（遇边界、墙/箱、水泡、障碍物或存活角色停在前一格）；
-     * - 若前方紧邻阻挡（飞行距离 0 格），退回炮口格原地落泡；
-     * - 否则委托 [registerLaunchedBomb] 登记飞行中水泡（途经固定钉子格时自动截断并在撞钉时刻同帧引爆），
-     *   并触发 [BattleEventSink.onBombLaunched]。
+     * 坦克骑乘状态下沿指定方向发射水泡（对齐 CA.exe 坦克炮泡 `bombFlags & 0x20` 与 `sub_53A6E4` 队列延时）：
+     * - 若前方紧邻阻挡（飞行距离 0 格），立即退回炮口格原地落泡；
+     * - 否则先在炮口格 `(originRow, originCol)` 生成静止水泡驻留 [SimConfig.bombKickDelayMs]，
+     *   到期时在 [launchPendingTankBomb] 按实时盘面重算落点、结算钉子截断与引信，并触发 [BattleEventSink.onBombLaunched]。
      */
     fun tryLaunchTankBomb(
         slotId: Int,
@@ -1487,36 +1495,74 @@ class BattleSimulation(
             return placeBotBomb(slotId, originRow, originCol, s.stats.bombPower, sink)
         }
 
-        val effPower = s.stats.bombPower.coerceIn(1, 15)
+        if (hasActiveBombAt(originRow, originCol)) return -1
+        if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
         val bombId = allocateBombId()
         if (bombId < 0) return -1
-        val flightMs = estimateClientBombSlideMs(originRow, originCol, farRow, farCol)
-            .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
-        val registered = registerLaunchedBomb(
+        val effPower = s.stats.bombPower.coerceIn(1, 15)
+        val delayMs = config.bombKickDelayMs
+        val b = addBombInternal(
             bombId = bombId,
             ownerSlotId = slotId,
+            row = originRow,
+            col = originCol,
+            power = effPower,
+            expireAtMs = nowMs + config.bombFuseMs + delayMs,
+            landingFuseMs = config.defaultLandingFuseMs,
+            isMoving = false,
+            isRemote = false,
+            isSpecial = true,
+        )
+        b.pendingLaunchAtMs = nowMs + delayMs
+        b.pendingLaunchDir = effDir
+        s.lastMoveDir = effDir
+        return b.id
+    }
+
+    private fun launchPendingTankBomb(b: SimBomb, sink: BattleEventSink?) {
+        val originRow = b.gridRow
+        val originCol = b.gridCol
+        val launchDir = b.pendingLaunchDir
+        val slotId = b.ownerSlotId
+        val power = b.power
+        val bombId = b.id
+        b.clearPendingLaunch()
+
+        // 射出时刻按实时盘面沿发射方向重算最远无阻挡落点（对齐原版服务端收到 op 106 时按实时盘面判定）
+        val farPacked = traceBombSlideEnd(originRow, originCol, launchDir, excludeSlotId = slotId)
+        val landingRow = farPacked ushr 16
+        val landingCol = farPacked and 0xFFFF
+        if (landingRow == originRow && landingCol == originCol) {
+            // 驻留期间前方格被阻挡：退回炮口格作为普通静止水泡
+            b.isSpecial = false
+            b.isMoving = false
+            b.expireAtMs = nowMs + config.bombFuseMs
+            invalidateDangerCache()
+            sink?.onBombPlaced(slotId, bombId, originRow, originCol, power)
+            return
+        }
+
+        val flightMs = estimateClientBombSlideMs(originRow, originCol, landingRow, landingCol)
+            .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+        applyLaunchedBombTrajectory(
+            b = b,
             originRow = originRow,
             originCol = originCol,
-            landingRow = farRow,
-            landingCol = farCol,
-            power = effPower,
+            landingRow = landingRow,
+            landingCol = landingCol,
             totalFuseMs = config.bombFuseMs,
             activationDelayMs = flightMs,
-            pinFallbackMarginMs = 0L,
-            deferLandingActivationToCaller = false,
-        ) ?: return -1
-        s.lastMoveDir = effDir
+        )
         sink?.onBombLaunched(
             slotId = slotId,
-            bombId = registered.id,
+            bombId = bombId,
             originRow = originRow,
             originCol = originCol,
-            landingRow = farRow,
-            landingCol = farCol,
-            launchDirIndex = effDir.dirIndex,
-            power = effPower,
+            landingRow = landingRow,
+            landingCol = landingCol,
+            launchDirIndex = launchDir.dirIndex,
+            power = power,
         )
-        return registered.id
     }
 
     /**
@@ -1610,8 +1656,8 @@ class BattleSimulation(
             if (nextEdgeCol != curEdgeCol) {
                 val r0 = (probeY - (cell - 1)) / cell
                 val r1 = probeY / cell
-                if (tryKickBombAtCell(slot, r0, nextEdgeCol, dir, sink) >= 0) kickedAny = true
-                if (r1 != r0 && tryKickBombAtCell(slot, r1, nextEdgeCol, dir, sink) >= 0) kickedAny = true
+                if (requestKickBombAtCell(slot, r0, nextEdgeCol, dir, sink)) kickedAny = true
+                if (!kickedAny && r1 != r0 && requestKickBombAtCell(slot, r1, nextEdgeCol, dir, sink)) kickedAny = true
             }
         } else {
             val curEdgeRow = if (dir.dy < 0) (probeY - (cell - 1)) / cell else probeY / cell
@@ -1619,8 +1665,8 @@ class BattleSimulation(
             if (nextEdgeRow != curEdgeRow) {
                 val c0 = probeX / cell
                 val c1 = (probeX + cell - 1) / cell
-                if (tryKickBombAtCell(slot, nextEdgeRow, c0, dir, sink) >= 0) kickedAny = true
-                if (c1 != c0 && tryKickBombAtCell(slot, nextEdgeRow, c1, dir, sink) >= 0) kickedAny = true
+                if (requestKickBombAtCell(slot, nextEdgeRow, c0, dir, sink)) kickedAny = true
+                if (!kickedAny && c1 != c0 && requestKickBombAtCell(slot, nextEdgeRow, c1, dir, sink)) kickedAny = true
             }
         }
         if (kickedAny) return true
@@ -1632,8 +1678,8 @@ class BattleSimulation(
             if (nextInsetCol != curInsetCol) {
                 val r0 = (probeY - (cell - 1) + inset) / cell
                 val r1 = (probeY - inset) / cell
-                if (tryKickBombAtCell(slot, r0, nextInsetCol, dir, sink) >= 0) kickedAny = true
-                if (r1 != r0 && tryKickBombAtCell(slot, r1, nextInsetCol, dir, sink) >= 0) kickedAny = true
+                if (requestKickBombAtCell(slot, r0, nextInsetCol, dir, sink)) kickedAny = true
+                if (!kickedAny && r1 != r0 && requestKickBombAtCell(slot, r1, nextInsetCol, dir, sink)) kickedAny = true
             }
         } else {
             val curInsetRow = if (dir.dy < 0) (probeY - (cell - 1) + inset) / cell else (probeY - inset) / cell
@@ -1641,11 +1687,73 @@ class BattleSimulation(
             if (nextInsetRow != curInsetRow) {
                 val c0 = (probeX + inset) / cell
                 val c1 = (probeX + cell - 1 - inset) / cell
-                if (tryKickBombAtCell(slot, nextInsetRow, c0, dir, sink) >= 0) kickedAny = true
-                if (c1 != c0 && tryKickBombAtCell(slot, nextInsetRow, c1, dir, sink) >= 0) kickedAny = true
+                if (requestKickBombAtCell(slot, nextInsetRow, c0, dir, sink)) kickedAny = true
+                if (!kickedAny && c1 != c0 && requestKickBombAtCell(slot, nextInsetRow, c1, dir, sink)) kickedAny = true
             }
         }
         return kickedAny
+    }
+
+    /**
+     * 登记一次移动触碰触发的踢泡请求：
+     * - 锁存待踢水泡并在 [SimConfig.bombKickDelayMs] 到期前保留水泡占位，
+     *   使角色在踢泡动作刚开始时感受到短暂物理阻力（对齐 CA.exe `sub_539494`/`sub_53A6E4` 队列延时）；
+     * - 边角触碰锁存后即使角色继续完成拐角滑行，到期时仍会将该水泡踢出。
+     */
+    private fun requestKickBombAtCell(
+        slot: SimSlotState,
+        bombRow: Int,
+        bombCol: Int,
+        dir: BotMoveDirection,
+        sink: BattleEventSink?,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return false
+        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return false
+        if (slot.isRiding || !slot.stats.canKick) return false
+        if (slot.isRideAnimLocked(nowMs) || slot.isReleaseAnimLocked(nowMs) || slot.hasPendingSpringLanding()) return false
+
+        if (!board.inBounds(bombRow, bombCol)) return false
+        val poolIdx = bombIndexAtCell[board.cellIndex(bombRow, bombCol)]
+        if (poolIdx < 0) return false
+        val b = bombPool[poolIdx]
+        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L) return false
+
+        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
+        val farRow = farPacked ushr 16
+        val farCol = farPacked and 0xFFFF
+        if (farRow == bombRow && farCol == bombCol) return false
+
+        // 已经针对同一颗水泡锁存了待踢计时：保持原有倒计时不重置
+        if (slot.pendingKickBombId == b.id &&
+            slot.pendingKickRow == bombRow &&
+            slot.pendingKickCol == bombCol &&
+            slot.pendingKickDir == dir
+        ) {
+            return true
+        }
+        slot.pendingKickBombId = b.id
+        slot.pendingKickRow = bombRow
+        slot.pendingKickCol = bombCol
+        slot.pendingKickDir = dir
+        slot.pendingKickExecuteAtMs = nowMs + config.bombKickDelayMs
+        return true
+    }
+
+    private fun flushPendingBombKickIfDue(slot: SimSlotState, sink: BattleEventSink?) {
+        val targetBombId = slot.pendingKickBombId
+        if (targetBombId < 0 || nowMs < slot.pendingKickExecuteAtMs) return
+        val row = slot.pendingKickRow
+        val col = slot.pendingKickCol
+        val dir = slot.pendingKickDir
+        slot.clearPendingKick()
+
+        if (!board.inBounds(row, col)) return
+        val poolIdx = bombIndexAtCell[board.cellIndex(row, col)]
+        if (poolIdx < 0) return
+        val b = bombPool[poolIdx]
+        if (!b.active || b.id != targetBombId || b.state == 0 || b.isMoving) return
+
+        tryKickBombAtCell(slot, row, col, dir, sink)
     }
 
     private fun tryKickBombAtCell(
@@ -1664,7 +1772,7 @@ class BattleSimulation(
         val poolIdx = bombIndexAtCell[board.cellIndex(bombRow, bombCol)]
         if (poolIdx < 0) return -1
         val b = bombPool[poolIdx]
-        if (!b.active || b.state == 0 || b.isMoving) return -1
+        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L) return -1
 
         val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
         val farRow = farPacked ushr 16
@@ -1816,63 +1924,78 @@ class BattleSimulation(
         pinFallbackMarginMs: Long = 0L,
         deferLandingActivationToCaller: Boolean = false,
     ): SimBomb? {
-        val effPower = power.coerceAtLeast(1)
-        val effTotalFuseMs = totalFuseMs.coerceAtLeast(0L)
-        val hitPacked = board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
-        if (hitPacked < 0) {
-            // 真实客户端的情况，等它自己上报
-            if (deferLandingActivationToCaller) {
-                return registerBomb(
-                    bombId = bombId,
-                    ownerSlotId = ownerSlotId,
-                    row = landingRow,
-                    col = landingCol,
-                    power = effPower,
-                    fuseMs = effTotalFuseMs,
-                    isMoving = false,
-                    isRemote = false,
-                    isSpecial = true,
-                )
-            }
-            val flightMs = activationDelayMs.coerceAtLeast(0L)
-            val remainingLandingFuseMs = (effTotalFuseMs - flightMs).coerceAtLeast(0L)
-            return registerBomb(
-                bombId = bombId,
-                ownerSlotId = ownerSlotId,
-                row = landingRow,
-                col = landingCol,
-                power = effPower,
-                fuseMs = flightMs,
-                landingFuseMs = remainingLandingFuseMs,
-                isMoving = true,
-                isRemote = false,
-                isSpecial = true,
-            )
-        }
-
-        val pinRow = hitPacked ushr 16
-        val pinCol = hitPacked and 0xFFFF
-        val clientHitMs = estimateClientLaunchedBombPinHitMs(
+        val b = registerBomb(
+            bombId = bombId,
+            ownerSlotId = ownerSlotId,
+            row = landingRow,
+            col = landingCol,
+            power = power.coerceAtLeast(1),
+            fuseMs = totalFuseMs.coerceAtLeast(0L),
+            isMoving = false,
+            isRemote = false,
+            isSpecial = true,
+        ) ?: return null
+        return applyLaunchedBombTrajectory(
+            b = b,
             originRow = originRow,
             originCol = originCol,
             landingRow = landingRow,
             landingCol = landingCol,
-            pinRow = pinRow,
-            pinCol = pinCol,
+            totalFuseMs = totalFuseMs,
+            activationDelayMs = activationDelayMs,
+            pinFallbackMarginMs = pinFallbackMarginMs,
+            deferLandingActivationToCaller = deferLandingActivationToCaller,
         )
-        val travelMs = clientHitMs + pinFallbackMarginMs.coerceAtLeast(0L)
-        return registerBomb(
-            bombId = bombId,
-            ownerSlotId = ownerSlotId,
-            row = pinRow,
-            col = pinCol,
-            power = effPower,
-            fuseMs = travelMs,
-            landingFuseMs = 0L,
-            isMoving = true,
-            isRemote = false,
-            isSpecial = true,
-        )
+    }
+
+    /**
+     * 将一颗已入池的水泡按 `(originRow, originCol) -> (landingRow, landingCol)` 结算发射落点、飞行时长与落点引信：
+     * - 途经固定钉子格时截断至首个钉子格并置 `landingFuseMs = 0L`（撞钉即爆）；
+     * - 否则：若 `deferLandingActivationToCaller == true`（真客户端独立上报 `op 138 state=1`）保持静止占位与总引信，
+     *   否则移至目标落点并按 `(totalFuseMs - flightMs).coerceAtLeast(0L)` 续命落地引信。
+     */
+    private fun applyLaunchedBombTrajectory(
+        b: SimBomb,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        totalFuseMs: Long,
+        activationDelayMs: Long,
+        pinFallbackMarginMs: Long = 0L,
+        deferLandingActivationToCaller: Boolean = false,
+    ): SimBomb {
+        val effTotalFuseMs = totalFuseMs.coerceAtLeast(0L)
+        val hitPacked = board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
+        if (hitPacked >= 0) {
+            val pinRow = hitPacked ushr 16
+            val pinCol = hitPacked and 0xFFFF
+            val travelMs = (estimateClientLaunchedBombPinHitMs(
+                originRow = originRow,
+                originCol = originCol,
+                landingRow = landingRow,
+                landingCol = landingCol,
+                pinRow = pinRow,
+                pinCol = pinCol,
+            ) + pinFallbackMarginMs.coerceAtLeast(0L)).coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+            moveBomb(bombId = b.id, toRow = pinRow, toCol = pinCol, moveDurationMs = travelMs, nowMs = nowMs)
+            b.landingFuseMs = 0L
+            b.isSpecial = true
+            return b
+        }
+        if (deferLandingActivationToCaller) {
+            // 真实客户端的情况，等它自己上报 op 138 state=1
+            b.isMoving = false
+            b.isSpecial = true
+            b.expireAtMs = nowMs + effTotalFuseMs
+            return b
+        }
+        val flightMs = activationDelayMs.coerceAtLeast(0L)
+        val remainingLandingFuseMs = (effTotalFuseMs - flightMs).coerceAtLeast(0L)
+        moveBomb(bombId = b.id, toRow = landingRow, toCol = landingCol, moveDurationMs = flightMs, nowMs = nowMs)
+        b.landingFuseMs = remainingLandingFuseMs
+        b.isSpecial = true
+        return b
     }
 
     /** 通用放泡登记（供在线真人/脚本/怪物水泡共用）。 */
@@ -1955,6 +2078,7 @@ class BattleSimulation(
         b.isRemote = isRemote
         b.isSpecial = isSpecial
         b.state = -1
+        b.clearPendingLaunch()
         if (board.inBounds(row, col)) {
             bombIndexAtCell[board.cellIndex(row, col)] = idx
         }

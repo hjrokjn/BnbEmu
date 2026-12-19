@@ -54,6 +54,8 @@ data class SimConfig(
     val dartCooldownMs: Long = DEFAULT_DART_COOLDOWN_MS,
     /** 持续顶住可移动箱子触发推动的蓄力时长（ms，对齐 CA.exe `sub_5393C2` 6 帧 × 30ms = 180ms）。 */
     val boxPushHoldMs: Long = DEFAULT_BOX_PUSH_HOLD_MS,
+    /** 踢泡与坦克发泡共享的起手队列延时（ms，模拟 CA.exe `sub_53A6E4` 200ms 刷包队列延时）。 */
+    val bombKickDelayMs: Long = DEFAULT_BOMB_KICK_DELAY_MS,
     /** 可移动箱子单格滑行动画时长（ms，对齐 CA.exe `CGOTileMovableBox::Update` `sub_4770DE` 4px/帧 × 10 帧 = 300ms）。 */
     val boxSlideMs: Long = DEFAULT_BOX_SLIDE_MS,
     /**
@@ -83,6 +85,10 @@ data class SimConfig(
     /** 阵亡时每件已吃道具爆落的百分比概率（`0..100`；EN `ItemAttr.bin` 默认 `60`）。 */
     val deathDropPercent: Int = DEFAULT_DEATH_DROP_PERCENT,
 ) {
+    init {
+        require(bombKickDelayMs > 0L) { "bombKickDelayMs must be > 0, got $bombKickDelayMs" }
+    }
+
     companion object {
         const val CLIENT_TICK_MS = 30L
         /** 受困水泡内极慢移动步进周期（对齐 CA.exe `0x469728` case 52..55：每 2 tick = 60ms 移动 1px ≈ 16.67 px/s）。 */
@@ -99,6 +105,8 @@ data class SimConfig(
         const val DEFAULT_SHIELD_DURATION_MS = BattleAttrCatalog.DEFAULT_SHIELD_DURATION_MS
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
+        /** 踢泡与坦克发泡共享的起手队列延时（4 帧 × 30ms = 120ms，短于推箱 180ms）。 */
+        const val DEFAULT_BOMB_KICK_DELAY_MS = 120L
         const val DEFAULT_BOX_SLIDE_MS = 300L
         /** 缺少 `ObjectTable.bin` `Broken` 动作时的兜底破箱阻挡时长（12 帧 × 30ms = 360ms）。 */
         const val DEFAULT_BOX_BREAK_MS = 360L
@@ -431,6 +439,12 @@ class SimSlotState(val slotId: Int) {
     var pushDir: BotMoveDirection = BotMoveDirection.NONE
     /** 已连续顶住该箱子的累计蓄力时长（ms）。 */
     var pushHoldMs: Long = 0L
+    /** 已触碰待起飞的踢泡目标水泡 ID（`-1` 表示无待踢水泡；用于模拟原客户端踢泡起脚前的短暂阻力）。 */
+    var pendingKickBombId: Int = -1
+    var pendingKickRow: Int = -1
+    var pendingKickCol: Int = -1
+    var pendingKickDir: BotMoveDirection = BotMoveDirection.NONE
+    var pendingKickExecuteAtMs: Long = 0L
     var stats: ActorBattleStats = ActorBattleStats.fromBase()
 
     val isRiding: Boolean
@@ -522,6 +536,14 @@ class SimSlotState(val slotId: Int) {
         shieldHitTriggered = false
     }
 
+    fun clearPendingKick() {
+        pendingKickBombId = -1
+        pendingKickRow = -1
+        pendingKickCol = -1
+        pendingKickDir = BotMoveDirection.NONE
+        pendingKickExecuteAtMs = 0L
+    }
+
     fun resetEmpty() {
         hasSeat = false
         isSimulated = false
@@ -548,6 +570,7 @@ class SimSlotState(val slotId: Int) {
         pushTargetCell = -1
         pushDir = BotMoveDirection.NONE
         pushHoldMs = 0L
+        clearPendingKick()
         stats = ActorBattleStats.fromBase()
         intentMove = BotMoveDirection.NONE
         intentPlaceBomb = false
@@ -581,6 +604,15 @@ class SimBomb {
     var isSpecial: Boolean = false
     /** `-1` = 飞行/初始， `1` = 落地静止， `0` = 引爆。 */
     var state: Int = -1
+    /** 坦克发射起飞前在炮口格的短暂驻留截止时刻（ms，`0L` 表示非待发射态；共享 [SimConfig.bombKickDelayMs]）。 */
+    var pendingLaunchAtMs: Long = 0L
+    /** 坦克待发射方向（驻留到期时按实时盘面沿该方向重算落点）。 */
+    var pendingLaunchDir: BotMoveDirection = BotMoveDirection.NONE
+
+    fun clearPendingLaunch() {
+        pendingLaunchAtMs = 0L
+        pendingLaunchDir = BotMoveDirection.NONE
+    }
 
     /** 返回与对象池解耦的独立副本（供锁外查询或移除后返回，避免后续复用覆写）。 */
     fun copy(): SimBomb = SimBomb().also { dst ->
@@ -596,11 +628,14 @@ class SimBomb {
         dst.isRemote = isRemote
         dst.isSpecial = isSpecial
         dst.state = state
+        dst.pendingLaunchAtMs = pendingLaunchAtMs
+        dst.pendingLaunchDir = pendingLaunchDir
     }
 
     fun clear() {
         active = false
         state = 0
+        clearPendingLaunch()
     }
 }
 
