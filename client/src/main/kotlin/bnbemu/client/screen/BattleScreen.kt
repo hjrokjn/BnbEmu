@@ -66,7 +66,13 @@ class BattleScreen(
     }
 
     override fun resize(width: Int, height: Int) {
-        viewport.update(width, height, true)
+        val scale = snapScale(width, height, renderer.worldWidth, renderer.worldHeight)
+        val scaledW = (renderer.worldWidth * scale).toInt()
+        val scaledH = (renderer.worldHeight * scale).toInt()
+        val offsetX = (width - scaledW) / 2
+        val offsetY = (height - scaledH) / 2
+        viewport.setScreenBounds(offsetX, offsetY, scaledW, scaledH)
+        viewport.apply()
         camera.setToOrtho(true, renderer.worldWidth, renderer.worldHeight)
         camera.update()
     }
@@ -261,5 +267,21 @@ class BattleScreen(
 
     companion object {
         private const val MAX_STEPS_PER_FRAME = 16
+        val ALLOWED_SCALES: FloatArray = floatArrayOf(1f, 1.5f, 2f, 2.5f)
+
+        /**
+         * 将窗口尺寸吸附到允许的离散渲染倍率（1x / 1.5x / 2x / 2.5x），
+         * 取能完整放进当前窗口的最大倍率；窗口小于 1x 时回退到 1x。
+         */
+        fun snapScale(
+            windowWidth: Int,
+            windowHeight: Int,
+            worldWidth: Float,
+            worldHeight: Float,
+        ): Float {
+            return ALLOWED_SCALES.lastOrNull { scale ->
+                worldWidth * scale <= windowWidth && worldHeight * scale <= windowHeight
+            } ?: ALLOWED_SCALES.first()
+        }
     }
 }

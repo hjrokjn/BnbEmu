@@ -3,7 +3,11 @@ package bnbemu.client
 import bnbemu.client.driver.LocalPlayDriver
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3Application
 import com.badlogic.gdx.backends.lwjgl3.Lwjgl3ApplicationConfiguration
+import java.awt.GraphicsEnvironment
 import java.io.File
+
+private const val BASE_WINDOW_WIDTH = 800
+private const val BASE_WINDOW_HEIGHT = 600
 
 fun main(args: Array<String>) {
     val mode = parseLaunchMode(args)
@@ -14,14 +18,31 @@ fun main(args: Array<String>) {
             "BnB Client - Replay (${mode.replayFile.name})"
     }
 
+    val dpiScale = detectSystemDpiScale()
+    val initialScale = if (dpiScale in 1.7..2.1) 2 else 1
+    val windowWidth = BASE_WINDOW_WIDTH * initialScale
+    val windowHeight = BASE_WINDOW_HEIGHT * initialScale
+
     val config = Lwjgl3ApplicationConfiguration().apply {
         setTitle(title)
-        setWindowedMode(960, 720)
+        setWindowedMode(windowWidth, windowHeight)
         useVsync(true)
         setForegroundFPS(60)
     }
     Lwjgl3Application(BnbClientGame(mode), config)
 }
+
+/**
+ * 读取主显示器的系统 DPI 缩放倍率；在无图形环境或异常时回退为 1.0。
+ */
+private fun detectSystemDpiScale(): Double = runCatching {
+    val transform = GraphicsEnvironment
+        .getLocalGraphicsEnvironment()
+        .defaultScreenDevice
+        .defaultConfiguration
+        .defaultTransform
+    maxOf(transform.scaleX, transform.scaleY)
+}.getOrDefault(1.0)
 
 private fun parseLaunchMode(args: Array<String>): ClientLaunchMode {
     var replayPath: String? = null
