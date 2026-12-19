@@ -32,6 +32,8 @@ interface BattleAudio : Disposable {
     fun playItemPick(isCoin: Boolean = false)
     fun playActorTrapped()
     fun playActorDied()
+    fun playActorReleased() = Unit
+    fun playNeedleUse() = Unit
     fun playDartThrow() = Unit
 }
 
@@ -48,6 +50,8 @@ object NoOpBattleAudio : BattleAudio {
     override fun playItemPick(isCoin: Boolean) = Unit
     override fun playActorTrapped() = Unit
     override fun playActorDied() = Unit
+    override fun playActorReleased() = Unit
+    override fun playNeedleUse() = Unit
     override fun playDartThrow() = Unit
     override fun dispose() = Unit
 }
@@ -96,6 +100,8 @@ class GdxBattleAudio(
     private val sfxCoinPick: Sound? = preloadSound("Wave/Itm_TakeCoin.bin")
     private val sfxActorTrapped: Sound? = preloadSound("Wave/Cha_LockedIn.bin")
     private val sfxActorDied: Sound? = preloadSound("Wave/Cha_Die.bin")
+    private val sfxActorReleased: Sound? = preloadSound("Wave/Cha_Release.bin")
+    private val sfxNeedleUse: Sound? = preloadSound("Wave/Itm_Niddle.bin")
     private val sfxDartThrow: Sound? = preloadSound("Wave/Itm_ThrowDart.bin")
 
     private var bgm: Music? = null
@@ -106,6 +112,8 @@ class GdxBattleAudio(
     private var lastItemNs: Long = 0L
     private var lastTrappedNs: Long = 0L
     private var lastDiedNs: Long = 0L
+    private var lastReleasedNs: Long = 0L
+    private var lastNeedleNs: Long = 0L
     private var lastDartNs: Long = 0L
 
     override var muted: Boolean = false
@@ -196,6 +204,24 @@ class GdxBattleAudio(
         sound.play(SFX_VOLUME)
     }
 
+    override fun playActorReleased() {
+        if (muted) return
+        val sound = sfxActorReleased ?: return
+        val now = System.nanoTime()
+        if (now - lastReleasedNs < SFX_BURST_GUARD_NS) return
+        lastReleasedNs = now
+        sound.play(SFX_VOLUME)
+    }
+
+    override fun playNeedleUse() {
+        if (muted) return
+        val sound = sfxNeedleUse ?: return
+        val now = System.nanoTime()
+        if (now - lastNeedleNs < SFX_BURST_GUARD_NS) return
+        lastNeedleNs = now
+        sound.play(SFX_VOLUME)
+    }
+
     override fun playDartThrow() {
         if (muted) return
         val sound = sfxDartThrow ?: return
@@ -214,6 +240,8 @@ class GdxBattleAudio(
         runCatching { sfxCoinPick?.dispose() }
         runCatching { sfxActorTrapped?.dispose() }
         runCatching { sfxActorDied?.dispose() }
+        runCatching { sfxActorReleased?.dispose() }
+        runCatching { sfxNeedleUse?.dispose() }
         runCatching { sfxDartThrow?.dispose() }
     }
 

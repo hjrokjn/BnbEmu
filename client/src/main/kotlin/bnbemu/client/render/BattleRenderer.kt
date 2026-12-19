@@ -758,18 +758,31 @@ class BattleRenderer : Disposable {
             } else {
                 val rideCount = shipRideCount(s.isRiding, s.rideAnimLockUntilMs, sim.nowMs, alpha)
                 val isDismounting = !s.isRiding && rideCount < 0f
-                val isMoving = s.isRiding && isActorMoving(s.action) || (!s.isRiding && !isDismounting && isActorMoving(s.action))
+                val isReleasing = !s.isRiding && !isDismounting &&
+                    (s.isReleaseAnimLocked(sim.nowMs) || s.action == BotMoveDirection.RELEASE_ACTION)
+                val isMoving = s.isRiding && isActorMoving(s.action) || (!s.isRiding && !isDismounting && !isReleasing && isActorMoving(s.action))
                 val isRidingPose = s.isRiding || isDismounting
                 val rideJumpY = rideJumpOffsetY(rideCount)
                 val actionAnimTimeSec = bridge.actionElapsedMs(slotId) / 1000f
-                val layers = sprites.actorFrames(
-                    slotId = slotId,
-                    bomberId = s.bomberId,
-                    dir = s.lastMoveDir,
-                    isMoving = isMoving,
-                    isRiding = isRidingPose,
-                    animTimeSec = actionAnimTimeSec,
-                )
+                val layers = if (isReleasing) {
+                    val releaseRemMs = (s.releaseAnimLockUntilMs - sim.nowMs).coerceAtLeast(0L)
+                    val releaseElapsedMs = ((sim.config.releaseAnimLockMs - releaseRemMs).coerceAtLeast(0L) +
+                        alpha.coerceIn(0f, 1f) * SimConfig.CLIENT_TICK_MS).coerceAtMost(sim.config.releaseAnimLockMs.toFloat())
+                    sprites.actorReleaseFrames(
+                        slotId = slotId,
+                        bomberId = s.bomberId,
+                        elapsedMs = releaseElapsedMs,
+                    )
+                } else {
+                    sprites.actorFrames(
+                        slotId = slotId,
+                        bomberId = s.bomberId,
+                        dir = s.lastMoveDir,
+                        isMoving = isMoving,
+                        isRiding = isRidingPose,
+                        animTimeSec = actionAnimTimeSec,
+                    )
+                }
                 val activeShipSpec = when {
                     s.isRiding -> s.stats.activeShipSpec
                     isDismounting -> bridge.dismountingShipSpec(slotId)

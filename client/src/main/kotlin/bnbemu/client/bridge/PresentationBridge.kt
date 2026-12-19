@@ -427,6 +427,7 @@ class PresentationBridge(
     }
 
     override fun onActorRescued(slotId: Int, saverSlotId: Int, posX: Int, posY: Int) {
+        audio.playActorReleased()
         if (slotId in trappedElapsedMs.indices) {
             trappedElapsedMs[slotId] = -1f
         }
@@ -448,6 +449,8 @@ class PresentationBridge(
     }
 
     override fun onActorUsedNeedle(slotId: Int, posX: Int, posY: Int) {
+        audio.playNeedleUse()
+        audio.playActorReleased()
         if (slotId in trappedElapsedMs.indices) {
             trappedElapsedMs[slotId] = -1f
         }

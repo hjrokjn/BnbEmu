@@ -342,4 +342,83 @@ class LocalPlayDriverTest {
         assertEquals(0f, bridge.actionElapsedMs(0), "turning while riding must reset action timer to 0")
         assertEquals(0, shipAction.frameIdAtElapsedMs(bridge.actionElapsedMs(0), loop = true))
     }
+
+    @Test
+    fun `needle self-rescue enters 480ms Release lock, blocks move and bomb, then resumes control`() {
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 7)
+        val p0 = driver.sim.slots[0]
+        // 先找到出生点附近一个可通行方向
+        val probeDir = listOf(
+            BotMoveDirection.DOWN,
+            BotMoveDirection.UP,
+            BotMoveDirection.RIGHT,
+            BotMoveDirection.LEFT,
+        ).first { dir ->
+            val r = p0.gridRow + dir.dy
+            val c = p0.gridCol + dir.dx
+            driver.sim.board.inBounds(r, c) && driver.sim.board.isWalkable(r, c)
+        }
+
+        // 发放 1 枚自救针（Item/ItemNiddle）并使其受困
+        val needleItemType = bnbemu.data.BattleAttrCatalog.findItemType("Item/ItemNiddle")
+        assertTrue(needleItemType >= 0, "Expected Item/ItemNiddle in BattleAttrCatalog")
+        driver.sim.applyItemToSlot(0, needleItemType)
+        assertTrue(driver.sim.trapActor(slotId = 0))
+        assertTrue(p0.isTrapped)
+
+        val bridge = PresentationBridge()
+        bridge.syncImmediate(driver.sim)
+
+        // 按 Ctrl 使用自救针
+        driver.queueUseActiveItem(probeDir)
+        bridge.capturePreStep(driver.sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(driver.sim)
+
+        assertFalse(p0.isTrapped, "actor should escape bubble immediately on needle use")
+        assertTrue(p0.isReleaseAnimLocked(driver.sim.nowMs), "actor must enter 480ms 26 Release lock")
+        assertTrue(p0.isRescueInvulnActive(driver.sim.nowMs), "actor must receive 990ms rescue invuln")
+        assertEquals(BotMoveDirection.RELEASE_ACTION, p0.action)
+        assertEquals(BotMoveDirection.DOWN, p0.lastMoveDir)
+        assertNotNull(
+            bridge.effects.filterIsInstance<VisualEffect.BubblePop>().lastOrNull { !it.killed },
+            "Expected ExpLive BubblePop effect on needle self-rescue",
+        )
+
+        // 校验 26 Release 帧序：0 (0..239ms) -> 3 (240..359ms) -> 0 (360..479ms)
+        assertEquals(480f, NexonBinSpriteRepository.ACTOR_RELEASE_DURATION_MS)
+        assertEquals(0, NexonBinSpriteRepository.ACTOR_RELEASE_ACTION.frameIdAtElapsedMs(0f, loop = false))
+        assertEquals(0, NexonBinSpriteRepository.ACTOR_RELEASE_ACTION.frameIdAtElapsedMs(210f, loop = false))
+        assertEquals(3, NexonBinSpriteRepository.ACTOR_RELEASE_ACTION.frameIdAtElapsedMs(240f, loop = false))
+        assertEquals(0, NexonBinSpriteRepository.ACTOR_RELEASE_ACTION.frameIdAtElapsedMs(360f, loop = false))
+
+        // 15 个 tick（450ms）内仍在 480ms 硬直中：持续按移动和放泡均被锁定
+        val lockedX = p0.posX
+        val lockedY = p0.posY
+        driver.setMoveDirection(probeDir)
+        driver.queuePlaceBomb()
+        repeat(15) {
+            bridge.capturePreStep(driver.sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(driver.sim)
+        }
+        assertTrue(p0.isReleaseAnimLocked(driver.sim.nowMs), "still locked after 450ms (15 ticks)")
+        assertEquals(lockedX, p0.posX, "must not move during 26 Release lock")
+        assertEquals(lockedY, p0.posY, "must not move during 26 Release lock")
+        assertEquals(0, driver.sim.activeBombCountForSlot(0), "must not place bomb during 26 Release lock")
+
+        // 第 16 个 tick（累计 480ms）：硬直解除，立刻恢复移动与放泡，且仍处于 990ms 脱困无敌剩余窗口内
+        driver.setMoveDirection(probeDir)
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(driver.sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(driver.sim)
+        assertFalse(p0.isReleaseAnimLocked(driver.sim.nowMs), "release lock should expire at 480ms")
+        assertTrue(p0.isRescueInvulnActive(driver.sim.nowMs), "rescue invuln should remain active after release lock")
+        assertTrue(
+            kotlin.math.abs(p0.posX - lockedX) + kotlin.math.abs(p0.posY - lockedY) > 0,
+            "actor should resume moving once 26 Release lock ends",
+        )
+        assertEquals(1, driver.sim.activeBombCountForSlot(0), "actor should be able to place bomb once lock ends")
+    }
 }

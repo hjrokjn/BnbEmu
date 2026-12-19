@@ -105,6 +105,15 @@ interface SpriteRepository : Disposable {
     ): Pair<SpriteFrame?, SpriteFrame?>? = null
 
     /**
+     * 返回角色脱困 `26 Release` 欢呼动作（对齐 `ObjectTable.bin` `Character/Cxx-Hurrah_*`，帧序 `0(8t) -> 3(4t) -> 0(4t)`，共 16 tick = 480ms）。
+     */
+    fun actorReleaseFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
+    ): List<SpriteFrame>? = null
+
+    /**
      * 原版 `Item/ThrownDart.bin` 飞镖飞行精灵帧（对齐 `ObjectTable.bin` `Item/ThrownDart`）：
      * `dirIndex`: `0 = Left`, `1 = Up`, `2 = Right`, `3 = Down`。
      */

@@ -57,6 +57,8 @@ class BattleAudioTest {
             "Wave/Itm_TakeCoin.bin",
             "Wave/Cha_LockedIn.bin",
             "Wave/Cha_Die.bin",
+            "Wave/Cha_Release.bin",
+            "Wave/Itm_Niddle.bin",
             "Wave/Itm_ThrowDart.bin",
         )
         for (rel in sfxPaths) {
@@ -93,6 +95,8 @@ class BattleAudioTest {
         var coinCount = 0
         var trappedCount = 0
         var diedCount = 0
+        var releasedCount = 0
+        var needleCount = 0
         var dartCount = 0
 
         val spyAudio = object : BattleAudio {
@@ -107,6 +111,8 @@ class BattleAudioTest {
             }
             override fun playActorTrapped() { trappedCount++ }
             override fun playActorDied() { diedCount++ }
+            override fun playActorReleased() { releasedCount++ }
+            override fun playNeedleUse() { needleCount++ }
             override fun playDartThrow() { dartCount++ }
             override fun dispose() = Unit
         }
@@ -135,6 +141,15 @@ class BattleAudioTest {
         val diedBefore = diedCount
         bridge.onActorDied(slotId = 1, killerSlotId = 0)
         assertEquals(diedBefore + 1, diedCount, "Expected died SFX to trigger")
+
+        val needleBefore = needleCount
+        val releasedBefore = releasedCount
+        bridge.onActorUsedNeedle(slotId = 0, posX = 160, posY = 240)
+        assertEquals(needleBefore + 1, needleCount, "Expected needle use SFX to trigger")
+        assertEquals(releasedBefore + 1, releasedCount, "Expected release SFX to trigger on needle rescue")
+
+        bridge.onActorRescued(slotId = 0, saverSlotId = 1, posX = 160, posY = 240)
+        assertEquals(releasedBefore + 2, releasedCount, "Expected release SFX to trigger on ally rescue")
 
         val dartBefore = dartCount
         bridge.onActorThrewDart(

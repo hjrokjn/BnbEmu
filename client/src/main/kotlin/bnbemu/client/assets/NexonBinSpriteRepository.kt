@@ -281,6 +281,29 @@ class NexonBinSpriteRepository(
         return sf to af
     }
 
+    override fun actorReleaseFrames(
+        slotId: Int,
+        bomberId: Int,
+        elapsedMs: Float,
+    ): List<SpriteFrame>? {
+        val fid = ACTOR_RELEASE_ACTION.frameIdAtElapsedMs(elapsedMs, tickMs = TICK_MS, loop = false)
+            .takeIf { it >= 0 } ?: 0
+        val charGroup = resolveCharacterGroup(bomberId)
+        val tint = slotColor(slotId)
+        val frames = ArrayList<SpriteFrame>(6)
+        for (part in ACTOR_LAYER_PARTS) {
+            val staticAnim = loadAnim("Character/$charGroup-Hurrah_${part}LayerStatic.bin")
+            val adjustAnim = loadAnim(
+                "Character/$charGroup-Hurrah_${part}LayerAdjust.bin",
+                tintColor = tint,
+                cacheSuffix = "#slot$slotId",
+            )
+            staticAnim?.frames?.getOrNull(fid)?.let { frames += it }
+            adjustAnim?.frames?.getOrNull(fid)?.let { frames += it }
+        }
+        return frames.ifEmpty { null }
+    }
+
     override fun thrownDartFrame(dirIndex: Int): SpriteFrame? {
         if (dirIndex !in 0..3) return null
         return loadAnim("Item/ThrownDart.bin")?.frames?.getOrNull(dirIndex)
@@ -507,6 +530,19 @@ class NexonBinSpriteRepository(
         )
 
         val ACTOR_DIE_DURATION_MS: Float = ACTOR_DIE_ACTION.durationMs(TICK_MS)
+
+        /**
+         * 原版 `ObjectTable.bin` 中全角色通用 `26 Release` 脱困欢呼动作序列（3 段，共 16 tick = 480ms）：
+         * 帧 `0 (8 tick) -> 3 (4 tick) -> 0 (4 tick)`，资源 `Character/Cxx-Hurrah_A/B/C`。
+         */
+        val ACTOR_RELEASE_ACTION: TileAction = TileAction(
+            name = "26 Release",
+            resource = "Character/C00-Hurrah_A",
+            frameIds = intArrayOf(0, 3, 0),
+            frameDelays = intArrayOf(8, 4, 4),
+        )
+
+        val ACTOR_RELEASE_DURATION_MS: Float = ACTOR_RELEASE_ACTION.durationMs(TICK_MS)
 
         fun resolveFxRoot(): File {
             val candidates = listOf(File("resource/fx"), File("../resource/fx"))
