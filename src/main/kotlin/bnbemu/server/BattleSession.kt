@@ -21,6 +21,7 @@ import bnbemu.packet.battle.BOMBER_STATE_SAVED
 import bnbemu.packet.battle.BOMBER_STATE_SHIELD
 import bnbemu.packet.battle.BOMBER_STATE_SHIELD_END
 import bnbemu.packet.battle.BOMBER_STATE_TRAPPED
+import bnbemu.packet.battle.BOMB_FLAG_LAUNCHED
 import bnbemu.packet.battle.BombKickThrow
 import bnbemu.packet.battle.BomberDeathDrop
 import bnbemu.packet.battle.BomberDeathList
@@ -2026,6 +2027,77 @@ class BattleSession(
                 "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot放泡广播: slot=$slotId bombId=$bombId " +
                     "grid=($gridRow,$gridCol) power=$effectivePower ctx=$contextSlot " +
                     "activeBombs=${sim.activeBombCount}"
+            )
+        }
+    }
+
+    /** 广播服务端 Bot 坦克发射水泡的 S→C op 139 [SetBomberEvent]（含 `BOMB_FLAG_LAUNCHED` 落点扩展）。 */
+    internal fun broadcastBotBombLaunched(
+        slotId: Int,
+        bombId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        launchDirIndex: Int,
+        power: Int,
+    ) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val effectivePower = power.coerceIn(1, 15)
+        broadcast(
+            SetBomberEvent(
+                slotId = slotId,
+                originGridX = originRow,
+                originGridY = originCol,
+                bombToken = bombId,
+                bombId = bombId,
+                contextSlot = contextSlot,
+                bombFlags = effectivePower or BOMB_FLAG_LAUNCHED,
+                landingGridX = landingRow,
+                landingGridY = landingCol,
+                launchDirection = launchDirIndex,
+            )
+        )
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op139] +${elapsedAuditMs()}ms Bot坦克发射泡广播: slot=$slotId bombId=$bombId " +
+                    "origin=($originRow,$originCol) landing=($landingRow,$landingCol) dir=$launchDirIndex power=$effectivePower"
+            )
+        }
+    }
+
+    /** 广播服务端 Bot 踢泡滑行的 S→C op 141 [BombKickThrow]（`action = 4 + dirIndex`）。 */
+    internal fun broadcastBotBombKicked(
+        slotId: Int,
+        bombId: Int,
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        dirIndex: Int,
+    ) {
+        assertInEventLoop()
+        if (isDestroyed || phase != Phase.RUNNING || gameOverSent) return
+        val action = 4 + (dirIndex and 0x03)
+        val now = nowMs()
+        bombMoves[bombId] = BombMoveState(action, bombId, fromRow, fromCol, toRow, toCol)
+        bombMoveSentAt[bombId] = now
+        broadcast(
+            BombKickThrow(
+                slotId = slotId,
+                bombId = bombId,
+                x = toRow,
+                y = toCol,
+                oldX = fromRow,
+                oldY = fromCol,
+                action = action,
+            )
+        )
+        if (debugMode) {
+            Logger.debug(
+                "[BattleAudit][op141] +${elapsedAuditMs(now)}ms Bot踢泡广播: slot=$slotId bombId=$bombId " +
+                    "action=$action ($fromRow,$fromCol)->($toRow,$toCol)"
             )
         }
     }

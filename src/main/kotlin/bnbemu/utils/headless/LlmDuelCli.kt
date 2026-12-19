@@ -1306,7 +1306,7 @@ object LlmDuelCli {
         }
         println(
             "ME  (slot=0): alive=${s0.isAlive} trap=${s0.isTrapped} cell=(${s0.gridRow},${s0.gridCol}) pos=(${s0.posX},${s0.posY}) " +
-                "spd=${s0.stats.effectiveSpeedLevel}(base=${s0.stats.speedLevel}) bomb=${sim.activeBombCountForSlot(0)}/${s0.stats.bombCapacity} pow=${s0.stats.bombPower} " +
+                "spd=${s0.stats.effectiveSpeedLevel}(base=${s0.stats.speedLevel}) bomb=${sim.activeBombCountForSlot(0)}/${s0.stats.effectiveBombCapacity} pow=${s0.stats.bombPower} " +
                 "item=${s0.stats.activeItemKind}(${s0.stats.activeItemCount}) ride=${s0.isRiding}(${s0.vehicleItemType}) danger=${if (d0 == BotHazardModel.INF_TIME) "SAFE" else "${d0}ms"}$meExtras"
         )
         for (i in 1..session.botCount) {
@@ -1332,7 +1332,7 @@ object LlmDuelCli {
             val moveArrow = formatBotMoveArrow(s.action, s.lastMoveDir, s.isAlive)
             println(
                 "BOT (slot=$i): alive=${s.isAlive} trap=${s.isTrapped} cell=(${s.gridRow},${s.gridCol}) pos=(${s.posX},${s.posY}) dir=$moveArrow " +
-                    "spd=${s.stats.effectiveSpeedLevel} bomb=${sim.activeBombCountForSlot(i)}/${s.stats.bombCapacity} pow=${s.stats.bombPower} " +
+                    "spd=${s.stats.effectiveSpeedLevel} bomb=${sim.activeBombCountForSlot(i)}/${s.stats.effectiveBombCapacity} pow=${s.stats.bombPower} " +
                     "ride=${s.isRiding}(${s.vehicleItemType}) danger=${if (d == BotHazardModel.INF_TIME) "SAFE" else "${d}ms"}$botExtras"
             )
         }

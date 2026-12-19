@@ -68,6 +68,49 @@ class BotBattleRunner(
             battle.broadcastBotBombPlaced(slotId, bombId, row, col, power)
         }
 
+        override fun onBombLaunched(
+            slotId: Int,
+            bombId: Int,
+            originRow: Int,
+            originCol: Int,
+            landingRow: Int,
+            landingCol: Int,
+            launchDirIndex: Int,
+            power: Int,
+        ) {
+            battle.broadcastBotBombLaunched(
+                slotId = slotId,
+                bombId = bombId,
+                originRow = originRow,
+                originCol = originCol,
+                landingRow = landingRow,
+                landingCol = landingCol,
+                launchDirIndex = launchDirIndex,
+                power = power,
+            )
+        }
+
+        override fun onBombKicked(
+            slotId: Int,
+            bombId: Int,
+            fromRow: Int,
+            fromCol: Int,
+            toRow: Int,
+            toCol: Int,
+            dirIndex: Int,
+            moveDurationMs: Long,
+        ) {
+            battle.broadcastBotBombKicked(
+                slotId = slotId,
+                bombId = bombId,
+                fromRow = fromRow,
+                fromCol = fromCol,
+                toRow = toRow,
+                toCol = toCol,
+                dirIndex = dirIndex,
+            )
+        }
+
         override fun onBoxPushed(slotId: Int, boxSeq: Int, fromRow: Int, fromCol: Int, toRow: Int, toCol: Int) {
             battle.broadcastBotBoxPushed(slotId, boxSeq, fromRow, fromCol, toRow, toCol)
         }

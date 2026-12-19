@@ -281,6 +281,10 @@ data class ActorBattleStats(
     val activeShipSpec: ShipSpec?
         get() = if (vehicleItemType >= 0) BattleAttrCatalog.shipSpecForItem(vehicleItemType) else null
 
+    /** 实时有效水泡容量：骑乘坦克时临时提升至角色允许的最大值 [maxBombCapacity]，下马后自动恢复为 [bombCapacity]。 */
+    val effectiveBombCapacity: Int
+        get() = if (activeShipSpec?.isTank == true) maxBombCapacity else bombCapacity
+
     val effectiveSpeedLevel: Int
         get() = activeShipSpec?.speedLevel ?: speedLevel
 
@@ -610,6 +614,26 @@ class SimBomb {
 interface BattleEventSink {
     fun onActorMoved(slotId: Int, posX: Int, posY: Int, action: Int) {}
     fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {}
+    fun onBombLaunched(
+        slotId: Int,
+        bombId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        launchDirIndex: Int,
+        power: Int,
+    ) {}
+    fun onBombKicked(
+        slotId: Int,
+        bombId: Int,
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        dirIndex: Int,
+        moveDurationMs: Long,
+    ) {}
     fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {}
     fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {}
     fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {}
@@ -666,6 +690,7 @@ data class SlotMatchMetrics(
     val springsUsed: Int = 0,
     val shieldsUsed: Int = 0,
     val dartsThrown: Int = 0,
+    val bombsKicked: Int = 0,
 )
 
 /**
@@ -683,6 +708,7 @@ class SimMetricsSink : BattleEventSink {
     val boxesPushed = IntArray(MAX_SESSION_SLOTS)
     val itemsPicked = IntArray(MAX_SESSION_SLOTS)
     val bombsPlaced = IntArray(MAX_SESSION_SLOTS)
+    val bombsKicked = IntArray(MAX_SESSION_SLOTS)
     val stepsMoved = IntArray(MAX_SESSION_SLOTS)
     val needlesUsed = IntArray(MAX_SESSION_SLOTS)
     val springsUsed = IntArray(MAX_SESSION_SLOTS)
@@ -704,6 +730,7 @@ class SimMetricsSink : BattleEventSink {
         boxesPushed.fill(0)
         itemsPicked.fill(0)
         bombsPlaced.fill(0)
+        bombsKicked.fill(0)
         stepsMoved.fill(0)
         needlesUsed.fill(0)
         springsUsed.fill(0)
@@ -726,6 +753,32 @@ class SimMetricsSink : BattleEventSink {
 
     override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
         if (slotId in 0 until MAX_SESSION_SLOTS) bombsPlaced[slotId]++
+    }
+
+    override fun onBombLaunched(
+        slotId: Int,
+        bombId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        launchDirIndex: Int,
+        power: Int,
+    ) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) bombsPlaced[slotId]++
+    }
+
+    override fun onBombKicked(
+        slotId: Int,
+        bombId: Int,
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        dirIndex: Int,
+        moveDurationMs: Long,
+    ) {
+        if (slotId in 0 until MAX_SESSION_SLOTS) bombsKicked[slotId]++
     }
 
     override fun onBoxDestroyed(row: Int, col: Int, revealedItemSeq: Int, revealedItemType: Int, ownerSlotId: Int) {
@@ -816,6 +869,7 @@ class SimMetricsSink : BattleEventSink {
             springsUsed = springsUsed[s],
             shieldsUsed = shieldsUsed[s],
             dartsThrown = dartsThrown[s],
+            bombsKicked = bombsKicked[s],
         )
     }
 }

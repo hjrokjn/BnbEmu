@@ -822,7 +822,9 @@ class BattleSimulation(
             // 对齐 CA.exe sub_469728 (case 4..7 / 20..23) + sub_46876E：
             // 角色朝向与行走状态始终跟随当前按住的行走方向 dir，拐角滑移或顶墙受阻时均保持该方向与行走动画
             slot.lastMoveDir = dir
-            kinematicCursor.set(slot.posX, slot.posY, slot.moveRemainderSubPx)
+            val preX = slot.posX
+            val preY = slot.posY
+            kinematicCursor.set(preX, preY, slot.moveRemainderSubPx)
             SimKinematics.step(
                 cursor = kinematicCursor,
                 dir = dir,
@@ -843,7 +845,13 @@ class BattleSimulation(
             slot.posY = kinematicCursor.posY
             slot.moveRemainderSubPx = kinematicCursor.moveRemainderSubPx
 
-            if (kinematicCursor.moved) {
+            val kicked = if (slot.stats.canKick && !slot.isRiding && kinematicCursor.attemptedStepPx > 0) {
+                tryKickBombsOnMoveSweep(slot, preX, preY, dir, kinematicCursor.attemptedStepPx, sink)
+            } else {
+                false
+            }
+
+            if (kinematicCursor.moved || kicked) {
                 resetPushState(slot)
             } else {
                 tryPushMovableBox(slot, dir, dtMs, sink)
@@ -1433,8 +1441,318 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return -1
         if (phase == SimPhase.FINISHED || !s.hasSeat || !s.isAlive || s.isTrapped) return -1
         if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs)) return -1
-        if (activeBombsBySlot[slotId] >= s.stats.bombCapacity) return -1
+        if (activeBombsBySlot[slotId] >= s.stats.effectiveBombCapacity) return -1
+        if (s.stats.activeShipSpec?.isTank == true) {
+            val launchDir = when {
+                s.intentMove != BotMoveDirection.NONE -> s.intentMove
+                s.lastMoveDir != BotMoveDirection.NONE -> s.lastMoveDir
+                else -> BotMoveDirection.DOWN
+            }
+            return tryLaunchTankBomb(slotId, launchDir, sink)
+        }
         return placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
+    }
+
+    /**
+     * 坦克骑乘状态下沿指定方向发射水泡（对齐 CA.exe 坦克炮泡 `bombFlags & 0x20`）：
+     * - 从炮口 `(s.gridRow, s.gridCol)` 沿 `dir` 追踪最远无阻挡落点（遇边界、墙/箱、水泡、障碍物或存活角色停在前一格）；
+     * - 若前方紧邻阻挡（飞行距离 0 格），退回炮口格原地落泡；
+     * - 否则委托 [registerLaunchedBomb] 登记飞行中水泡（途经固定钉子格时自动截断并在撞钉时刻同帧引爆），
+     *   并触发 [BattleEventSink.onBombLaunched]。
+     */
+    fun tryLaunchTankBomb(
+        slotId: Int,
+        dir: BotMoveDirection = BotMoveDirection.NONE,
+        sink: BattleEventSink? = null,
+    ): Int {
+        if (phase == SimPhase.FINISHED) return -1
+        val s = slots.getOrNull(slotId) ?: return -1
+        if (!s.hasSeat || !s.isSimulated || !s.isAlive || s.isTrapped) return -1
+        if (s.isRideAnimLocked(nowMs) || s.isReleaseAnimLocked(nowMs) || s.hasPendingSpringLanding()) return -1
+        if (s.stats.activeShipSpec?.isTank != true) return -1
+        if (activeBombsBySlot[slotId] >= s.stats.effectiveBombCapacity) return -1
+
+        val effDir = when {
+            dir != BotMoveDirection.NONE -> dir
+            s.intentMove != BotMoveDirection.NONE -> s.intentMove
+            s.lastMoveDir != BotMoveDirection.NONE -> s.lastMoveDir
+            else -> BotMoveDirection.DOWN
+        }
+        val originRow = s.gridRow
+        val originCol = s.gridCol
+        val farPacked = traceBombSlideEnd(originRow, originCol, effDir, excludeSlotId = slotId)
+        val farRow = farPacked ushr 16
+        val farCol = farPacked and 0xFFFF
+        if (farRow == originRow && farCol == originCol) {
+            return placeBotBomb(slotId, originRow, originCol, s.stats.bombPower, sink)
+        }
+
+        val effPower = s.stats.bombPower.coerceIn(1, 15)
+        val bombId = allocateBombId()
+        if (bombId < 0) return -1
+        val flightMs = estimateClientBombSlideMs(originRow, originCol, farRow, farCol)
+            .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+        val registered = registerLaunchedBomb(
+            bombId = bombId,
+            ownerSlotId = slotId,
+            originRow = originRow,
+            originCol = originCol,
+            landingRow = farRow,
+            landingCol = farCol,
+            power = effPower,
+            totalFuseMs = config.bombFuseMs,
+            activationDelayMs = flightMs,
+            pinFallbackMarginMs = 0L,
+            deferLandingActivationToCaller = false,
+        ) ?: return -1
+        s.lastMoveDir = effDir
+        sink?.onBombLaunched(
+            slotId = slotId,
+            bombId = registered.id,
+            originRow = originRow,
+            originCol = originCol,
+            landingRow = farRow,
+            landingCol = farCol,
+            launchDirIndex = effDir.dirIndex,
+            power = effPower,
+        )
+        return registered.id
+    }
+
+    /**
+     * 踢出角色前方相邻格的静止水泡（需具备踢泡能力 [ActorBattleStats.canKick] 且未骑乘）。
+     *
+     * @return 被踢出的 `bombId`，无法踢出时返回 `-1`。
+     */
+    fun tryKickBomb(
+        slotId: Int,
+        dir: BotMoveDirection,
+        sink: BattleEventSink? = null,
+    ): Int {
+        val s = slots.getOrNull(slotId) ?: return -1
+        if (dir == BotMoveDirection.NONE) return -1
+        val curRow = SimConfig.pixelToGridRow(s.posY, height)
+        val curCol = SimConfig.pixelToGridCol(s.posX, width)
+        return tryKickBombAtCell(s, curRow + dir.dy, curCol + dir.dx, dir, sink)
+    }
+
+    /**
+     * 对齐 CA.exe `CGOBomber_StepLinearCollision` (`0x004636D2`) -> `CGameStage_HandleTilePushOrKick` (`0x0054EC0D`)：
+     * - 第一段碰撞（40×40 完整包围盒）：移动方向前缘跨入新行/新列时，对前缘覆盖的 1~2 个格子均尝试踢泡
+     *   （支持边角踢泡，且与 `TryCornerSlide` 拐角滑行同帧共存）；
+     * - 第二段碰撞（15px 内缩 10×10 中心盒）：角色刚离开水泡中心盒、40×40 盒仍轻微重叠水泡格时折返撞泡，
+     *   同样触发踢泡（对应原版 `a6 = 1`）。
+     */
+    private fun tryKickBombsOnMoveSweep(
+        slot: SimSlotState,
+        preX: Int,
+        preY: Int,
+        dir: BotMoveDirection,
+        attemptedStepPx: Int,
+        sink: BattleEventSink?,
+    ): Boolean {
+        if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE || attemptedStepPx <= 0) return false
+        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return false
+        if (slot.isRiding || !slot.stats.canKick) return false
+        if (slot.isRideAnimLocked(nowMs) || slot.isReleaseAnimLocked(nowMs) || slot.hasPendingSpringLanding()) return false
+
+        val axisMoved = if (dir.dx != 0) kotlin.math.abs(slot.posX - preX) else kotlin.math.abs(slot.posY - preY)
+        if (axisMoved >= attemptedStepPx) return false
+
+        val cell = SimConfig.CELL_PX
+        val inset = SimConfig.BOMB_COLLISION_INSET_PX
+        val maxPosX = (width - 1) * cell
+        val maxPosY = (height - 1) * cell + (cell - 1)
+        val sweepPx = attemptedStepPx.coerceAtMost(SimConfig.MAX_SUBSTEP_PX)
+        val probeX: Int
+        val probeY: Int
+        val nextX: Int
+        val nextY: Int
+        if (dir.dx != 0) {
+            val stopX = slot.posX
+            val alignedAtStop = stopX % cell == 0 ||
+                (stopX + inset) % cell == 0 ||
+                (stopX + cell - inset) % cell == 0
+            if (alignedAtStop) {
+                probeX = stopX
+                probeY = preY
+                nextX = (probeX + dir.dx).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+            } else {
+                probeX = preX
+                probeY = preY
+                nextX = (probeX + dir.dx * sweepPx).coerceIn(SimConfig.MIN_POS_X, maxPosX)
+            }
+            nextY = probeY
+        } else {
+            val stopY = slot.posY
+            val stopTopY = stopY - (cell - 1)
+            val alignedAtStop = stopTopY % cell == 0 ||
+                (stopTopY + inset) % cell == 0 ||
+                (stopTopY + cell - inset) % cell == 0
+            if (alignedAtStop) {
+                probeX = preX
+                probeY = stopY
+                nextY = (probeY + dir.dy).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+            } else {
+                probeX = preX
+                probeY = preY
+                nextY = (probeY + dir.dy * sweepPx).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
+            }
+            nextX = probeX
+        }
+        if (nextX == probeX && nextY == probeY) return false
+
+        var kickedAny = false
+        // 1) 第一段碰撞：40×40 完整包围盒前缘（同时检测边角跨越的 1~2 格）
+        if (dir.dx != 0) {
+            val curEdgeCol = if (dir.dx < 0) probeX / cell else (probeX + cell - 1) / cell
+            val nextEdgeCol = if (dir.dx < 0) nextX / cell else (nextX + cell - 1) / cell
+            if (nextEdgeCol != curEdgeCol) {
+                val r0 = (probeY - (cell - 1)) / cell
+                val r1 = probeY / cell
+                if (tryKickBombAtCell(slot, r0, nextEdgeCol, dir, sink) >= 0) kickedAny = true
+                if (r1 != r0 && tryKickBombAtCell(slot, r1, nextEdgeCol, dir, sink) >= 0) kickedAny = true
+            }
+        } else {
+            val curEdgeRow = if (dir.dy < 0) (probeY - (cell - 1)) / cell else probeY / cell
+            val nextEdgeRow = if (dir.dy < 0) (nextY - (cell - 1)) / cell else nextY / cell
+            if (nextEdgeRow != curEdgeRow) {
+                val c0 = probeX / cell
+                val c1 = (probeX + cell - 1) / cell
+                if (tryKickBombAtCell(slot, nextEdgeRow, c0, dir, sink) >= 0) kickedAny = true
+                if (c1 != c0 && tryKickBombAtCell(slot, nextEdgeRow, c1, dir, sink) >= 0) kickedAny = true
+            }
+        }
+        if (kickedAny) return true
+
+        // 2) 第二段碰撞：15px 内缩 10×10 中心盒前缘（对应 CA.exe sub_4636D2 a6=1）
+        if (dir.dx != 0) {
+            val curInsetCol = if (dir.dx < 0) (probeX + inset) / cell else (probeX + cell - 1 - inset) / cell
+            val nextInsetCol = if (dir.dx < 0) (nextX + inset) / cell else (nextX + cell - 1 - inset) / cell
+            if (nextInsetCol != curInsetCol) {
+                val r0 = (probeY - (cell - 1) + inset) / cell
+                val r1 = (probeY - inset) / cell
+                if (tryKickBombAtCell(slot, r0, nextInsetCol, dir, sink) >= 0) kickedAny = true
+                if (r1 != r0 && tryKickBombAtCell(slot, r1, nextInsetCol, dir, sink) >= 0) kickedAny = true
+            }
+        } else {
+            val curInsetRow = if (dir.dy < 0) (probeY - (cell - 1) + inset) / cell else (probeY - inset) / cell
+            val nextInsetRow = if (dir.dy < 0) (nextY - (cell - 1) + inset) / cell else (nextY - inset) / cell
+            if (nextInsetRow != curInsetRow) {
+                val c0 = (probeX + inset) / cell
+                val c1 = (probeX + cell - 1 - inset) / cell
+                if (tryKickBombAtCell(slot, nextInsetRow, c0, dir, sink) >= 0) kickedAny = true
+                if (c1 != c0 && tryKickBombAtCell(slot, nextInsetRow, c1, dir, sink) >= 0) kickedAny = true
+            }
+        }
+        return kickedAny
+    }
+
+    private fun tryKickBombAtCell(
+        slot: SimSlotState,
+        bombRow: Int,
+        bombCol: Int,
+        dir: BotMoveDirection,
+        sink: BattleEventSink?,
+    ): Int {
+        if (phase == SimPhase.FINISHED || dir == BotMoveDirection.NONE) return -1
+        if (!slot.hasSeat || !slot.isSimulated || !slot.isAlive || slot.isTrapped) return -1
+        if (slot.isRiding || !slot.stats.canKick) return -1
+        if (slot.isRideAnimLocked(nowMs) || slot.isReleaseAnimLocked(nowMs) || slot.hasPendingSpringLanding()) return -1
+
+        if (!board.inBounds(bombRow, bombCol)) return -1
+        val poolIdx = bombIndexAtCell[board.cellIndex(bombRow, bombCol)]
+        if (poolIdx < 0) return -1
+        val b = bombPool[poolIdx]
+        if (!b.active || b.state == 0 || b.isMoving) return -1
+
+        val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
+        val farRow = farPacked ushr 16
+        val farCol = farPacked and 0xFFFF
+        if (farRow == bombRow && farCol == bombCol) return -1
+
+        val hitPacked = board.findFirstPinTileOnRay(bombRow, bombCol, farRow, farCol)
+        val simToRow: Int
+        val simToCol: Int
+        val slideMs: Long
+        val hitPin: Boolean
+        if (hitPacked >= 0) {
+            val pinRow = hitPacked ushr 16
+            val pinCol = hitPacked and 0xFFFF
+            simToRow = pinRow
+            simToCol = pinCol
+            slideMs = estimateClientLaunchedBombPinHitMs(
+                originRow = bombRow,
+                originCol = bombCol,
+                landingRow = farRow,
+                landingCol = farCol,
+                pinRow = pinRow,
+                pinCol = pinCol,
+            ).coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+            hitPin = true
+        } else {
+            simToRow = farRow
+            simToCol = farCol
+            slideMs = estimateClientBombSlideMs(bombRow, bombCol, farRow, farCol)
+                .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+            hitPin = false
+        }
+
+        val bombId = b.id
+        if (!moveBomb(bombId = bombId, toRow = simToRow, toCol = simToCol, moveDurationMs = slideMs, nowMs = nowMs)) {
+            return -1
+        }
+        if (hitPin) {
+            b.landingFuseMs = 0L
+        }
+        sink?.onBombKicked(
+            slotId = slot.slotId,
+            bombId = bombId,
+            fromRow = bombRow,
+            fromCol = bombCol,
+            toRow = farRow,
+            toCol = farCol,
+            dirIndex = dir.dirIndex,
+            moveDurationMs = slideMs,
+        )
+        return bombId
+    }
+
+    /**
+     * 沿正交方向 `dir` 从 `(fromRow, fromCol)` 追踪水泡滑行/发射的最远无阻挡落点（不含固定钉子格截断）。
+     * 遇越界、不可通行地形、已有水泡、地面障碍物或其他存活角色占格时停在前一格。
+     * 返回打包坐标 `(row shl 16) or col`。
+     */
+    private fun traceBombSlideEnd(
+        fromRow: Int,
+        fromCol: Int,
+        dir: BotMoveDirection,
+        excludeSlotId: Int,
+    ): Int {
+        var r = fromRow
+        var c = fromCol
+        if (dir == BotMoveDirection.NONE) return (r shl 16) or (c and 0xFFFF)
+        while (true) {
+            val nr = r + dir.dy
+            val nc = c + dir.dx
+            if (!board.inBounds(nr, nc)) break
+            if (!board.isWalkable(nr, nc)) break
+            if (hasActiveBombAt(nr, nc)) break
+            if (board.obstacleTypeAt(nr, nc) >= 0) break
+            if (hasAliveActorAtCell(nr, nc, excludeSlotId = excludeSlotId)) break
+            r = nr
+            c = nc
+        }
+        return (r shl 16) or (c and 0xFFFF)
+    }
+
+    private fun hasAliveActorAtCell(row: Int, col: Int, excludeSlotId: Int = -1): Boolean {
+        for (other in slots) {
+            if (!other.hasSeat || !other.isAlive || other.slotId == excludeSlotId) continue
+            if (other.hasPendingSpringLanding()) continue
+            if (other.gridRow == row && other.gridCol == col) return true
+        }
+        return false
     }
 
     fun placeBotBomb(
@@ -2173,7 +2491,8 @@ class BattleSimulation(
         override fun slotPosY(slotId: Int): Int = slots.getOrNull(slotId)?.posY ?: 0
         override fun slotGridRow(slotId: Int): Int = slots.getOrNull(slotId)?.gridRow ?: 0
         override fun slotGridCol(slotId: Int): Int = slots.getOrNull(slotId)?.gridCol ?: 0
-        override fun slotBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombCapacity ?: 1
+        override fun slotBombCapacity(slotId: Int): Int =
+            slots.getOrNull(slotId)?.stats?.effectiveBombCapacity ?: 1
         override fun slotMaxBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombCapacity ?: 1
         override fun slotActiveBombs(slotId: Int): Int = activeBombCountForSlot(slotId)
         override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
@@ -2321,6 +2640,34 @@ class BattleSimulation(
                     startNowMs = startNowMs,
                 )
             }
+        }
+
+        /**
+         * 按真端 `CA.exe sub_459C69` 估算水泡从 `(fromRow, fromCol)` 滑行/发射至 `(toRow, toCol)` 所需耗时（ms）。
+         */
+        fun estimateClientBombSlideMs(
+            fromRow: Int,
+            fromCol: Int,
+            toRow: Int,
+            toCol: Int,
+        ): Long {
+            val cell = SimConfig.CELL_PX
+            var curX = fromCol * cell
+            var curY = fromRow * cell + (cell - 1)
+            val dstX = toCol * cell
+            val dstY = toRow * cell + (cell - 1)
+            if (curX == dstX && curY == dstY) return 0L
+            var ticks = 0
+            while (ticks < 60 && (curX != dstX || curY != dstY)) {
+                ticks++
+                val stepX = clientLaunchStepPx(curX, dstX)
+                val stepY = clientLaunchStepPx(curY, dstY)
+                if (dstX < curX) curX -= stepX
+                else if (dstX > curX) curX += stepX
+                else if (dstY > curY) curY += stepY
+                else if (dstY < curY) curY -= stepY
+            }
+            return ticks * SimConfig.CLIENT_TICK_MS
         }
 
         /**

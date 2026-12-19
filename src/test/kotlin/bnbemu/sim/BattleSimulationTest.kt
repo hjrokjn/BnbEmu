@@ -1620,4 +1620,371 @@ class BattleSimulationTest {
         assertEquals(1, sim.slots[0].stats.bombCapacity, "吃 RedDevil 不应改动放泡上限")
         assertEquals(1, sim.slots[0].stats.bombPower, "吃 RedDevil 不应改动水泡威力")
     }
+
+    @Test
+    fun `walking into bomb with kick ability slides bomb until obstacle and extends landing fuse`() {
+        val grid = openGrid(7, 7) { g ->
+            g[3 * 7 + 5] = InitialCellTile(TileKind.WALL) // (3, 5) 为墙，水泡应停在 (3, 4)
+        }
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, bombFuseMs = 2_800L, defaultLandingFuseMs = 2_000L),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159), // (row=3, col=1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        // 在 (3, 2) 放一颗静止水泡
+        val bombId = sim.registerBomb(bombId = 1001, ownerSlotId = 1, row = 3, col = 2, power = 1, fuseMs = 2_800L)!!.id
+
+        val kickedEvents = mutableListOf<List<Int>>()
+        val stateChanges = mutableListOf<Pair<Int, Int>>()
+        val explodedAt = mutableListOf<Triple<Int, Int, Long>>()
+        val sink = object : BattleEventSink {
+            override fun onBombKicked(
+                slotId: Int,
+                bombId: Int,
+                fromRow: Int,
+                fromCol: Int,
+                toRow: Int,
+                toCol: Int,
+                dirIndex: Int,
+                moveDurationMs: Long,
+            ) {
+                kickedEvents += listOf(slotId, bombId, fromRow, fromCol, toRow, toCol, dirIndex, moveDurationMs.toInt())
+            }
+
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateChanges += bombId to newState
+            }
+
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                explodedAt += Triple(row, col, sim.nowMs)
+            }
+        }
+
+        // 1) 无踢泡能力时顶泡不会踢动
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L, sink)
+        assertTrue(kickedEvents.isEmpty(), "无踢泡能力时不得踢动水泡")
+        assertTrue(sim.hasActiveBombAt(3, 2))
+
+        // 2) 赋予踢泡能力后继续向右顶泡，应立即踢至墙前一格 (3, 4)
+        sim.applyItemToSlot(0, 3) // ItemShoe
+        assertTrue(sim.slots[0].stats.canKick)
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L, sink)
+
+        assertEquals(1, kickedEvents.size, "应触发一次 onBombKicked 回调")
+        assertEquals(listOf(0, bombId, 3, 2, 3, 4, BotMoveDirection.RIGHT.dirIndex), kickedEvents[0].subList(0, 7))
+        val slideMs = kickedEvents[0][7].toLong()
+        assertTrue(slideMs > 0L)
+        assertFalse(sim.hasActiveBombAt(3, 2), "原格水泡应已移走")
+        assertTrue(sim.hasActiveBombAt(3, 4), "目标格 (3,4) 应登记该水泡")
+        val movingBomb = sim.findBombById(bombId)!!
+        assertTrue(movingBomb.isMoving)
+        assertEquals(3, movingBomb.gridRow)
+        assertEquals(4, movingBomb.gridCol)
+
+        // 3) 推进至滑行结束：落地激活并续命 2000ms
+        sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
+        sim.advanceBombsAt(sim.nowMs + slideMs, sink)
+        assertTrue(stateChanges.any { it.first == bombId && it.second == 1 }, "滑行落地后应触发 state=1 激活")
+        val landedBomb = sim.findBombById(bombId)!!
+        assertFalse(landedBomb.isMoving)
+        assertEquals(1, landedBomb.state)
+        assertTrue(explodedAt.isEmpty(), "刚落地续命期间不应提前引爆")
+
+        // 4) 再推进 2000ms 正常在 (3, 4) 引爆
+        sim.advanceBombsAt(sim.nowMs + 2_000L, sink)
+        assertEquals(1, explodedAt.size)
+        assertEquals(3, explodedAt[0].first)
+        assertEquals(4, explodedAt[0].second)
+    }
+
+    @Test
+    fun `kicked bomb truncates and detonates immediately on pin tile and respects riding or blocked restrictions`() {
+        val grid = openGrid(7, 7) { g ->
+            g[3 * 7 + 4] = InitialCellTile(TileKind.EMPTY, isPinTile = true) // (3, 4) 固定钉子格
+            g[3 * 7 + 6] = InitialCellTile(TileKind.WALL)
+        }
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159), // (3, 1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        sim.applyItemToSlot(0, 3) // canKick = true
+        val bombId = sim.registerBomb(bombId = 1002, ownerSlotId = 1, row = 3, col = 2, power = 1)!!.id
+
+        // 骑乘时禁止踢泡
+        sim.setRiding(0, riding = true, vehicleItemType = 26)
+        assertEquals(-1, sim.tryKickBomb(0, BotMoveDirection.RIGHT), "骑乘状态下不得踢泡")
+        sim.setRiding(0, riding = false)
+
+        val stateChanges = mutableListOf<Int>()
+        val exploded = mutableListOf<Pair<Int, Int>>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateChanges += newState
+            }
+
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                exploded += row to col
+            }
+        }
+
+        val kickedId = sim.tryKickBomb(0, BotMoveDirection.RIGHT, sink)
+        assertEquals(bombId, kickedId)
+        val b = sim.findBombById(bombId)!!
+        assertEquals(3, b.gridRow)
+        assertEquals(4, b.gridCol, "途经固定钉子格时 sim 落点应截断到 (3,4)")
+        assertEquals(0L, b.landingFuseMs)
+
+        // 推进至撞钉时刻：直接引爆且不发 state=1
+        sim.advanceBombsAt(b.expireAtMs, sink)
+        assertFalse(1 in stateChanges, "撞钉截停引爆不得广播 state=1")
+        assertEquals(listOf(3 to 4), exploded)
+    }
+
+    @Test
+    fun `tank riding launches bomb along facing ray, stops before actors or walls, and detonates on pin tiles`() {
+        val grid = openGrid(9, 7) { g ->
+            g[3 * 9 + 7] = InitialCellTile(TileKind.WALL) // (3, 7) 为墙
+            g[1 * 9 + 4] = InitialCellTile(TileKind.EMPTY, isPinTile = true) // (1, 4) 固定钉子格
+        }
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, bombFuseMs = 2_800L),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159), // (row=3, col=1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 200, spawnPosY = 159), // (row=3, col=5)
+            ),
+        )
+        sim.applyItemToSlot(0, 0) // bombCapacity = 2
+        sim.setRiding(0, riding = true, vehicleItemType = 36) // Tank (isTank=true)
+        assertTrue(sim.slots[0].stats.activeShipSpec?.isTank == true)
+
+        val launched = mutableListOf<List<Int>>()
+        val placed = mutableListOf<Pair<Int, Int>>()
+        val stateChanges = mutableListOf<Pair<Int, Int>>()
+        val exploded = mutableListOf<Triple<Int, Int, Long>>()
+        val sink = object : BattleEventSink {
+            override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
+                placed += row to col
+            }
+
+            override fun onBombLaunched(
+                slotId: Int,
+                bombId: Int,
+                originRow: Int,
+                originCol: Int,
+                landingRow: Int,
+                landingCol: Int,
+                launchDirIndex: Int,
+                power: Int,
+            ) {
+                launched += listOf(slotId, bombId, originRow, originCol, landingRow, landingCol, launchDirIndex, power)
+            }
+
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateChanges += bombId to newState
+            }
+
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                exploded += Triple(row, col, sim.nowMs)
+            }
+        }
+
+        // 1) 向右发射：slot1 站在 (3, 5)，炮泡应停在角色前一格 (3, 4)
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
+        sim.step(30L, sink)
+        assertEquals(1, launched.size, "坦克骑乘放泡应走 onBombLaunched")
+        assertTrue(placed.isEmpty())
+        val firstBombId = launched[0][1]
+        assertEquals(listOf(0, firstBombId, 3, 1, 3, 4, BotMoveDirection.RIGHT.dirIndex, 1), launched[0])
+        val b1 = sim.findBombById(firstBombId)!!
+        assertTrue(b1.isMoving)
+        assertTrue(b1.isSpecial)
+        assertEquals(3, b1.gridRow)
+        assertEquals(4, b1.gridCol)
+
+        // 飞行结束落地激活（state=1），总引信保持 2800ms
+        val landAtMs = b1.expireAtMs
+        sim.advanceBombsAt(landAtMs, sink)
+        assertTrue(stateChanges.any { it.first == firstBombId && it.second == 1 })
+        assertEquals(30L + 2_800L, sim.findBombById(firstBombId)!!.expireAtMs, "坦克炮泡总引信应保持 2800ms")
+        sim.advanceBombsAt(30L + 2_800L, sink)
+        assertEquals(1, exploded.size)
+        assertEquals(3, exploded[0].first)
+        assertEquals(4, exploded[0].second)
+
+        // 2) 移至 (1, 1) 向右发射穿过 (1, 4) 固定钉子格：应截断在 (1, 4) 并撞钉即爆
+        sim.slots[0].posX = 40
+        sim.slots[0].posY = 79 // row=1, col=1
+        sim.slots[0].gridRow = 1
+        sim.slots[0].gridCol = 1
+        stateChanges.clear()
+        exploded.clear()
+        val pinBombId = sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink)
+        assertTrue(pinBombId >= 0)
+        val bPin = sim.findBombById(pinBombId)!!
+        assertEquals(1, bPin.gridRow)
+        assertEquals(4, bPin.gridCol, "穿过钉子格的坦克炮泡应截断至钉子格 (1,4)")
+        assertEquals(0L, bPin.landingFuseMs)
+        sim.advanceBombsAt(bPin.expireAtMs, sink)
+        assertFalse(stateChanges.any { it.first == pinBombId && it.second == 1 }, "撞钉炮泡不得发 state=1")
+        assertEquals(1, exploded.size)
+        assertEquals(1 to 4, exploded[0].first to exploded[0].second)
+
+        // 3) 贴墙 (3, 6) 向右朝墙 (3, 7) 放泡：飞行距离 0 格，退回炮口格原地落泡
+        sim.slots[0].posX = 240
+        sim.slots[0].posY = 159 // row=3, col=6
+        sim.slots[0].gridRow = 3
+        sim.slots[0].gridCol = 6
+        val wallBombId = sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink)
+        assertTrue(wallBombId >= 0)
+        assertEquals(listOf(3 to 6), placed, "贴墙 0 格发射应退回炮口格原地落泡")
+    }
+
+    @Test
+    fun `kicking bomb corner triggers both corner slide and bomb kick on the same tick like CA_exe`() {
+        val grid = openGrid(7, 7) { g ->
+            g[3 * 7 + 5] = InitialCellTile(TileKind.WALL) // (3, 5) 为墙，(3, 2) 踢出后应停在 (3, 4)
+        }
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        // slot0 站在 col=1 右边缘 (posX=40)，纵坐标跨 row=2 和 row=3：
+        // posY=135 -> topY=96 (remY=16 <= 23，在上方 (2,2) 通畅时触发向上拐角滑行，同时前缘撞到 (3,2) 水泡边角)
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 135),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        sim.applyItemToSlot(0, 3) // ItemShoe (canKick=true)
+        val bombId = sim.registerBomb(bombId = 2001, ownerSlotId = 1, row = 3, col = 2, power = 1)!!.id
+
+        val kicked = mutableListOf<Triple<Int, Int, Int>>()
+        val sink = object : BattleEventSink {
+            override fun onBombKicked(
+                slotId: Int,
+                bombId: Int,
+                fromRow: Int,
+                fromCol: Int,
+                toRow: Int,
+                toCol: Int,
+                dirIndex: Int,
+                moveDurationMs: Long,
+            ) {
+                kicked += Triple(bombId, toRow, toCol)
+            }
+        }
+
+        // 1) 横向踢到水泡上边角：同帧既发生向上拐角滑行（posY 减小），又把 (3, 2) 水泡向右踢至 (3, 4)
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L, sink)
+        assertTrue(sim.slots[0].posY < 135, "踢到水泡边角时应保留原版向上拐角滑行")
+        assertEquals(listOf(Triple(bombId, 3, 4)), kicked, "触发拐角滑行同帧必须将边角水泡踢出")
+        assertTrue(sim.findBombById(bombId)!!.isMoving)
+
+        // 2) 纵向踢到水泡左边角：slot0 跨 col=2 和 col=3 (posX=90, posY=79 -> row=1 贴边)，
+        //    (2, 2) 通畅、(2, 3) 有水泡，向下走应同帧向左拐角滑行并把 (2, 3) 水泡向下踢至 (6, 3)
+        sim.slots[0].posX = 90
+        sim.slots[0].posY = 79
+        sim.slots[0].gridRow = 1
+        sim.slots[0].gridCol = 2
+        val vBombId = sim.registerBomb(bombId = 2002, ownerSlotId = 1, row = 2, col = 3, power = 1)!!.id
+        kicked.clear()
+        sim.setIntent(0, BotMoveDirection.DOWN, placeBomb = false)
+        sim.step(30L, sink)
+        assertTrue(sim.slots[0].posX < 90, "纵向踢到水泡边角时应保留原版向左拐角滑行")
+        assertEquals(listOf(Triple(vBombId, 6, 3)), kicked, "纵向拐角滑行同帧必须将边角水泡踢出")
+
+        // 3) 第二段碰撞（15px 内缩中心盒）：角色 40×40 盒仍轻微重叠 (4, 2) 水泡（posX=52，中心盒在 col=1），
+        //    折返向右撞泡应立即将 (4, 2) 水泡踢至 (4, 6)（对齐 CA.exe sub_4636D2 a6=1）
+        sim.slots[0].posX = 52
+        sim.slots[0].posY = 199 // row=4
+        sim.slots[0].gridRow = 4
+        sim.slots[0].gridCol = 1
+        val insetBombId = sim.registerBomb(bombId = 2003, ownerSlotId = 1, row = 4, col = 2, power = 1)!!.id
+        kicked.clear()
+        sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
+        sim.step(30L, sink)
+        assertEquals(listOf(Triple(insetBombId, 4, 6)), kicked, "离开 15px 内缩中心盒后折返撞泡应立即踢出")
+    }
+
+    @Test
+    fun `riding tank temporarily raises bomb capacity to maxBombCapacity and restores on dismount`() {
+        val sim = BattleSimulation(
+            width = 11,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        sim.reset(
+            initialTiles = openGrid(11, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 119), // (2, 1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 400, spawnPosY = 279),
+            ),
+        )
+        val s = sim.slots[0]
+        val baseCap = s.stats.bombCapacity
+        val maxCap = s.stats.maxBombCapacity
+        assertTrue(maxCap > baseCap, "Expected bomber maxBombCapacity ($maxCap) > init bombCapacity ($baseCap)")
+        assertEquals(baseCap, s.stats.effectiveBombCapacity)
+        assertEquals(baseCap, sim.observationView(0).slotBombCapacity(0))
+
+        // 1) 骑乘普通载具（如乌龟）不改变有效水泡上限
+        val turtleType = bnbemu.data.BattleAttrCatalog.findItemType("Item/ItemTurtle0")
+        assertTrue(turtleType >= 0, "Expected Item/ItemTurtle0 in BattleAttrCatalog")
+        sim.applyItemToSlot(0, turtleType)
+        assertEquals(baseCap, s.stats.effectiveBombCapacity, "非坦克载具不应提升有效水泡上限")
+
+        // 2) 骑乘坦克（Tank）：有效水泡上限临时升至 maxBombCapacity，基础 bombCapacity 保持不变
+        val tankType = bnbemu.data.BattleAttrCatalog.findItemType("Tank")
+        assertTrue(tankType >= 0, "Expected Tank in BattleAttrCatalog")
+        sim.applyItemToSlot(0, tankType)
+        assertEquals(baseCap, s.stats.bombCapacity, "骑乘坦克不应覆盖角色基础 bombCapacity")
+        assertEquals(maxCap, s.stats.effectiveBombCapacity, "骑乘坦克期间有效水泡上限应等于 maxBombCapacity")
+        assertEquals(maxCap, sim.observationView(0).slotBombCapacity(0))
+
+        // 坦克可连续发射满 maxCap 颗水泡，第 maxCap + 1 颗被上限拦截
+        s.lastMoveDir = BotMoveDirection.RIGHT
+        var fired = 0
+        repeat(maxCap) {
+            if (sim.tryPlaceBotBomb(0) >= 0) fired++
+        }
+        assertEquals(maxCap, fired, "骑乘坦克应允许同时发射满 maxBombCapacity 颗水泡")
+        assertEquals(-1, sim.tryPlaceBotBomb(0), "达到 maxBombCapacity 后应禁止继续发泡")
+
+        // 3) 骑乘期间若再吃到普通水泡道具，基础 bombCapacity 仍正常累加；下马后恢复为累加后的基础值
+        val bombItemType = bnbemu.data.BattleAttrCatalog.findItemType("Item/ItemBomb")
+        assertTrue(bombItemType >= 0)
+        sim.applyItemToSlot(0, bombItemType)
+        assertEquals(baseCap + 1, s.stats.bombCapacity)
+        assertEquals(maxCap, s.stats.effectiveBombCapacity)
+
+        assertTrue(sim.dismountActor(0, lockMs = 0L))
+        assertEquals(baseCap + 1, s.stats.effectiveBombCapacity, "下马后有效水泡上限应恢复为基础 bombCapacity")
+        assertEquals(baseCap + 1, sim.observationView(0).slotBombCapacity(0))
+    }
 }
