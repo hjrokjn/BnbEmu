@@ -24,6 +24,35 @@ import bnbemu.service.player
 private fun bomberLabel(id: Int): String =
     CharacterType.entries.firstOrNull { it.value == id }?.let { "$id(${it.name})" } ?: "$id(undefined)"
 
+/** 角色参数解析：接受 `0..MAX_BOMBER_ID` 整数，或 [CharacterType] 枚举名（忽略大小写）；非法返回 `null` */
+internal fun resolveBomberId(raw: String): Int? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    trimmed.toIntOrNull()?.let { id ->
+        return id.takeIf { it in 0..MAX_BOMBER_ID }
+    }
+    return CharacterType.entries.firstOrNull { it.name.equals(trimmed, ignoreCase = true) }?.value
+}
+
+/** 将所有 [CharacterType] 按 id 升序打包成紧凑的帮助行（每行约 <= 80 字符，避免聊天框截断/刷屏） */
+internal fun formatCharHelpLines(maxLineLen: Int = 80): List<String> {
+    val items = CharacterType.entries
+        .sortedBy { it.value }
+        .map { "${it.value}:${it.name}" }
+    val lines = mutableListOf<String>()
+    val sb = StringBuilder()
+    for (item in items) {
+        if (sb.isNotEmpty() && sb.length + 1 + item.length > maxLineLen) {
+            lines += sb.toString()
+            sb.setLength(0)
+        }
+        if (sb.isNotEmpty()) sb.append(' ')
+        sb.append(item)
+    }
+    if (sb.isNotEmpty()) lines += sb.toString()
+    return lines
+}
+
 /** op 22 公告文本上限：客户端公告控件按单行横幅排版，过长的文本会被截断或溢出 */
 private const val MAX_NOTICE_LEN = 120
 
@@ -111,7 +140,7 @@ object ChatDebugCommands {
     //   shield <slot>              -> op146 state=9「护盾」；被撞时客户端会自己破盾并报 op112 0xA0
     //   st   <state> <slot> [x y]  -> 广播任意 state 的 op146，用来试每个 state 的语义
     //   notice <text>              -> 广播 S→C op22「舞台顶部公告横幅」，10 秒自动消失
-    //   char <id>                  -> 强制设置当前角色（bomber id 0..31）：服务端档案/房间槽位
+    //   char <id|name>             -> 强制设置当前角色（bomber id 0..31 或 CharacterType 名称，忽略大小写）：服务端档案/房间槽位
     //                                 与客户端 CUDI(op20)/房间头像(op105) 一起改，见 forceSetCurrentBomber
     //   ride <vehicle> [row col]   -> 在（默认自己的）格子「爆出」一件载具道具（S→C op295），
     //                                 客户端站上去吃掉 → 本地骑上坦克/猫头鹰/飞艇…
@@ -181,8 +210,14 @@ object ChatDebugCommands {
             reply("!notice: broadcast to ${targets.size} connection(s)")
         }
 
-        register("char", "<id>", "force the current bomber (0..$MAX_BOMBER_ID)") {
-            forceSetCurrentBomber(client, args.int(0))
+        register("char", "<id|name>", "force the current bomber (0..$MAX_BOMBER_ID or name)") {
+            val raw = args.str(0)
+            val bomber = raw?.let(::resolveBomberId)
+            if (bomber == null) {
+                sendCharHelp(client, raw)
+                return@register
+            }
+            forceSetCurrentBomber(client, bomber)
         }
 
         register("ride", "<vehicle> [row col]", "drop a ride item under you and mount it") {
@@ -229,8 +264,20 @@ object ChatDebugCommands {
         return true
     }
 
+    private fun sendCharHelp(c: ClientSocket, invalid: String?) {
+        val header = if (invalid.isNullOrEmpty()) {
+            "!char: usage !char <0..$MAX_BOMBER_ID|name> (case-insensitive):"
+        } else {
+            "!char: invalid '$invalid'. Use 0..$MAX_BOMBER_ID or name (case-insensitive):"
+        }
+        c.send(ChatMessage(SYSTEM_CHAT_SENDER, header))
+        formatCharHelpLines().forEach { line ->
+            c.send(ChatMessage(SYSTEM_CHAT_SENDER, line))
+        }
+    }
+
     /**
-     * 调试命令 `!char <id>`：按角色 id 强制设置当前角色，服务端与客户端一起改；
+     * 调试命令 `!char <id|name>`：按角色 id 或 [CharacterType] 名称（忽略大小写）强制设置当前角色，服务端与客户端一起改；
      *
      * 「强制」= 不做规则换算、不校验持有：
      *   - 不走 `CharacterRules.resolveEffectiveBomber`（蓝蓝 4 → 进阶 10 的映射对调试是干扰，
@@ -257,12 +304,7 @@ object ChatDebugCommands {
      */
     fun forceSetCurrentBomber(c: ClientSocket, bomber: Int) {
         if (bomber !in 0..MAX_BOMBER_ID) {
-            c.send(
-                ChatMessage(
-                    SYSTEM_CHAT_SENDER,
-                    "!char: id must be 0..$MAX_BOMBER_ID (client has 32 CBomberAttr records), got $bomber",
-                ),
-            )
+            sendCharHelp(c, bomber.toString())
             return
         }
         val player = c.player
