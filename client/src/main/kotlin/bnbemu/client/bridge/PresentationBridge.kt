@@ -81,6 +81,61 @@ sealed interface VisualEffect {
         override val durationMs: Float = SimConfig.DEFAULT_BOX_SLIDE_MS.toFloat(),
     ) : VisualEffect
 
+    /**
+     * 原版 `CGOBomb`（`CA.exe sub_459C69 / sub_4741C5`）踢泡/坦克发射滑行动画：
+     * - 从 `(fromRow, fromCol)` 沿正交方向按真端逐 tick 减速步长轨迹滑向 `(toRow, toCol)`；
+     * - 途中撞钉截断时，`durationMs` 为撞钉耗时，水泡沿原轨迹飞抵钉子格并在同帧引爆。
+     */
+    data class BombSlide(
+        val bombId: Int,
+        val fromRow: Int,
+        val fromCol: Int,
+        val toRow: Int,
+        val toCol: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float,
+    ) : VisualEffect {
+        /** 返回当前时刻棋盘局部像素锚点 `(anchorX, anchorY)`，支持高刷帧间亚 tick 平滑插值。 */
+        fun currentAnchor(): Pair<Float, Float> {
+            val cell = SimConfig.CELL_PX
+            val dstX = toCol * cell
+            val dstY = toRow * cell + (cell - 1)
+            var curX = fromCol * cell
+            var curY = fromRow * cell + (cell - 1)
+            if ((curX == dstX && curY == dstY) || durationMs <= 0f) {
+                return dstX.toFloat() to dstY.toFloat()
+            }
+            val clampedMs = elapsedMs.coerceIn(0f, durationMs)
+            val tickF = clampedMs / SimConfig.CLIENT_TICK_MS.toFloat()
+            val fullTicks = tickF.toInt()
+            val frac = tickF - fullTicks
+
+            var ticks = 0
+            while (ticks < fullTicks && ticks < 60 && (curX != dstX || curY != dstY)) {
+                val stepX = PresentationBridge.clientBombSlideStepPx(curX, dstX)
+                val stepY = PresentationBridge.clientBombSlideStepPx(curY, dstY)
+                if (dstX < curX) curX -= stepX
+                else if (dstX > curX) curX += stepX
+                else if (dstY > curY) curY += stepY
+                else if (dstY < curY) curY -= stepY
+                ticks++
+            }
+            val prevX = curX
+            val prevY = curY
+            if (frac > 0f && (curX != dstX || curY != dstY)) {
+                val stepX = PresentationBridge.clientBombSlideStepPx(curX, dstX)
+                val stepY = PresentationBridge.clientBombSlideStepPx(curY, dstY)
+                if (dstX < curX) curX -= stepX
+                else if (dstX > curX) curX += stepX
+                else if (dstY > curY) curY += stepY
+                else if (dstY < curY) curY -= stepY
+            }
+            val rx = prevX + (curX - prevX) * frac
+            val ry = prevY + (curY - prevY) * frac
+            return rx to ry
+        }
+    }
+
     /** 对齐原版 `CGOItem_Init` (`a1[40] = 5` tick = 150ms)：箱子炸毁后爆出的道具从极小缩放到正常大小。 */
     data class ItemPopIn(
         val row: Int,
@@ -308,6 +363,16 @@ class PresentationBridge(
         return null
     }
 
+    /** 返回正在滑行/发射中的水泡当前棋盘局部锚点 `(x, y)`；静止水泡返回 `null`。 */
+    fun findSlidingBombAnchor(bombId: Int): Pair<Float, Float>? {
+        for (fx in _effects) {
+            if (fx is VisualEffect.BombSlide && fx.bombId == bombId) {
+                return fx.currentAnchor()
+            }
+        }
+        return null
+    }
+
     /** 返回 `(row, col)` 处道具爆出缩放动画进度 `[0f..1f]`；已完成或无动画时返回 `null`。 */
     fun findItemPopProgress(row: Int, col: Int): Float? {
         for (fx in _effects) {
@@ -332,8 +397,59 @@ class PresentationBridge(
         audio.playBombPlace()
     }
 
+    override fun onBombLaunched(
+        slotId: Int,
+        bombId: Int,
+        originRow: Int,
+        originCol: Int,
+        landingRow: Int,
+        landingCol: Int,
+        launchDirIndex: Int,
+        power: Int,
+    ) {
+        totalBombsPlaced++
+        audio.playTankFire()
+        _effects.removeAll { it is VisualEffect.BombSlide && it.bombId == bombId }
+        val slideMs = BattleSimulation.estimateClientBombSlideMs(originRow, originCol, landingRow, landingCol)
+            .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+        _effects += VisualEffect.BombSlide(
+            bombId = bombId,
+            fromRow = originRow,
+            fromCol = originCol,
+            toRow = landingRow,
+            toCol = landingCol,
+            durationMs = slideMs.toFloat(),
+        )
+        pushLog("${slotTag(slotId)} fired tank bomb ($originRow,$originCol)->($landingRow,$landingCol)")
+    }
+
+    override fun onBombKicked(
+        slotId: Int,
+        bombId: Int,
+        fromRow: Int,
+        fromCol: Int,
+        toRow: Int,
+        toCol: Int,
+        dirIndex: Int,
+        moveDurationMs: Long,
+    ) {
+        audio.playBombKick()
+        _effects.removeAll { it is VisualEffect.BombSlide && it.bombId == bombId }
+        val durationMs = moveDurationMs.coerceAtLeast(SimConfig.CLIENT_TICK_MS).toFloat()
+        _effects += VisualEffect.BombSlide(
+            bombId = bombId,
+            fromRow = fromRow,
+            fromCol = fromCol,
+            toRow = toRow,
+            toCol = toCol,
+            durationMs = durationMs,
+        )
+        pushLog("${slotTag(slotId)} kicked bomb ($fromRow,$fromCol)->($toRow,$toCol)")
+    }
+
     override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
         totalBombsExploded++
+        _effects.removeAll { it is VisualEffect.BombSlide && it.bombId == bombId }
         audio.playBombExplode(multi = false)
         val board = boundSim?.board ?: return
         val effPower = power.coerceAtLeast(1)
@@ -562,5 +678,16 @@ class PresentationBridge(
         const val DART_SPEED_PX_PER_MS = 1.0f // 对齐 CA.exe CGODart sub_452BC3: 每 30ms tick 推进 30px
         private val FLAME_DIR_DR = intArrayOf(0, -1, 0, 1) // Left, Up, Right, Down
         private val FLAME_DIR_DC = intArrayOf(-1, 0, 1, 0)
+
+        /** 对齐 CA.exe `sub_4741C5`：单轴每 30ms tick 的水泡滑行/发射减速步长（px）。 */
+        internal fun clientBombSlideStepPx(cur: Int, dst: Int): Int {
+            val dist = abs(dst - cur)
+            return when {
+                dist > 520 -> 40
+                dist > 152 -> (dist - 1) / 8 + 1
+                dist > 20 -> 20
+                else -> dist
+            }
+        }
     }
 }

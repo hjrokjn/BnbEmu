@@ -298,8 +298,11 @@ class BattleRenderer : Disposable {
                 for (i in 0 until sim.activeBombCount) {
                     val b = sim.activeBombAt(i)
                     if (!b.active) continue
-                    val cx = boardX + b.gridCol * cellPx + cellPx * 0.5f
-                    val cy = boardY + b.gridRow * cellPx + cellPx * 0.80f
+                    val slidePos = bridge.findSlidingBombAnchor(b.id)
+                    val bx = slidePos?.first ?: (b.gridCol * cellPx)
+                    val by = slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f))
+                    val cx = boardX + bx + cellPx * 0.5f
+                    val cy = boardY + by - (cellPx - 1f) + cellPx * 0.80f
                     shape.setColor(0f, 0f, 0f, 0.30f)
                     shape.ellipse(cx - 14f, cy - 6f, 28f, 12f)
                 }
@@ -401,8 +404,9 @@ class BattleRenderer : Disposable {
                 if (!b.active) continue
                 val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
                 val bombShadow = sprites.bombShadowFrame(bombFrameIdx) ?: actorShadow ?: continue
-                val anchorX = boardX + b.gridCol * cellPx
-                val anchorY = boardY + b.gridRow * cellPx + (cellPx - 1f)
+                val slidePos = bridge.findSlidingBombAnchor(b.id)
+                val anchorX = boardX + (slidePos?.first ?: (b.gridCol * cellPx))
+                val anchorY = boardY + (slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f)))
                 batch.setColor(Color.WHITE)
                 drawSpriteFrame(bombShadow, anchorX, anchorY)
             }
@@ -700,11 +704,12 @@ class BattleRenderer : Disposable {
         for (i in 0 until sim.activeBombCount) {
             val b = sim.activeBombAt(i)
             if (!b.active) continue
-            val anchorX = boardX + b.gridCol * cellPx
-            val anchorY = boardY + b.gridRow * cellPx + (cellPx - 1f)
+            val slidePos = bridge.findSlidingBombAnchor(b.id)
+            val anchorX = boardX + (slidePos?.first ?: (b.gridCol * cellPx))
+            val anchorY = boardY + (slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f)))
             val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
             val frame = sprites.bombFrameAt(bombFrameIdx) ?: sprites.bombFrame(animTimeSec + b.id * 0.18f)
-            sortQueue += SortItem(sortRow = b.gridRow, layer = 2, sortY = anchorY, tieBreaker = b.id) {
+            sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 2, sortY = anchorY, tieBreaker = b.id) {
                 if (frame != null) {
                     batch.setColor(Color.WHITE)
                     drawSpriteFrame(frame, anchorX, anchorY)
@@ -998,12 +1003,16 @@ class BattleRenderer : Disposable {
         for (i in 0 until sim.activeBombCount) {
             val b = sim.activeBombAt(i)
             if (!b.active) continue
-            val cx = boardX + b.gridCol * cellPx + cellPx * 0.5f
-            val cy = boardY + b.gridRow * cellPx + cellPx * 0.50f
+            val slidePos = bridge.findSlidingBombAnchor(b.id)
+            val bx = slidePos?.first ?: (b.gridCol * cellPx)
+            val by = slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f))
+            val cx = boardX + bx + cellPx * 0.5f
+            val cy = boardY + by - (cellPx - 1f) + cellPx * 0.50f
+            val anchorY = boardY + by
             val remainMs = (b.expireAtMs - sim.nowMs).coerceAtLeast(0L)
             val urgency = 1f - (remainMs.coerceAtMost(2800L) / 2800f)
             val pulse = 1f + sin(animTimeSec * (7f + urgency * 14f) + b.id) * (0.06f + urgency * 0.08f)
-            sortQueue += SortItem(sortRow = b.gridRow, layer = 2, sortY = boardY + (b.gridRow + 1) * cellPx - 1f, tieBreaker = b.id) {
+            sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 2, sortY = anchorY, tieBreaker = b.id) {
                 drawPlaceholderBomb(sprites, cx, cy, pulse, b.ownerSlotId, urgency)
             }
         }
@@ -1251,7 +1260,7 @@ class BattleRenderer : Disposable {
             font.draw(batch, "$name  [$status]", 651f, cardY)
 
             smallFont.setColor(0.86f, 0.93f, 1f, 1f)
-            val bombText = "Bomb ${sim.activeBombCountForSlot(slotId)}/${s.stats.bombCapacity}  Pow ${s.stats.bombPower}"
+            val bombText = "Bomb ${sim.activeBombCountForSlot(slotId)}/${s.stats.effectiveBombCapacity}  Pow ${s.stats.bombPower}"
             val spdText = "Spd ${s.stats.effectiveSpeedLevel}  Cell (${s.gridRow},${s.gridCol})"
             val itemText = if (s.stats.activeItemKind != ActiveItemKind.NONE) {
                 "Item: ${s.stats.activeItemKind.name}(${s.stats.activeItemCount})"

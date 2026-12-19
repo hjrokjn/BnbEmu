@@ -53,6 +53,8 @@ class BattleAudioTest {
             "Wave/Cha_BombIgnite.bin",
             "Wave/Cha_BombExplode.bin",
             "Wave/Cha_BombExplodeMulti.bin",
+            "Wave/Cha_KickBomb.bin",
+            "Wave/Itm_TankFire.bin",
             "Wave/Itm_ItemEaten.bin",
             "Wave/Itm_TakeCoin.bin",
             "Wave/Cha_LockedIn.bin",
@@ -91,6 +93,8 @@ class BattleAudioTest {
     fun `presentation bridge triggers bomb place, bomb explode, and item pick audio callbacks`() {
         var placeCount = 0
         var explodeCount = 0
+        var kickCount = 0
+        var tankFireCount = 0
         var itemCount = 0
         var coinCount = 0
         var trappedCount = 0
@@ -106,6 +110,8 @@ class BattleAudioTest {
             override fun restartBgm() = Unit
             override fun playBombPlace() { placeCount++ }
             override fun playBombExplode(multi: Boolean) { explodeCount++ }
+            override fun playBombKick() { kickCount++ }
+            override fun playTankFire() { tankFireCount++ }
             override fun playItemPick(isCoin: Boolean) {
                 if (isCoin) coinCount++ else itemCount++
             }
@@ -167,5 +173,37 @@ class BattleAudioTest {
         assertEquals(160f, dartFx!!.startX)
         assertEquals(220f, dartFx.startY)
         assertEquals(120f, dartFx.durationMs)
+
+        // 验证踢泡与坦克发泡音效 + BombSlide 滑行动画入队
+        val kickBefore = kickCount
+        bridge.onBombKicked(
+            slotId = 0,
+            bombId = 77,
+            fromRow = 2,
+            fromCol = 1,
+            toRow = 2,
+            toCol = 6,
+            dirIndex = 2,
+            moveDurationMs = 240L,
+        )
+        assertEquals(kickBefore + 1, kickCount, "Expected bomb kick SFX to trigger")
+        val kickFx = bridge.effects.filterIsInstance<bnbemu.client.bridge.VisualEffect.BombSlide>().lastOrNull { it.bombId == 77 }
+        assertNotNull(kickFx, "Expected VisualEffect.BombSlide to be queued on kick")
+        assertEquals(40f to 119f, bridge.findSlidingBombAnchor(77))
+
+        val tankBefore = tankFireCount
+        bridge.onBombLaunched(
+            slotId = 0,
+            bombId = 88,
+            originRow = 3,
+            originCol = 1,
+            landingRow = 3,
+            landingCol = 5,
+            launchDirIndex = 2,
+            power = 3,
+        )
+        assertEquals(tankBefore + 1, tankFireCount, "Expected tank fire SFX to trigger")
+        val launchFx = bridge.effects.filterIsInstance<bnbemu.client.bridge.VisualEffect.BombSlide>().lastOrNull { it.bombId == 88 }
+        assertNotNull(launchFx, "Expected VisualEffect.BombSlide to be queued on tank launch")
     }
 }

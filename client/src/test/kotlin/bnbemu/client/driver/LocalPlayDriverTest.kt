@@ -421,4 +421,49 @@ class LocalPlayDriverTest {
         )
         assertEquals(1, driver.sim.activeBombCountForSlot(0), "actor should be able to place bomb once lock ends")
     }
+
+    @Test
+    fun `presentation bridge smoothly interpolates kicked bomb slide along CA deceleration curve`() {
+        val bridge = PresentationBridge()
+        val bombId = 42
+        val slideMs = bnbemu.server.sim.BattleSimulation.estimateClientBombSlideMs(
+            fromRow = 2,
+            fromCol = 1,
+            toRow = 2,
+            toCol = 6,
+        )
+        assertTrue(slideMs >= 180L, "Expected multi-tick slide duration, got $slideMs")
+
+        bridge.onBombKicked(
+            slotId = 0,
+            bombId = bombId,
+            fromRow = 2,
+            fromCol = 1,
+            toRow = 2,
+            toCol = 6,
+            dirIndex = 2,
+            moveDurationMs = slideMs,
+        )
+
+        // t = 0ms：位于起始格 (row=2, col=1) -> (40, 119)
+        val start = requireNotNull(bridge.findSlidingBombAnchor(bombId))
+        assertEquals(40f, start.first, 0.01f)
+        assertEquals(119f, start.second, 0.01f)
+
+        // t = 15ms（半 tick）：平滑亚 tick 插值，严格介于起点与终点之间
+        bridge.updateEffects(15f)
+        val halfTick = requireNotNull(bridge.findSlidingBombAnchor(bombId))
+        assertTrue(halfTick.first > 40f && halfTick.first < 240f, "Expected mid-tick X in (40, 240), got ${halfTick.first}")
+        assertEquals(119f, halfTick.second, 0.01f)
+
+        // t = 30ms（满 1 tick）：对齐 CA.exe sub_4741C5 首 tick 步长（dist=200 -> step=(199/8)+1=25px -> x=65）
+        bridge.updateEffects(15f)
+        val oneTick = requireNotNull(bridge.findSlidingBombAnchor(bombId))
+        assertEquals(65f, oneTick.first, 0.01f)
+        assertEquals(119f, oneTick.second, 0.01f)
+
+        // 推进至滑行结束：特效自动移除，恢复为静止格渲染
+        bridge.updateEffects((slideMs - 30L).toFloat())
+        assertEquals(null, bridge.findSlidingBombAnchor(bombId), "BombSlide should finish and clear at slideMs")
+    }
 }

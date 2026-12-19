@@ -29,6 +29,8 @@ interface BattleAudio : Disposable {
     fun restartBgm()
     fun playBombPlace()
     fun playBombExplode(multi: Boolean = false)
+    fun playBombKick() = Unit
+    fun playTankFire() = Unit
     fun playItemPick(isCoin: Boolean = false)
     fun playActorTrapped()
     fun playActorDied()
@@ -47,6 +49,8 @@ object NoOpBattleAudio : BattleAudio {
     override fun restartBgm() = Unit
     override fun playBombPlace() = Unit
     override fun playBombExplode(multi: Boolean) = Unit
+    override fun playBombKick() = Unit
+    override fun playTankFire() = Unit
     override fun playItemPick(isCoin: Boolean) = Unit
     override fun playActorTrapped() = Unit
     override fun playActorDied() = Unit
@@ -96,6 +100,8 @@ class GdxBattleAudio(
     private val sfxBombPlace: Sound? = preloadSound("Wave/Cha_BombIgnite.bin")
     private val sfxBombExplode: Sound? = preloadSound("Wave/Cha_BombExplode.bin")
     private val sfxBombExplodeMulti: Sound? = preloadSound("Wave/Cha_BombExplodeMulti.bin")
+    private val sfxBombKick: Sound? = preloadSound("Wave/Cha_KickBomb.bin")
+    private val sfxTankFire: Sound? = preloadSound("Wave/Itm_TankFire.bin")
     private val sfxItemPick: Sound? = preloadSound("Wave/Itm_ItemEaten.bin")
     private val sfxCoinPick: Sound? = preloadSound("Wave/Itm_TakeCoin.bin")
     private val sfxActorTrapped: Sound? = preloadSound("Wave/Cha_LockedIn.bin")
@@ -109,6 +115,8 @@ class GdxBattleAudio(
 
     private var lastPlaceNs: Long = 0L
     private var lastExplodeNs: Long = 0L
+    private var lastKickNs: Long = 0L
+    private var lastTankFireNs: Long = 0L
     private var lastItemNs: Long = 0L
     private var lastTrappedNs: Long = 0L
     private var lastDiedNs: Long = 0L
@@ -177,6 +185,24 @@ class GdxBattleAudio(
         sound.play(SFX_VOLUME)
     }
 
+    override fun playBombKick() {
+        if (muted) return
+        val sound = sfxBombKick ?: return
+        val now = System.nanoTime()
+        if (now - lastKickNs < SFX_BURST_GUARD_NS) return
+        lastKickNs = now
+        sound.play(SFX_VOLUME)
+    }
+
+    override fun playTankFire() {
+        if (muted) return
+        val sound = sfxTankFire ?: return
+        val now = System.nanoTime()
+        if (now - lastTankFireNs < SFX_BURST_GUARD_NS) return
+        lastTankFireNs = now
+        sound.play(SFX_VOLUME)
+    }
+
     override fun playItemPick(isCoin: Boolean) {
         if (muted) return
         val sound = (if (isCoin) sfxCoinPick else sfxItemPick) ?: sfxItemPick ?: return
@@ -236,6 +262,8 @@ class GdxBattleAudio(
         runCatching { sfxBombPlace?.dispose() }
         runCatching { sfxBombExplode?.dispose() }
         runCatching { sfxBombExplodeMulti?.dispose() }
+        runCatching { sfxBombKick?.dispose() }
+        runCatching { sfxTankFire?.dispose() }
         runCatching { sfxItemPick?.dispose() }
         runCatching { sfxCoinPick?.dispose() }
         runCatching { sfxActorTrapped?.dispose() }
