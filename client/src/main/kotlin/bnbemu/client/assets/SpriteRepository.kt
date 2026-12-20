@@ -32,6 +32,10 @@ interface SpriteRepository : Disposable {
 
     fun groundFrame(groundTileId: Int, animTimeSec: Float): SpriteFrame? = null
     fun blockFrame(blockTileId: Int, animTimeSec: Float): SpriteFrame? = null
+    /** 带剩余耐久 [hp] 的可破坏方块待机帧（对齐 CA.exe `Default` / `Default02..Default05` 破损阶段贴图）。 */
+    fun blockFrame(blockTileId: Int, animTimeSec: Float, hp: Int): SpriteFrame? = blockFrame(blockTileId, animTimeSec)
+    /** 多血量强力箱受击但未毁时的震动过渡帧（对齐 CA.exe `Default01_Shaken..Default04_Shaken`）。 */
+    fun boxDamageShakeFrame(blockTileId: Int, hpBeforeHit: Int, elapsedMs: Float): SpriteFrame? = null
     fun hasBoxBreakAnim(blockTileId: Int): Boolean = false
     fun boxBreakDurationMs(blockTileId: Int): Float = 0f
     fun boxBreakFrame(blockTileId: Int, elapsedMs: Float): SpriteFrame? = null

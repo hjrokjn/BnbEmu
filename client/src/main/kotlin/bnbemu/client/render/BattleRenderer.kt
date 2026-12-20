@@ -558,16 +558,16 @@ class BattleRenderer : Disposable {
                 smallFont.draw(batch, "$r", boardX + 2f, boardY + r * cellPx + 14f)
             }
         }
-        for (r in 0 until sim.height) {
-            for (c in 0 until sim.width) {
-                val hp = board.tileHpAt(r, c)
-                if (hp > 1 && board.tileKindAt(r, c).destructible) {
-                    smallFont.setColor(1f, 0.95f, 0.6f, 1f)
-                    smallFont.draw(batch, "$hp", boardX + c * cellPx + 16f, boardY + r * cellPx + 12f)
+        if (!useSprites) {
+            for (r in 0 until sim.height) {
+                for (c in 0 until sim.width) {
+                    val hp = board.tileHpAt(r, c)
+                    if (hp > 1 && board.tileKindAt(r, c).destructible) {
+                        smallFont.setColor(1f, 0.95f, 0.6f, 1f)
+                        smallFont.draw(batch, "$hp", boardX + c * cellPx + 16f, boardY + r * cellPx + 12f)
+                    }
                 }
             }
-        }
-        if (!useSprites) {
             for (i in 0 until board.activeItemCount) {
                 val cell = board.activeItemCellAt(i)
                 val r = board.rowOf(cell)
@@ -625,14 +625,21 @@ class BattleRenderer : Disposable {
                 val oy = slideOffset?.second ?: 0f
                 val anchorX = boardX + c * cellPx + ox
                 val anchorY = boardY + r * cellPx + (cellPx - 1f) + oy
-                val shake = if (kind == TileKind.PASSABLE_HIDE) bridge.findTileShake(r, c) else null
-                val frame = if (shake != null) {
-                    sprites.tileShakeFrame(blockId, shake.horizontalMove, shake.elapsedMs)
-                        ?: sprites.blockFrame(blockId, animTimeSec)
-                } else {
-                    sprites.blockFrame(blockId, animTimeSec)
-                }
                 val hp = board.tileHpAt(r, c)
+                val shake = if (kind == TileKind.PASSABLE_HIDE) bridge.findTileShake(r, c) else null
+                val damageShake = if (kind.destructible) bridge.findBoxDamageShake(r, c) else null
+                val frame = when {
+                    shake != null ->
+                        sprites.tileShakeFrame(blockId, shake.horizontalMove, shake.elapsedMs)
+                            ?: sprites.blockFrame(blockId, animTimeSec)
+                    damageShake != null ->
+                        sprites.boxDamageShakeFrame(blockId, damageShake.hpBeforeHit, damageShake.elapsedMs)
+                            ?: sprites.blockFrame(blockId, animTimeSec, hp)
+                    kind.destructible ->
+                        sprites.blockFrame(blockId, animTimeSec, hp)
+                    else ->
+                        sprites.blockFrame(blockId, animTimeSec)
+                }
                 sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 0, sortY = anchorY, tieBreaker = c) {
                     if (frame != null) {
                         batch.setColor(Color.WHITE)

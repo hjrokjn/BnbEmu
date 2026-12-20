@@ -384,6 +384,49 @@ class BnbSpriteDecoderTest {
         }
     }
 
+    @Test
+    fun `parses multi-HP StrongBox damage stages and shaken actions from ObjectTable and decodes all sprites`() {
+        val fxRoot = fxFile("ObjectTable/ObjectTable.bin").parentFile.parentFile
+        val table = requireNotNull(TileAnimTable.load(fxRoot))
+
+        // Tile16_Box/StrongBox01 (id=1091, hp=5): hp 5..1 -> Default..Default05 (movable box01..05)
+        for (hp in 5 downTo 1) {
+            val stageNum = 6 - hp
+            val idle = requireNotNull(table.defaultActionForHp(1091, hp)) { "Missing idle for StrongBox01 hp=$hp" }
+            assertEquals("Tile16/movable box0$stageNum", idle.resource)
+            assertEquals(listOf(0), idle.frameIds.toList())
+            val sheet = BnbSpriteDecoder.decode(fxFile("${idle.resource}.bin"))
+            val frame = requireNotNull(sheet.frames.getOrNull(idle.frameIds[0]))
+            assertTrue(frame.srcW > 0 && frame.srcH > 0, "Empty frame for StrongBox01 hp=$hp")
+
+            if (hp > 1) {
+                val shaken = requireNotNull(table.damageShakenAction(1091, hp)) {
+                    "Missing shaken action for StrongBox01 hpBeforeHit=$hp"
+                }
+                assertEquals("Tile16/movable box0$stageNum", shaken.resource)
+                assertEquals(14, shaken.totalTicks)
+                assertEquals(shaken.frameIds.last(), shaken.frameIdAtElapsedMs(450f, loop = false, holdLastFrame = true))
+            }
+        }
+
+        // Tile16_Box/StrongBox02 (id=1092, hp=2): hp 2 -> movable box04, hp 1 -> movable box05
+        val sb2Full = requireNotNull(table.defaultActionForHp(1092, 2))
+        val sb2Damaged = requireNotNull(table.defaultActionForHp(1092, 1))
+        val sb2Shaken = requireNotNull(table.damageShakenAction(1092, 2))
+        assertEquals("Tile16/movable box04", sb2Full.resource)
+        assertEquals("Tile16/movable box05", sb2Damaged.resource)
+        assertEquals("Tile16/movable box04", sb2Shaken.resource)
+        assertEquals(sb2Shaken.frameIds.last(), sb2Shaken.frameIdAtElapsedMs(400f, loop = false, holdLastFrame = true))
+
+        // Tile50_Box/Block18 (id=2439, hp=2): 同文件不同帧（hp=2 -> frame 0, hp=1 -> frame 8）
+        assertEquals(listOf(0), requireNotNull(table.defaultActionForHp(2439, 2)).frameIds.toList())
+        assertEquals(listOf(8), requireNotNull(table.defaultActionForHp(2439, 1)).frameIds.toList())
+
+        // Tile30_Box/Urchins00 (id=2337, hp=255): hp>=2 夹紧至 Default，hp=1 切至 Default02
+        assertEquals("Default", requireNotNull(table.defaultActionForHp(2337, 255)).name)
+        assertEquals("Default02", requireNotNull(table.defaultActionForHp(2337, 1)).name)
+    }
+
     private fun countOpaquePixels(rgba: ByteArray): Int {
         var count = 0
         var i = 3

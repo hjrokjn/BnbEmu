@@ -28,6 +28,16 @@ sealed interface VisualEffect {
         override val durationMs: Float = PresentationBridge.DEFAULT_BOX_BREAK_MS,
     ) : VisualEffect
 
+    /** 多血量强力箱受击但未毁时的震动过渡动画（对齐 CA.exe `sub_476E27`/`sub_4770DE` 14 tick = 420ms）。 */
+    data class BoxDamageShake(
+        var row: Int,
+        var col: Int,
+        val blockTileId: Int,
+        val hpBeforeHit: Int,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = PresentationBridge.BOX_DAMAGE_SHAKE_MS,
+    ) : VisualEffect
+
     /** 草丛/帐篷等 `PASSABLE_HIDE` 方块在角色进入或退出时播放的抖动动画（对齐 `ShakenHorz`/`ShakenVert`）。 */
     data class TileShake(
         val row: Int,
@@ -219,6 +229,7 @@ class PresentationBridge(
     private var boardWidth: Int = 0
     private var boardHeight: Int = 0
     private var prevBlockTileIds = IntArray(0)
+    private var prevTileHps = IntArray(0)
 
     private val _effects = mutableListOf<VisualEffect>()
     val effects: List<VisualEffect> get() = _effects
@@ -293,12 +304,15 @@ class PresentationBridge(
             boardWidth = w
             boardHeight = h
             prevBlockTileIds = IntArray(total) { -1 }
+            prevTileHps = IntArray(total)
         }
         val board = sim.board
         var idx = 0
         for (r in 0 until h) {
             for (c in 0 until w) {
-                prevBlockTileIds[idx++] = board.blockTileIdAt(r, c)
+                prevBlockTileIds[idx] = board.blockTileIdAt(r, c)
+                prevTileHps[idx] = if (board.tileKindAt(r, c).destructible) board.tileHpAt(r, c) else 0
+                idx++
             }
         }
     }
@@ -310,10 +324,35 @@ class PresentationBridge(
 
     fun capturePostStep(sim: BattleSimulation) {
         val board = sim.board
-        // 草丛被水柱炸毁后立即清理该格可能残留的抖动动画
+        // 草丛被水柱炸毁后立即清理残留抖动动画；多血量强力箱被摧毁后清理受击震动动画
         if (_effects.isNotEmpty()) {
             _effects.removeAll { fx ->
-                fx is VisualEffect.TileShake && board.tileKindAt(fx.row, fx.col) != TileKind.PASSABLE_HIDE
+                (fx is VisualEffect.TileShake && board.tileKindAt(fx.row, fx.col) != TileKind.PASSABLE_HIDE) ||
+                    (fx is VisualEffect.BoxDamageShake && !board.tileKindAt(fx.row, fx.col).destructible)
+            }
+        }
+        // 检测本 tick 受击扣血但尚未摧毁的多血量强力箱，触发原版 14 tick Shaken 过渡动画
+        if (boardWidth == sim.width && boardHeight == sim.height && prevTileHps.size == boardWidth * boardHeight) {
+            var idx = 0
+            for (r in 0 until boardHeight) {
+                for (c in 0 until boardWidth) {
+                    val prevHp = prevTileHps[idx]
+                    val prevBlockId = prevBlockTileIds[idx]
+                    if (prevHp > 1 && board.tileKindAt(r, c).destructible) {
+                        val curHp = board.tileHpAt(r, c)
+                        val curBlockId = board.blockTileIdAt(r, c)
+                        if (curHp in 1 until prevHp && curBlockId >= 0 && curBlockId == prevBlockId) {
+                            _effects.removeAll { it is VisualEffect.BoxDamageShake && it.row == r && it.col == c }
+                            _effects += VisualEffect.BoxDamageShake(
+                                row = r,
+                                col = c,
+                                blockTileId = curBlockId,
+                                hpBeforeHit = prevHp,
+                            )
+                        }
+                    }
+                    idx++
+                }
             }
         }
         for (i in 0 until MAX_SESSION_SLOTS) {
@@ -392,6 +431,16 @@ class PresentationBridge(
     fun findTileShake(row: Int, col: Int): VisualEffect.TileShake? {
         for (fx in _effects) {
             if (fx is VisualEffect.TileShake && fx.row == row && fx.col == col) {
+                return fx
+            }
+        }
+        return null
+    }
+
+    /** 返回 `(row, col)` 当前正在播放的多血量强力箱受击震动特效；无则返回 `null`。 */
+    fun findBoxDamageShake(row: Int, col: Int): VisualEffect.BoxDamageShake? {
+        for (fx in _effects) {
+            if (fx is VisualEffect.BoxDamageShake && fx.row == row && fx.col == col) {
                 return fx
             }
         }
@@ -596,8 +645,11 @@ class PresentationBridge(
         totalBoxesDestroyed++
         val destroyedBlockId = previousBlockTileIdAt(row, col)
         if (row in 0 until boardHeight && col in 0 until boardWidth) {
-            prevBlockTileIds[row * boardWidth + col] = -1
+            val idx = row * boardWidth + col
+            prevBlockTileIds[idx] = -1
+            prevTileHps[idx] = 0
         }
+        _effects.removeAll { it is VisualEffect.BoxDamageShake && it.row == row && it.col == col }
         val durationMs = boxBreakDurationMsProvider(destroyedBlockId).let {
             if (it > 0f) it else DEFAULT_BOX_BREAK_MS
         }
@@ -625,6 +677,14 @@ class PresentationBridge(
             val toIdx = toRow * boardWidth + toCol
             prevBlockTileIds[toIdx] = prevBlockTileIds[fromIdx]
             prevBlockTileIds[fromIdx] = -1
+            prevTileHps[toIdx] = prevTileHps[fromIdx]
+            prevTileHps[fromIdx] = 0
+        }
+        for (fx in _effects) {
+            if (fx is VisualEffect.BoxDamageShake && fx.row == fromRow && fx.col == fromCol) {
+                fx.row = toRow
+                fx.col = toCol
+            }
         }
         _effects += VisualEffect.BoxSlide(fromRow = fromRow, fromCol = fromCol, toRow = toRow, toCol = toCol)
         pushLog("${slotTag(slotId)} pushed box ($fromRow,$fromCol)->($toRow,$toCol)")
@@ -786,6 +846,7 @@ class PresentationBridge(
         private const val MAX_LOG_LINES = 6
         private const val FLAME_ARM_FRAME_COUNT = 19
         const val DEFAULT_BOX_BREAK_MS = 280f
+        const val BOX_DAMAGE_SHAKE_MS = 14f * SimConfig.CLIENT_TICK_MS // 对齐 CA.exe sub_476E27/sub_4770DE: 14 tick × 30ms = 420ms
         const val DEFAULT_TILE_SHAKE_MS = 180f // 对齐 CA.exe Tile00/Herb00 ShakenHorz/ShakenVert: 6 tick × 30ms
         const val ITEM_POP_IN_MS = 150f // 对齐 CA.exe CGOItem_Init: 5 tick × 30ms
         const val DART_START_Y_OFFSET_PX = 20 // 对齐 CA.exe CGODart sub_44CBC9: SetPos(x, y - 20)

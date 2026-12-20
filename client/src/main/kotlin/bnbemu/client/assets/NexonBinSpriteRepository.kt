@@ -55,6 +55,22 @@ class NexonBinSpriteRepository(
         return selectFrame(anim, animTimeSec, fps = 5f)
     }
 
+    override fun blockFrame(blockTileId: Int, animTimeSec: Float, hp: Int): SpriteFrame? {
+        if (blockTileId < 0) return null
+        resolveTileActionFrame(tileAnimTable?.defaultActionForHp(blockTileId, hp), animTimeSec)?.let { return it }
+        val anim = loadTileAnim(blockTileId) ?: return null
+        return selectFrame(anim, animTimeSec, fps = 5f)
+    }
+
+    override fun boxDamageShakeFrame(blockTileId: Int, hpBeforeHit: Int, elapsedMs: Float): SpriteFrame? {
+        if (blockTileId < 0) return null
+        val action = tileAnimTable?.damageShakenAction(blockTileId, hpBeforeHit) ?: return null
+        val fid = action.frameIdAtElapsedMs(elapsedMs, loop = false, holdLastFrame = true)
+        if (fid < 0) return null
+        val anim = loadAnim("${action.resource}.bin") ?: return null
+        return anim.frames.getOrNull(fid)
+    }
+
     override fun hasBoxBreakAnim(blockTileId: Int): Boolean {
         if (blockTileId < 0) return false
         val action = tileAnimTable?.brokenAction(blockTileId) ?: return false
@@ -91,8 +107,11 @@ class NexonBinSpriteRepository(
         return anim.frames.getOrNull(fid)
     }
 
-    private fun resolveDefaultTileFrame(tileId: Int, animTimeSec: Float): SpriteFrame? {
-        val action = tileAnimTable?.defaultAction(tileId) ?: return null
+    private fun resolveDefaultTileFrame(tileId: Int, animTimeSec: Float): SpriteFrame? =
+        resolveTileActionFrame(tileAnimTable?.defaultAction(tileId), animTimeSec)
+
+    private fun resolveTileActionFrame(action: TileAction?, animTimeSec: Float): SpriteFrame? {
+        if (action == null) return null
         val anim = loadAnim("${action.resource}.bin") ?: return null
         val fid = action.frameIdAtElapsedMs(animTimeSec * 1000f, loop = true)
         if (fid < 0) return null

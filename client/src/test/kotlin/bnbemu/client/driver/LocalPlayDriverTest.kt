@@ -680,4 +680,71 @@ class LocalPlayDriverTest {
         assertTrue((openVertRow to tc) in flameCoords, "Vertical flame should exit ArmyTent")
         assertTrue(board.isCellOnFlame(openVertRow, tc, sim.nowMs), "SimBoard should ignite vertical cell")
     }
+
+    @Test
+    fun `multi-HP StrongBox triggers BoxDamageShake on non-lethal hit and transitions to damaged idle`() {
+        val driver = LocalPlayDriver(mapName = "Camp15", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val board = sim.board
+
+        // 在 Camp15 上找一格与空地相邻的 2+ HP 强力箱
+        var boxCell: Pair<Int, Int>? = null
+        var openCell: Pair<Int, Int>? = null
+        outer@ for (r in 0 until sim.height) {
+            for (c in 0 until sim.width) {
+                if (board.tileKindAt(r, c).destructible && board.tileHpAt(r, c) >= 2) {
+                    for ((dr, dc) in listOf(0 to -1, 0 to 1, -1 to 0, 1 to 0)) {
+                        val nr = r + dr
+                        val nc = c + dc
+                        if (board.inBounds(nr, nc) && board.tileKindAt(nr, nc) == bnbemu.data.TileKind.EMPTY) {
+                            boxCell = r to c
+                            openCell = nr to nc
+                            break@outer
+                        }
+                    }
+                }
+            }
+        }
+        val (br, bc) = requireNotNull(boxCell) { "Camp15 should contain a multi-HP StrongBox adjacent to EMPTY" }
+        val (or, oc) = requireNotNull(openCell)
+        val initialHp = board.tileHpAt(br, bc)
+        assertTrue(initialHp >= 2)
+
+        val bridge = PresentationBridge()
+        val s0 = sim.slots[0]
+        s0.posX = oc * 40
+        s0.posY = or * 40 + 39
+        s0.gridRow = or
+        s0.gridCol = oc
+        bridge.syncImmediate(sim)
+
+        // 在强力箱相邻格放泡并引爆
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+
+        var hitDetected = false
+        for (tick in 0 until 120) {
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+            if (board.tileHpAt(br, bc) == initialHp - 1) {
+                hitDetected = true
+                break
+            }
+        }
+        assertTrue(hitDetected, "StrongBox HP should decrement by 1 after first blast")
+        assertTrue(board.tileKindAt(br, bc).destructible, "StrongBox should remain intact after non-lethal hit")
+
+        val shake = requireNotNull(bridge.findBoxDamageShake(br, bc)) {
+            "Non-lethal blast on StrongBox should trigger BoxDamageShake"
+        }
+        assertEquals(initialHp, shake.hpBeforeHit)
+        assertEquals(PresentationBridge.BOX_DAMAGE_SHAKE_MS, shake.durationMs, 0.01f)
+
+        // 推进满 14 tick (420ms) 后受击震动结束，回落到剩余 HP 对应的破损待机图
+        bridge.updateEffects(PresentationBridge.BOX_DAMAGE_SHAKE_MS)
+        assertEquals(null, bridge.findBoxDamageShake(br, bc))
+    }
 }
