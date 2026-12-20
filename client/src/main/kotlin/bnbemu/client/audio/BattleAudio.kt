@@ -31,6 +31,8 @@ interface BattleAudio : Disposable {
     fun playBombExplode(multi: Boolean = false)
     fun playBombKick() = Unit
     fun playTankFire() = Unit
+    fun playTankMove() = Unit
+    fun playTankRide() = Unit
     fun playItemPick(isCoin: Boolean = false)
     fun playActorTrapped()
     fun playActorDied()
@@ -52,6 +54,8 @@ object NoOpBattleAudio : BattleAudio {
     override fun playBombExplode(multi: Boolean) = Unit
     override fun playBombKick() = Unit
     override fun playTankFire() = Unit
+    override fun playTankMove() = Unit
+    override fun playTankRide() = Unit
     override fun playItemPick(isCoin: Boolean) = Unit
     override fun playActorTrapped() = Unit
     override fun playActorDied() = Unit
@@ -136,6 +140,8 @@ class GdxBattleAudio(
     private val sfxBombExplodeMulti: Sound? = preloadSound("Wave/Cha_BombExplodeMulti.bin")
     private val sfxBombKick: LoadedSound? = preloadSoundWithDuration("Wave/Cha_KickBomb.bin", DEFAULT_KICK_COOLDOWN_NS)
     private val sfxTankFire: LoadedSound? = preloadSoundWithDuration("Wave/Itm_TankFire.bin", DEFAULT_TANK_FIRE_COOLDOWN_NS)
+    private val sfxTankMove: LoadedSound? = preloadSoundWithDuration("Wave/Itm_TankMove.bin", DEFAULT_TANK_MOVE_COOLDOWN_NS)
+    private val sfxTankRide: LoadedSound? = preloadSoundWithDuration("Wave/Itm_TankRide.bin", DEFAULT_TANK_RIDE_COOLDOWN_NS)
     private val sfxItemPick: Sound? = preloadSound("Wave/Itm_ItemEaten.bin")
     private val sfxCoinPick: Sound? = preloadSound("Wave/Itm_TakeCoin.bin")
     private val sfxActorTrapped: Sound? = preloadSound("Wave/Cha_LockedIn.bin")
@@ -151,6 +157,8 @@ class GdxBattleAudio(
 
     private val kickGate = SfxCooldownGate(sfxBombKick?.durationNs ?: DEFAULT_KICK_COOLDOWN_NS, clockNs)
     private val tankFireGate = SfxCooldownGate(sfxTankFire?.durationNs ?: DEFAULT_TANK_FIRE_COOLDOWN_NS, clockNs)
+    private val tankMoveGate = SfxCooldownGate(sfxTankMove?.durationNs ?: DEFAULT_TANK_MOVE_COOLDOWN_NS, clockNs)
+    private val tankRideGate = SfxCooldownGate(sfxTankRide?.durationNs ?: DEFAULT_TANK_RIDE_COOLDOWN_NS, clockNs)
 
     private var lastPlaceNs: Long = 0L
     private var lastExplodeNs: Long = 0L
@@ -234,6 +242,20 @@ class GdxBattleAudio(
         if (muted) return
         val sound = sfxTankFire?.sound ?: return
         if (!tankFireGate.tryAcquire()) return
+        sound.play(TANK_FIRE_VOLUME)
+    }
+
+    override fun playTankMove() {
+        if (muted) return
+        val sound = sfxTankMove?.sound ?: return
+        if (!tankMoveGate.tryAcquire()) return
+        sound.play(SFX_VOLUME)
+    }
+
+    override fun playTankRide() {
+        if (muted) return
+        val sound = sfxTankRide?.sound ?: return
+        if (!tankRideGate.tryAcquire()) return
         sound.play(SFX_VOLUME)
     }
 
@@ -307,6 +329,8 @@ class GdxBattleAudio(
         runCatching { sfxBombExplodeMulti?.dispose() }
         runCatching { sfxBombKick?.sound?.dispose() }
         runCatching { sfxTankFire?.sound?.dispose() }
+        runCatching { sfxTankMove?.sound?.dispose() }
+        runCatching { sfxTankRide?.sound?.dispose() }
         runCatching { sfxItemPick?.dispose() }
         runCatching { sfxCoinPick?.dispose() }
         runCatching { sfxActorTrapped?.dispose() }
@@ -347,6 +371,8 @@ class GdxBattleAudio(
     companion object {
         private const val BGM_VOLUME = 0.32f
         private const val SFX_VOLUME = 0.2f
+        /** `Itm_TankFire` 能量集中在 <250Hz 低频且易被 90ms 后的 `Cha_KickBomb` 掩蔽，单独提升 1.5x（约 +3.5 dB）补偿听感响度。 */
+        private const val TANK_FIRE_VOLUME = SFX_VOLUME * 1.5f
         private const val SFX_TARGET_PEAK = 30_500f // ~-0.6 dBFS，避免削波同时保证清晰度
         private const val SFX_MAX_GAIN = 2.5f
         private const val SFX_BURST_GUARD_NS = 25_000_000L // 25ms 同帧防爆音保护
@@ -354,6 +380,10 @@ class GdxBattleAudio(
         internal const val DEFAULT_KICK_COOLDOWN_NS = 380_000_000L
         /** `Wave/Itm_TankFire.bin` 兜底冷却时长（原版 Ogg 实测 ~449.4ms，对齐 `sub_76B420` 单实例播毕冷却）。 */
         internal const val DEFAULT_TANK_FIRE_COOLDOWN_NS = 450_000_000L
+        /** `Wave/Itm_TankMove.bin` 兜底冷却时长（原版 Ogg 实测 ~710.4ms，对齐 `sub_76B420` 单实例播毕冷却）。 */
+        internal const val DEFAULT_TANK_MOVE_COOLDOWN_NS = 710_000_000L
+        /** `Wave/Itm_TankRide.bin` 兜底冷却时长（原版 Ogg 实测 ~491.2ms，对齐 `sub_76B420` 单实例播毕冷却）。 */
+        internal const val DEFAULT_TANK_RIDE_COOLDOWN_NS = 491_000_000L
 
         /** 从标准 44 字节 RIFF/WAVE PCM 字节数组中计算音频实际时长（纳秒）。 */
         internal fun wavDurationNs(wavBytes: ByteArray): Long {

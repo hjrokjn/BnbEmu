@@ -9,6 +9,7 @@ import bnbemu.data.ObjectTableCatalog
 import bnbemu.data.ShipSpec
 import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
+import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimConfig
@@ -417,6 +418,16 @@ class PresentationBridge(
             }
             if (!s.hasSeat || !s.isAlive || s.isRiding || !s.isRideAnimLocked(sim.nowMs)) {
                 dismountShipSpec[i] = null
+            }
+            if (i == 0 && s.hasSeat && s.isAlive && s.isRiding && s.stats.activeShipSpec?.isTank == true) {
+                if (prevShipSpec[i]?.isTank != true) {
+                    // 对齐 CA.exe sub_65FFFE case 2：本地玩家骑上坦克时播 Wave/Itm_TankRide (153)
+                    audio.playTankRide()
+                }
+                if (s.action in BotMoveDirection.RIDE_MOVE_BASE until BotMoveDirection.RIDE_IDLE_BASE) {
+                    // 对齐 CA.exe CGOBomber_PlayMoveSound(0x462933)：本地玩家驾驶坦克移动（action 4..7）逐 tick 请求播 Wave/Itm_TankMove (152)，由单实例冷却闸门按音频时长节流
+                    audio.playTankMove()
+                }
             }
         }
         // 对齐 CA.exe（0x45xxxx 按键发射瞬间播 Wave/Itm_TankFire，随后 bombKickDelayMs 到期起飞滑行时在

@@ -55,6 +55,8 @@ class BattleAudioTest {
             "Wave/Cha_BombExplodeMulti.bin",
             "Wave/Cha_KickBomb.bin",
             "Wave/Itm_TankFire.bin",
+            "Wave/Itm_TankMove.bin",
+            "Wave/Itm_TankRide.bin",
             "Wave/Itm_ItemEaten.bin",
             "Wave/Itm_TakeCoin.bin",
             "Wave/Cha_LockedIn.bin",
@@ -320,5 +322,135 @@ class BattleAudioTest {
                 "KickBomb cooldown violated: $kickTimes",
             )
         }
+    }
+
+    @Test
+    fun `tank mount plays TankRide once for local player and tank move plays TankMove under single-instance cooldown`() {
+        val tankMoveWav = GdxBattleAudio.decodeOggToStereoWav(File(fxRoot, "Wave/Itm_TankMove.bin").readBytes())
+        val tankRideWav = GdxBattleAudio.decodeOggToStereoWav(File(fxRoot, "Wave/Itm_TankRide.bin").readBytes())
+        assertNotNull(tankMoveWav)
+        assertNotNull(tankRideWav)
+        val tankMoveDurationNs = GdxBattleAudio.wavDurationNs(tankMoveWav!!)
+        val tankRideDurationNs = GdxBattleAudio.wavDurationNs(tankRideWav!!)
+        assertTrue(tankMoveDurationNs in 700_000_000L..720_000_000L, "Expected Itm_TankMove ~710ms, got $tankMoveDurationNs")
+        assertTrue(tankRideDurationNs in 480_000_000L..505_000_000L, "Expected Itm_TankRide ~491ms, got $tankRideDurationNs")
+
+        var clockNs = 0L
+        val moveGate = SfxCooldownGate(tankMoveDurationNs) { clockNs }
+        val rideGate = SfxCooldownGate(tankRideDurationNs) { clockNs }
+        val rideTimes = mutableListOf<Long>()
+        val rawMoveTimes = mutableListOf<Long>()
+        val gatedMoveTimes = mutableListOf<Long>()
+
+        val spyAudio = object : BattleAudio {
+            override var muted: Boolean = false
+            override fun startMapBgm(mapTemplate: MapTemplate) = Unit
+            override fun setBgmPaused(paused: Boolean) = Unit
+            override fun restartBgm() = Unit
+            override fun playBombPlace() = Unit
+            override fun playBombExplode(multi: Boolean) = Unit
+            override fun playTankRide() {
+                if (rideGate.tryAcquire()) {
+                    rideTimes += clockNs / 1_000_000L
+                }
+            }
+            override fun playTankMove() {
+                rawMoveTimes += clockNs / 1_000_000L
+                if (moveGate.tryAcquire()) {
+                    gatedMoveTimes += clockNs / 1_000_000L
+                }
+            }
+            override fun playItemPick(isCoin: Boolean) = Unit
+            override fun playActorTrapped() = Unit
+            override fun playActorDied() = Unit
+            override fun dispose() = Unit
+        }
+
+        val driver = LocalPlayDriver(mapName = "Patrit14", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val tankItemType = bnbemu.data.BattleAttrCatalog.findItemType("Tank")
+        val owlItemType = bnbemu.data.BattleAttrCatalog.findItemType("Owl")
+        assertTrue(tankItemType >= 0, "Expected Tank item type in catalog")
+        assertTrue(owlItemType >= 0, "Expected Owl item type in catalog")
+
+        sim.reset(
+            initialTiles = Array(sim.height * sim.width) { bnbemu.data.InitialCellTile(bnbemu.data.TileKind.EMPTY) },
+            slotSpecs = listOf(
+                bnbemu.server.sim.SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159),
+                bnbemu.server.sim.SimSlotSpec(slotId = 1, teamId = 1, bomberId = 1, isSimulated = false, spawnPosX = 200, spawnPosY = 39),
+            ),
+        )
+        val bridge = PresentationBridge(audio = spyAudio)
+        bridge.syncImmediate(sim)
+
+        // 1) Bot 骑上坦克不触发本地玩家的 TankRide / TankMove
+        bridge.capturePreStep(sim)
+        sim.setRiding(1, riding = true, vehicleItemType = tankItemType)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+        assertTrue(rideTimes.isEmpty(), "Bot mounting tank should not trigger local TankRide")
+        assertTrue(rawMoveTimes.isEmpty(), "Bot mounting tank should not trigger local TankMove")
+
+        // 2) 本地玩家骑上非坦克坐骑（Owl）并移动，不触发 TankRide / TankMove
+        clockNs += driver.tickDtMs * 1_000_000L
+        bridge.capturePreStep(sim)
+        sim.setRiding(0, riding = true, vehicleItemType = owlItemType)
+        driver.setMoveDirection(bnbemu.server.bot.BotMoveDirection.RIGHT)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+        assertTrue(rideTimes.isEmpty(), "Non-tank mount should not trigger TankRide")
+        assertTrue(rawMoveTimes.isEmpty(), "Non-tank mount should not trigger TankMove")
+
+        // 卸下非坦克坐骑
+        sim.setRiding(0, riding = false)
+        driver.setMoveDirection(bnbemu.server.bot.BotMoveDirection.NONE)
+        bridge.syncImmediate(sim)
+
+        // 3) 本地玩家上坦克：仅在切换为坦克坐骑的当 tick 播放一次 TankRide，静止不播 TankMove
+        clockNs += driver.tickDtMs * 1_000_000L
+        bridge.capturePreStep(sim)
+        sim.applyItemToSlot(0, tankItemType)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+        assertEquals(1, rideTimes.size, "Expected TankRide once when local player mounts tank")
+        assertTrue(rawMoveTimes.isEmpty(), "Idle tank should not trigger TankMove")
+
+        // 等上马锁定结束，保持静止期间不再重复触发 TankRide，也不触发 TankMove
+        repeat(15) {
+            clockNs += driver.tickDtMs * 1_000_000L
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertEquals(1, rideTimes.size, "TankRide should not re-trigger while already riding tank")
+        assertTrue(rawMoveTimes.isEmpty(), "Idle tank should still not trigger TankMove")
+
+        // 4) 持续向右驾驶坦克 ~1.5s：逐 tick 触发 playTankMove，受单实例时长（~710ms）冷却节流
+        driver.setMoveDirection(bnbemu.server.bot.BotMoveDirection.RIGHT)
+        repeat(50) {
+            clockNs += driver.tickDtMs * 1_000_000L
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertTrue(rawMoveTimes.size >= 40, "Expected per-tick TankMove requests while moving, got ${rawMoveTimes.size}")
+        assertTrue(gatedMoveTimes.size in 2..3, "Expected 2-3 gated TankMove plays over 1.5s, got $gatedMoveTimes")
+        for (i in 1 until gatedMoveTimes.size) {
+            assertTrue(
+                gatedMoveTimes[i] - gatedMoveTimes[i - 1] >= tankMoveDurationNs / 1_000_000L,
+                "TankMove cooldown violated: $gatedMoveTimes",
+            )
+        }
+
+        // 5) 松开方向键停下后不再请求 TankMove
+        val movesBeforeStop = rawMoveTimes.size
+        driver.setMoveDirection(bnbemu.server.bot.BotMoveDirection.NONE)
+        repeat(10) {
+            clockNs += driver.tickDtMs * 1_000_000L
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertEquals(movesBeforeStop, rawMoveTimes.size, "Stopping tank should stop requesting TankMove")
     }
 }
