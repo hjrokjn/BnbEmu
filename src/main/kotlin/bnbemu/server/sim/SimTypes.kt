@@ -110,7 +110,7 @@ data class SimConfig(
         const val DEFAULT_BOX_SLIDE_MS = 300L
         /** 缺少 `ObjectTable.bin` `Broken` 动作时的兜底破箱阻挡时长（12 帧 × 30ms = 360ms）。 */
         const val DEFAULT_BOX_BREAK_MS = 360L
-        const val DEFAULT_LAUNCHED_BOMB_ACTIVATION_DELAY_MS = 500L
+        const val DEFAULT_LAUNCHED_BOMB_ACTIVATION_DELAY_MS = 600L
         const val DEFAULT_DEATH_DROP_PERCENT = BattleAttrCatalog.DEFAULT_DEATH_DROP_PERCENT
         const val CELL_PX = 40
         const val DEFAULT_BOARD_COLS = 15
@@ -608,6 +608,13 @@ class SimBomb {
     var pendingLaunchAtMs: Long = 0L
     /** 坦克待发射方向（驻留到期时按实时盘面沿该方向重算落点）。 */
     var pendingLaunchDir: BotMoveDirection = BotMoveDirection.NONE
+    /**
+     * 发射型水泡（如坦克炮泡）的激活时刻（ms，`0L` 表示已激活，对齐 CA.exe `CGOBomb+192`）。
+     * 在 `nowMs < activateAtMs` 期间（含滑行期与落地后的短暂未激活窗口），该水泡不会被同波次爆炸连锁引爆。
+     */
+    var activateAtMs: Long = 0L
+
+    fun isUnactivated(nowMs: Long): Boolean = activateAtMs > 0L && nowMs < activateAtMs
 
     fun clearPendingLaunch() {
         pendingLaunchAtMs = 0L
@@ -630,12 +637,14 @@ class SimBomb {
         dst.state = state
         dst.pendingLaunchAtMs = pendingLaunchAtMs
         dst.pendingLaunchDir = pendingLaunchDir
+        dst.activateAtMs = activateAtMs
     }
 
     fun clear() {
         active = false
         state = 0
         clearPendingLaunch()
+        activateAtMs = 0L
     }
 }
 

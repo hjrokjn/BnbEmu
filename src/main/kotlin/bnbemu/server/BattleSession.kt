@@ -479,7 +479,6 @@ class BattleSession(
     private val bombMoveSentAt = HashMap<Int, Long>()
     private val dartDetonations = HashMap<Int, DartDetonation>()
     private val dartDetonationFutures = HashSet<ScheduledFuture<*>>()
-    private val launchedBombActivations = HashMap<Int, ScheduledFuture<*>>()
     private val bombIdByClientToken = HashMap<Long, Int>()
     private val clientTokenByBombId = HashMap<Int, Long>()
     private val managedFutures = HashSet<ScheduledFuture<*>>()
@@ -655,13 +654,6 @@ class BattleSession(
                     }
                     newState == 0 -> {
                         untrackClientBombToken(bombId)
-                        // 发射型水泡在 500ms 落地激活排程到期前若被连锁引爆，客户端仍为 +192=0；
-                        // 取消延时排程的同时必须补发 state=1（且先于 state=0 下发），防止 state=0 被静默忽略。
-                        if (launchedBombActivations.remove(bombId)?.also { it.cancel(false) } != null &&
-                            bombId !in state1Ids
-                        ) {
-                            state1Ids += bombId
-                        }
                         if (ownerSlotId == MONSTER_BOMB_SLOT) {
                             monsterExplosions += bombId
                         } else {
@@ -1041,10 +1033,9 @@ class BattleSession(
             return false
         }
         untrackClientBombToken(bomb.id)
-        val hadPendingActivation = launchedBombActivations.remove(bomb.id)?.also { it.cancel(false) } != null
         // 滑行中水泡或尚未激活的发射泡在客户端均处于 +192=0，飞镖命中或贴钉子踢泡发 op 108 时
         // 客户端并未本地引爆，必须先于 state=0 补发 state=1（若客户端已本地早爆置 bomb+8=0，sub_534B18 会安全忽略）。
-        val needsActivationBeforeDetonation = bomb.isMoving || hadPendingActivation
+        val needsActivationBeforeDetonation = bomb.isMoving || bomb.activateAtMs > 0L
 
         val delay = delayMs.toLong().coerceIn(0, config.dartDetonationMaxDelayMs)
         dartDetonations[bomb.id] = DartDetonation(
@@ -1127,8 +1118,7 @@ class BattleSession(
         val bombId = bombIdByClientToken.remove(key) ?: return false
         clientTokenByBombId.remove(bombId)
         val bomb = sim.removeBombByIdOrCell(bombId, row = -1, col = -1) ?: return false
-        val hadPendingActivation = launchedBombActivations.remove(bomb.id)?.also { it.cancel(false) } != null
-        val needsActivationBeforeDetonation = bomb.isMoving || hadPendingActivation
+        val needsActivationBeforeDetonation = bomb.isMoving || bomb.activateAtMs > 0L
         val now = nowMs()
         Logger.warn(
             "[BattleAudit][op154:1] +${elapsedAuditMs(now)}ms 客户端已爆但服务端残留水泡，执行同步清理: " +
@@ -1605,48 +1595,16 @@ class BattleSession(
         return true
     }
 
-    fun launchedBombActivationPending(bombId: Int): Boolean = launchedBombActivations.containsKey(bombId)
-
-    /** 排程延时激活; 到点由 [activateLaunchedBomb] 检查水泡是否还活着再决定发不发。 */
-    fun scheduleLaunchedBombActivation(bombId: Int) {
-        assertInEventLoop()
-        if (isDestroyed) return
-        val delay = config.sim.launchedBombActivationDelayMs.coerceAtLeast(0)
-        launchedBombActivations[bombId]?.cancel(false)
-        launchedBombActivations[bombId] = executor.schedule(
-            { activateLaunchedBomb(bombId) },
-            delay,
-            TimeUnit.MILLISECONDS
-        )
-    }
-
-    /**
-     * 落地激活: 下发 S→C op 138 SetBombState(bombId, state=1)。
-     * 幂等: 排程记录被消费掉才执行, 重复触发 (或销毁后迟到的任务) 直接跳过。
-     * @return 是否真的下发; 水泡已被提前引爆 (飞镖/钉子 [onBombHit] 或 [onTick] 到期移除) 时跳过并返回 false。
-     */
-    fun activateLaunchedBomb(bombId: Int): Boolean {
-        assertInEventLoop()
-        launchedBombActivations.remove(bombId) ?: return false
-        if (isDestroyed) return false
-        val stillAlive = sim.findBombById(bombId)?.let { it.state != 0 } ?: false
-        if (!stillAlive) {
-            if (debugMode) {
-                Logger.debug("[BattleSession] launched bomb $bombId 已被提前引爆, 跳过落地激活")
-            }
-            return false
-        }
-        broadcast(SetBombState(bombId, state = 1))
-        if (debugMode) {
-            Logger.debug("[BattleAudit][op138] +${elapsedAuditMs()}ms 发射泡落地激活: bombId=$bombId state=1")
-        }
-        return true
+    /** 返回指定水泡当前是否仍处于待落地激活状态（由 [BattleSimulation] 按 `activateAtMs` 推进；命中钉子格截停的泡不发 `state=1`）。 */
+    fun launchedBombActivationPending(bombId: Int): Boolean {
+        val bomb = sim.findBombById(bombId) ?: return false
+        return bomb.activateAtMs > 0L && !sim.board.isPinTileAt(bomb.gridRow, bomb.gridCol)
     }
 
     /**
      * 登记坦克发射型水泡（`C→S op 106` `bombFlags & 0x20`）：
-     * 射线截断、飞行耗时估算与落地激活状态机已下沉至 [BattleSimulation.registerLaunchedBomb]；
-     * 在线真人路径在此额外补充 `op 108` 兜底宽限，并对未命中钉子的水泡排程延时 `op 138 state=1`（[scheduleLaunchedBombActivation]）。
+     * 射线截断、飞行耗时估算与落地激活状态机（`activateAtMs -> onBombStateChanged(..., 1)`）已统一由
+     * [BattleSimulation.registerLaunchedBomb] 管理；在线真人路径仅额外补充 `op 108` 兜底宽限。
      */
     fun addLaunchedBomb(
         slotId: Int,
@@ -1677,7 +1635,6 @@ class BattleSession(
             totalFuseMs = config.sim.bombFuseMs,
             activationDelayMs = config.sim.launchedBombActivationDelayMs,
             pinFallbackMarginMs = if (isServerBot) 0L else LAUNCHED_BOMB_PIN_FALLBACK_MARGIN_MS,
-            deferLandingActivationToCaller = !isServerBot,
         )
         if (registered == null) {
             Logger.warn("[BattleSession] addLaunchedBomb 失败: 仿真内核水泡池已满 (count=${sim.activeBombCount}) id=$id")
@@ -1685,10 +1642,6 @@ class BattleSession(
         }
         if (clientToken != null) {
             trackClientBombToken(slotId, clientToken, id)
-        }
-        if (!registered.isMoving) {
-            // 真人路径且未命中钉子：等发射动画播完再排程 op 138 state=1 落地激活
-            scheduleLaunchedBombActivation(id)
         }
         return id
     }
@@ -2544,9 +2497,6 @@ class BattleSession(
         val dartSnapshot = dartDetonationFutures.toList()
         dartDetonationFutures.clear()
         dartSnapshot.forEach { it.cancel(false) }
-        val launchSnapshot = launchedBombActivations.values.toList()
-        launchedBombActivations.clear()
-        launchSnapshot.forEach { it.cancel(false) }
         bombIdByClientToken.clear()
         clientTokenByBombId.clear()
     }

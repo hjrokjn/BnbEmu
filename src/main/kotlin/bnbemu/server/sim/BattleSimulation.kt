@@ -501,11 +501,11 @@ class BattleSimulation(
         var nextTail = chainTail
         if (nextTail < chainIds.size) {
             val b = bombPool[poolIdx]
-            // 踢/抛滑行中的水泡在客户端处于未激活态（sub_4598AB/sub_459935 置 +192=0），
+            // 踢/抛滑行中或尚未激活的水泡在客户端处于未激活态（sub_4598AB/sub_459935 置 +192=0），
             // 而 op138 state=0（sub_534B18 -> sub_565E9F）会忽略 +192==0 的水泡；
-            // 若在滑行期内被连锁或飞镖提前引爆，必须在入队时先补发 state=1（sub_45976E 恢复 +192=1），
-            // 否则水泡将永久滞留场上（正常落地路径已先清 b.isMoving=false，不会触发此分支）。
-            if (b.isMoving) {
+            // 若在未激活期内被飞镖或定时到期提前引爆，必须在入队时先补发 state=1（sub_45976E 恢复 +192=1），
+            // 否则水泡将永久滞留场上（正常激活路径已先清 isMoving/activateAtMs，不会触发此分支）。
+            if (b.isMoving || b.activateAtMs > 0L) {
                 sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
             }
             chainIds[nextTail] = b.id
@@ -531,15 +531,19 @@ class BattleSimulation(
             while (tail < chainIds.size) {
                 val hitIdx = bombIndexAtCell[cell]
                 if (hitIdx < 0) break
-                if (bombPool[hitIdx].pendingLaunchAtMs > 0L) {
-                    // 驻留期坦克炮泡不可被连锁引爆（对齐原版 CA.exe CGameMsgCache 延迟期间盘面尚无实体）；
-                    // 若同格碰巧叠有其他非驻留水泡，仍按线性扫描将其引爆。
+                val hitBomb = bombPool[hitIdx]
+                if (hitBomb.pendingLaunchAtMs > 0L || hitBomb.isUnactivated(nowMs)) {
+                    // 驻留期或未激活期（滑行中 / 落地后等待激活）的发射型水泡不可被连锁引爆
+                    // （对齐原版 CA.exe sub_563689 仅收集 +192 != 0 的已激活水泡）；
+                    // 若同格碰巧叠有其他已激活水泡，仍按线性扫描将其引爆。
                     val row = cell / width
                     val col = cell % width
                     var idx = 0
                     while (idx < activeBombCount && tail < chainIds.size) {
                         val b = bombPool[idx]
-                        if (b.active && b.gridRow == row && b.gridCol == col && b.pendingLaunchAtMs <= 0L) {
+                        if (b.active && b.gridRow == row && b.gridCol == col &&
+                            b.pendingLaunchAtMs <= 0L && !b.isUnactivated(nowMs)
+                        ) {
                             tail = enqueueBombForDetonation(idx, tail, sink)
                         } else {
                             idx++
@@ -636,24 +640,35 @@ class BattleSimulation(
                 removeBombAtPoolIndex(i)
                 continue
             }
+            if (!b.isMoving && b.activateAtMs > 0L && nowMs >= b.activateAtMs) {
+                b.activateAtMs = 0L
+                b.state = 1
+                sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+            }
             if (nowMs < b.expireAtMs) {
                 i++
                 continue
             }
             if (b.isMoving) {
                 b.isMoving = false
-                b.state = 1
                 b.expireAtMs = if (b.isRemote) Long.MAX_VALUE else nowMs + b.landingFuseMs
                 val hitPin = board.isPinTileAt(b.gridRow, b.gridCol)
-                // 命中固定钉子格截停引爆的泡在客户端走本地钉子触发（+192 自动补偿激活），
-                // 不能向客户端发 state=1（sub_534B18 会把水泡瞬移回未截断的远端墙前落点再引爆）。
-                if (!hitPin) {
-                    sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
-                }
-                // 冲击即爆飞行泡（landingFuseMs == 0）或落地在固定钉子格：同帧紧接引爆
-                if (b.landingFuseMs == 0L || hitPin) {
+                val immediateDetonate = b.landingFuseMs == 0L || hitPin
+                if (immediateDetonate) {
+                    // 命中固定钉子格截停引爆的泡在客户端走本地钉子触发（+192 自动补偿激活），
+                    // 不能向客户端发 state=1（sub_534B18 会把水泡瞬移回未截断的远端墙前落点再引爆）。
+                    b.activateAtMs = 0L
+                    b.state = 1
+                    if (!hitPin) {
+                        sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
+                    }
                     chainTail = enqueueBombForDetonation(i, chainTail, sink)
                     continue
+                }
+                if (!b.isUnactivated(nowMs)) {
+                    b.activateAtMs = 0L
+                    b.state = 1
+                    sink?.onBombStateChanged(b.id, b.ownerSlotId, 1)
                 }
                 i++
             } else {
@@ -1567,6 +1582,7 @@ class BattleSimulation(
 
         val flightMs = estimateClientBombSlideMs(originRow, originCol, landingRow, landingCol)
             .coerceAtLeast(SimConfig.CLIENT_TICK_MS)
+        val activationDelayMs = maxOf(flightMs, config.launchedBombActivationDelayMs.coerceAtLeast(0L))
         applyLaunchedBombTrajectory(
             b = b,
             originRow = originRow,
@@ -1574,7 +1590,8 @@ class BattleSimulation(
             landingRow = landingRow,
             landingCol = landingCol,
             totalFuseMs = config.bombFuseMs,
-            activationDelayMs = flightMs,
+            flightDurationMs = flightMs,
+            activationDelayMs = activationDelayMs,
         )
         sink?.onBombLaunched(
             slotId = slotId,
@@ -1739,7 +1756,7 @@ class BattleSimulation(
         val poolIdx = bombIndexAtCell[board.cellIndex(bombRow, bombCol)]
         if (poolIdx < 0) return false
         val b = bombPool[poolIdx]
-        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L) return false
+        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L || b.isUnactivated(nowMs)) return false
 
         val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
         val farRow = farPacked ushr 16
@@ -1795,7 +1812,7 @@ class BattleSimulation(
         val poolIdx = bombIndexAtCell[board.cellIndex(bombRow, bombCol)]
         if (poolIdx < 0) return -1
         val b = bombPool[poolIdx]
-        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L) return -1
+        if (!b.active || b.state == 0 || b.isMoving || b.pendingLaunchAtMs > 0L || b.isUnactivated(nowMs)) return -1
 
         val farPacked = traceBombSlideEnd(bombRow, bombCol, dir, excludeSlotId = slot.slotId)
         val farRow = farPacked ushr 16
@@ -1939,13 +1956,9 @@ class BattleSimulation(
      *   - 命中钉子格：落点截断至 `(pinRow, pinCol)`，登记为 `isMoving = true`、`landingFuseMs = 0L`，
      *     飞行耗时为 [estimateClientLaunchedBombPinHitMs] + `pinFallbackMarginMs`，到点由 [advanceBombs]
      *     直接引爆（跳过 `state=1` 避免客户端瞬移回远端墙前落点）；
-     *   - 未命中钉子格：落点为 `(landingRow, landingCol)`；
-     *     - `deferLandingActivationToCaller == false`（默认，供纯仿真与服务端 Bot 使用）：
-     *       登记为 `isMoving = true`，飞行 `activationDelayMs` 后由 [advanceBombs] 触发
-     *       `onBombStateChanged(id, owner, 1)` 落地激活，并续命 `(totalFuseMs - activationDelayMs).coerceAtLeast(0L)`
-     *       保证总引信仍为 `totalFuseMs`；
-     *     - `deferLandingActivationToCaller == true`（在线真人客户端路径，沿用独立 `op 138 state=1` 排程）：
-     *       按 `isMoving = false`、`isSpecial = true` 登记，总引信 `totalFuseMs`，由调用方自行排程落地激活。
+     *   - 未命中钉子格：落点为 `(landingRow, landingCol)`，登记为 `isMoving = true`，
+     *     按 `flightDurationMs`（默认同 `activationDelayMs`）结束滑行并续命 `(totalFuseMs - flightMs).coerceAtLeast(0L)`，
+     *     并在 `maxOf(flightMs, activationDelayMs)` 到点时由 [advanceBombs] 统一触发 `onBombStateChanged(id, owner, 1)` 落地激活。
      */
     fun registerLaunchedBomb(
         bombId: Int,
@@ -1958,7 +1971,6 @@ class BattleSimulation(
         totalFuseMs: Long = config.bombFuseMs,
         activationDelayMs: Long = config.launchedBombActivationDelayMs,
         pinFallbackMarginMs: Long = 0L,
-        deferLandingActivationToCaller: Boolean = false,
     ): SimBomb? {
         val b = registerBomb(
             bombId = bombId,
@@ -1980,15 +1992,14 @@ class BattleSimulation(
             totalFuseMs = totalFuseMs,
             activationDelayMs = activationDelayMs,
             pinFallbackMarginMs = pinFallbackMarginMs,
-            deferLandingActivationToCaller = deferLandingActivationToCaller,
         )
     }
 
     /**
      * 将一颗已入池的水泡按 `(originRow, originCol) -> (landingRow, landingCol)` 结算发射落点、飞行时长与落点引信：
      * - 途经固定钉子格时截断至首个钉子格并置 `landingFuseMs = 0L`（撞钉即爆）；
-     * - 否则：若 `deferLandingActivationToCaller == true`（真客户端独立上报 `op 138 state=1`）保持静止占位与总引信，
-     *   否则移至目标落点并按 `(totalFuseMs - flightMs).coerceAtLeast(0L)` 续命落地引信。
+     * - 否则移至目标落点、按 `(totalFuseMs - flightMs).coerceAtLeast(0L)` 续命落地引信，
+     *   并将 `activateAtMs` 置为 `nowMs + maxOf(flightMs, activationDelayMs)`，到点由 [advanceBombs] 统一激活。
      */
     private fun applyLaunchedBombTrajectory(
         b: SimBomb,
@@ -1998,10 +2009,11 @@ class BattleSimulation(
         landingCol: Int,
         totalFuseMs: Long,
         activationDelayMs: Long,
+        flightDurationMs: Long = activationDelayMs,
         pinFallbackMarginMs: Long = 0L,
-        deferLandingActivationToCaller: Boolean = false,
     ): SimBomb {
         val effTotalFuseMs = totalFuseMs.coerceAtLeast(0L)
+        val effActivationDelayMs = activationDelayMs.coerceAtLeast(0L)
         val hitPacked = board.findFirstPinTileOnRay(originRow, originCol, landingRow, landingCol)
         if (hitPacked >= 0) {
             val pinRow = hitPacked ushr 16
@@ -2017,20 +2029,16 @@ class BattleSimulation(
             moveBomb(bombId = b.id, toRow = pinRow, toCol = pinCol, moveDurationMs = travelMs, nowMs = nowMs)
             b.landingFuseMs = 0L
             b.isSpecial = true
+            b.activateAtMs = nowMs + travelMs
             return b
         }
-        if (deferLandingActivationToCaller) {
-            // 真实客户端的情况，等它自己上报 op 138 state=1
-            b.isMoving = false
-            b.isSpecial = true
-            b.expireAtMs = nowMs + effTotalFuseMs
-            return b
-        }
-        val flightMs = activationDelayMs.coerceAtLeast(0L)
+        val flightMs = flightDurationMs.coerceAtLeast(0L)
         val remainingLandingFuseMs = (effTotalFuseMs - flightMs).coerceAtLeast(0L)
         moveBomb(bombId = b.id, toRow = landingRow, toCol = landingCol, moveDurationMs = flightMs, nowMs = nowMs)
         b.landingFuseMs = remainingLandingFuseMs
         b.isSpecial = true
+        val effActivateDelay = maxOf(flightMs, effActivationDelayMs)
+        b.activateAtMs = if (effActivateDelay > 0L) nowMs + effActivateDelay else 0L
         return b
     }
 
@@ -2115,6 +2123,7 @@ class BattleSimulation(
         b.isSpecial = isSpecial
         b.state = -1
         b.clearPendingLaunch()
+        b.activateAtMs = 0L
         if (board.inBounds(row, col)) {
             bombIndexAtCell[board.cellIndex(row, col)] = idx
         }

@@ -133,11 +133,10 @@ class BattleSessionLifecycleTest {
     fun `destroyed battle cancels pending scheduled tasks without leaking packets`() {
         room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = 80L)
         val battle = room.startGame()
-        battle.addBomb(slotId = 0, gridX = 3, gridY = 3, isSpecial = true, bombId = 40, broadcastInitialState = false)
+        val launchedId = battle.addLaunchedBomb(slotId = 0, originRow = 3, originCol = 1, landingRow = 3, landingCol = 3)
         battle.addBomb(slotId = 0, gridX = 5, gridY = 5, isSpecial = false, bombId = 41, broadcastInitialState = false)
-        battle.scheduleLaunchedBombActivation(40)
         battle.onBombHit(targetObjectId = 41, gridX = 5, gridY = 5, delayMs = 80, broadcast = true)
-        assertTrue(battle.launchedBombActivationPending(40))
+        assertTrue(battle.launchedBombActivationPending(launchedId))
 
         ch.outboundMessages().clear()
         room.backToRoom()
@@ -218,7 +217,7 @@ class BattleSessionLifecycleTest {
 
         // 写入仅替换当前副本的 sim，不影响原配置
         assertEquals(2_800L, base.sim.bombFuseMs)
-        assertEquals(500L, base.sim.launchedBombActivationDelayMs)
+        assertEquals(600L, base.sim.launchedBombActivationDelayMs)
         assertEquals(180_000L, base.sim.matchTimeoutMs)
         assertEquals(1_000L, base.sim.gameOverDelayMs)
         assertTrue(base.sim.enableDeathItemDrop)

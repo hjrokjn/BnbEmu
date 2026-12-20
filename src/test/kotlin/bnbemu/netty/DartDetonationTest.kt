@@ -19,6 +19,7 @@ import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import java.util.concurrent.TimeUnit
 
 class DartDetonationTest {
 
@@ -227,13 +228,18 @@ class DartDetonationTest {
 
         assertEquals(0, hitBuf.readableBytes())
         assertTrue(activeBattle.getBomb(bombId) == null, "半路撞图钉应按 bombId 命中并从活跃水泡池移除")
-        assertFalse(activeBattle.launchedBombActivationPending(bombId), "提前引爆必须取消待执行的落地激活排程")
-        assertFalse(activeBattle.activateLaunchedBomb(bombId), "取消后不得再补发 state=1")
+        assertFalse(activeBattle.launchedBombActivationPending(bombId), "提前引爆后不应再有待落地激活状态")
 
         val sent = ch.outboundMessages().toList()
         assertEquals(2, sent.size, "未激活发射泡提前引爆需先发 state=1 激活，再发 state=0 引爆/解锁 bomb+240")
         assertEquals(encode(SetBombState(bombId, state = 1)).toHexString(), encode(sent[0] as PKT).toHexString())
         assertEquals(encode(SetBombState(bombId, state = 0)).toHexString(), encode(sent[1] as PKT).toHexString())
+
+        // 推进超过 activationDelayMs 后，已被移除的水泡绝不得再补发 state=1
+        ch.outboundMessages().clear()
+        ch.advanceTimeBy(61_000L, TimeUnit.MILLISECONDS)
+        ch.runPendingTasks()
+        assertTrue(ch.outboundMessages().isEmpty(), "已移除水泡到点后不得再补发 state=1")
     }
 
     @Test

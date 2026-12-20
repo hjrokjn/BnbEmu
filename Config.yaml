@@ -31,7 +31,6 @@ battle:
   sim:
     matchTimeoutMs: 180000
     gameOverDelayMs: 1000
-    launchedBombActivationDelayMs: 500
   resultReturnDelayMs: 7000
   reenterRoomAfterBack: true
   movableBoxDedupeWindowMs: 400

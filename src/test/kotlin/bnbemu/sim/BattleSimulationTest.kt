@@ -1844,9 +1844,20 @@ class BattleSimulationTest {
         assertEquals(3, b1.gridRow)
         assertEquals(4, b1.gridCol)
 
-        // 飞行结束落地激活（state=1），总引信保持 2800ms（自发射起算）
+        // 短距飞行结束落地时（flightMs < launchedBombActivationDelayMs）：停止滑行但仍处于未激活态，暂不发 state=1
         val landAtMs = b1.expireAtMs
+        val activateAtMs = b1.activateAtMs
+        assertTrue(activateAtMs > landAtMs, "短距坦克泡落地后应保留未激活窗口至 launchedBombActivationDelayMs")
         sim.advanceBombsAt(landAtMs, sink)
+        val landed = sim.findBombById(firstBombId)!!
+        assertFalse(landed.isMoving)
+        assertTrue(landed.isUnactivated(landAtMs))
+        assertFalse(stateChanges.any { it.first == firstBombId && it.second == 1 }, "未满激活延时前不得发 state=1")
+        assertEquals(launchAtMs + 2_800L, landed.expireAtMs, "坦克炮泡总引信应保持 2800ms")
+
+        // 达到 activateAtMs 后正式激活（state=1），总引信仍保持 2800ms（自发射起算）
+        sim.advanceBombsAt(activateAtMs, sink)
+        assertFalse(sim.findBombById(firstBombId)!!.isUnactivated(activateAtMs))
         assertTrue(stateChanges.any { it.first == firstBombId && it.second == 1 })
         assertEquals(launchAtMs + 2_800L, sim.findBombById(firstBombId)!!.expireAtMs, "坦克炮泡总引信应保持 2800ms")
         sim.advanceBombsAt(launchAtMs + 2_800L, sink)
@@ -2262,5 +2273,173 @@ class BattleSimulationTest {
         // 驻留期满后，该坦克炮泡应照常起飞滑行
         sim.advanceBombsAt(triggerExpireMs - 30L + sim.config.bombKickDelayMs, sink)
         assertEquals(listOf(tankBombId), launchedIds, "驻留期满后坦克炮泡应正常发射")
+    }
+
+    @Test
+    fun `launched tank bomb is immune to chain detonation during flight and post-landing unactivated window until activateAtMs`() {
+        val tankItemType = BattleAttrCatalog.findItemType("Tank")
+        assertTrue(tankItemType >= 0, "Expected Tank item type in catalog")
+
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(
+                bombFuseMs = 2_800L,
+                bombKickDelayMs = 90L,
+                launchedBombActivationDelayMs = 500L,
+            ),
+        )
+        // 在 (3, 5) 放不可破坏墙，使 (3, 1) 向右发射的坦克泡短距滑行至 (3, 4)（flightMs < 500ms）
+        val grid = openGrid { g ->
+            g[3 * 9 + 5] = InitialCellTile(TileKind.WALL)
+        }
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = true, spawnPosX = 40, spawnPosY = 159),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true, spawnPosX = 40, spawnPosY = 39),
+            ),
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = tankItemType)
+        sim.slots[0].lastMoveDir = BotMoveDirection.RIGHT
+
+        val stateEvents = mutableListOf<Pair<Int, Int>>()
+        val explodedIds = mutableListOf<Int>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateEvents += bombId to newState
+            }
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                explodedIds += bombId
+            }
+        }
+
+        val tankBombId = sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink)
+        assertTrue(tankBombId >= 0)
+
+        // 驻留 90ms 到期正式射出，落点 (3, 4)
+        val launchAtMs = 90L
+        sim.advanceBombsAt(launchAtMs, sink)
+        val tankBomb = sim.findBombById(tankBombId)!!
+        assertEquals(3, tankBomb.gridRow)
+        assertEquals(4, tankBomb.gridCol)
+        assertTrue(tankBomb.isMoving)
+        val landAtMs = tankBomb.expireAtMs
+        val activateAtMs = tankBomb.activateAtMs
+        assertEquals(launchAtMs + 500L, activateAtMs)
+        assertTrue(landAtMs < activateAtMs, "Expected short-range flight ($landAtMs) to finish before activateAtMs ($activateAtMs)")
+
+        // 1) 滑行期内（landAtMs - 30ms）：相邻 (2, 4) 爆炸，水柱扫过 (3, 4)，坦克泡不得被连锁引爆
+        sim.registerBomb(
+            bombId = 2001,
+            ownerSlotId = 1,
+            row = 2,
+            col = 4,
+            power = 2,
+            fuseMs = 0L,
+            expireAtOverrideMs = landAtMs - 30L,
+        )
+        sim.advanceBombsAt(landAtMs - 30L, sink)
+        assertEquals(listOf(2001), explodedIds, "滑行期坦克泡不可被连锁引爆")
+        assertNotNull(sim.findBombById(tankBombId))
+        assertTrue(sim.findBombById(tankBombId)!!.isMoving)
+
+        // 2) 已落地但仍在未激活窗口内（landAtMs + 30ms < activateAtMs）：相邻 (4, 4) 爆炸，仍不得被连锁引爆
+        val postLandMs = (landAtMs + 30L).coerceAtMost(activateAtMs - 10L)
+        sim.advanceBombsAt(landAtMs, sink)
+        assertFalse(sim.findBombById(tankBombId)!!.isMoving, "到达 landAtMs 后应已停止滑行")
+        assertTrue(sim.findBombById(tankBombId)!!.isUnactivated(landAtMs), "落地后仍应处于未激活期")
+
+        sim.registerBomb(
+            bombId = 2002,
+            ownerSlotId = 1,
+            row = 4,
+            col = 4,
+            power = 2,
+            fuseMs = 0L,
+            expireAtOverrideMs = postLandMs,
+        )
+        sim.advanceBombsAt(postLandMs, sink)
+        assertEquals(listOf(2001, 2002), explodedIds, "落地后未激活窗口内的坦克泡不可被连锁引爆")
+        assertNotNull(sim.findBombById(tankBombId))
+        assertFalse(stateEvents.any { it.first == tankBombId && it.second == 1 })
+
+        // 3) 达到 activateAtMs：触发 state=1 正式激活；随后相邻 (2, 4) 爆炸应正常将其连锁引爆
+        sim.advanceBombsAt(activateAtMs, sink)
+        assertFalse(sim.findBombById(tankBombId)!!.isUnactivated(activateAtMs))
+        assertTrue(stateEvents.any { it.first == tankBombId && it.second == 1 })
+
+        sim.registerBomb(
+            bombId = 2003,
+            ownerSlotId = 1,
+            row = 2,
+            col = 4,
+            power = 2,
+            fuseMs = 0L,
+            expireAtOverrideMs = activateAtMs + 30L,
+        )
+        sim.advanceBombsAt(activateAtMs + 30L, sink)
+        assertEquals(listOf(2001, 2002, 2003, tankBombId), explodedIds, "激活后坦克泡应正常被连锁引爆")
+        assertNull(sim.findBombById(tankBombId))
+    }
+
+    @Test
+    fun `registerLaunchedBomb blocks chain before activateAtMs and emits state 1 once on activation`() {
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(
+                bombFuseMs = 2_800L,
+                launchedBombActivationDelayMs = 500L,
+            ),
+        )
+        sim.reset(
+            initialTiles = openGrid(),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, isSimulated = false),
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false),
+            ),
+        )
+
+        val stateEvents = mutableListOf<Pair<Int, Int>>()
+        val explodedIds = mutableListOf<Int>()
+        val sink = object : BattleEventSink {
+            override fun onBombStateChanged(bombId: Int, ownerSlotId: Int, newState: Int) {
+                stateEvents += bombId to newState
+            }
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                explodedIds += bombId
+            }
+        }
+
+        val bomb = sim.registerLaunchedBomb(
+            bombId = 3000,
+            ownerSlotId = 0,
+            originRow = 3,
+            originCol = 1,
+            landingRow = 3,
+            landingCol = 4,
+            power = 2,
+        )!!
+        assertTrue(bomb.isMoving)
+        assertTrue(bomb.isUnactivated(0L))
+        assertEquals(500L, bomb.activateAtMs)
+
+        // 激活前（400ms）相邻爆炸不得连锁引爆
+        sim.registerBomb(bombId = 3001, ownerSlotId = 1, row = 2, col = 4, power = 2, fuseMs = 0L, expireAtOverrideMs = 400L)
+        sim.advanceBombsAt(400L, sink)
+        assertEquals(listOf(3001), explodedIds)
+        assertNotNull(sim.findBombById(3000))
+
+        // 达到 500ms 由仿真内核统一发出唯一一次 state=1 并清除未激活态
+        sim.advanceBombsAt(500L, sink)
+        assertFalse(sim.findBombById(3000)!!.isUnactivated(500L))
+        assertEquals(1, stateEvents.count { it.first == 3000 && it.second == 1 })
+
+        // 激活后（530ms）相邻爆炸正常连锁引爆
+        sim.registerBomb(bombId = 3002, ownerSlotId = 1, row = 2, col = 4, power = 2, fuseMs = 0L, expireAtOverrideMs = 530L)
+        sim.advanceBombsAt(530L, sink)
+        assertEquals(listOf(3001, 3002, 3000), explodedIds)
+        assertNull(sim.findBombById(3000))
     }
 }

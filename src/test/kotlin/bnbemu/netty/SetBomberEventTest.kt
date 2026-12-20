@@ -60,13 +60,14 @@ class SetBomberEventTest {
 
     /**
      * 端到端: C→S op 106 → BattleSession.broadcast → EmbeddedChannel 收到 S→C op 139。
-     * 发射泡的落地激活是延时排程, 这里把延时调大避免后台任务干扰,
-     * 由 [beforePackets] 显式调用 battle.activateLaunchedBomb 模拟「延时到点」。
+     * 发射泡的落地激活由 BattleSimulation 按 `activateAtMs` 随 onTick 统一推进，
+     * 这里由 [beforePackets] 通过推进 `ch` 虚拟时钟驱动到点激活。
      */
     private fun runBombRequest(
         body: ByteArray,
         expectedBombId: Int = firstServerBombId,
-        beforePackets: (BattleSession) -> Unit = {},
+        activationDelayMs: Long = 500L,
+        beforePackets: (BattleSession, EmbeddedChannel) -> Unit = { _, _ -> },
         assertions: (BattleSession, List<ByteArray>) -> Unit
     ) {
         val cs = ClientSocket()
@@ -75,7 +76,7 @@ class SetBomberEventTest {
         try {
             val tester = PlayerService.registerProfile(PlayerProfile(userId = 1, username = "tester", charName = "tester"))
             room.slots[0].assignHuman(tester.userId, cs)
-            room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = 60_000L)
+            room.battleConfig.sim = room.battleConfig.sim.copy(launchedBombActivationDelayMs = activationDelayMs)
             val battle = room.startGame()
             ch.outboundMessages().clear()
 
@@ -84,7 +85,7 @@ class SetBomberEventTest {
             assertEquals(0, buf.readableBytes(), "C→S body 必须被完整消费, 不能残留影响下一包")
 
             awaitBomb(battle, expectedBombId)
-            beforePackets(battle)
+            beforePackets(battle, ch)
 
             val sent = ch.outboundMessages().toList()
             assertions(battle, sent.map { encode(it as PKT) })
@@ -105,11 +106,16 @@ class SetBomberEventTest {
 
     @Test
     fun testTankBombReplyIncludesLandingExtensionAndActivation() {
-        runBombRequest(tankBombBody, beforePackets = { battle ->
-            assertTrue(battle.launchedBombActivationPending(firstServerBombId), "发射泡必须排程延时激活, 不能立即发")
-            assertTrue(battle.activateLaunchedBomb(firstServerBombId), "延时到点应下发 state=1")
-            assertFalse(battle.launchedBombActivationPending(firstServerBombId), "激活只能执行一次")
+        runBombRequest(tankBombBody, beforePackets = { battle, ch ->
+            assertTrue(battle.launchedBombActivationPending(firstServerBombId), "发射泡必须等待延时激活, 不能立即发")
+            ch.advanceTimeBy(450L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
+            assertTrue(battle.launchedBombActivationPending(firstServerBombId), "未满 500ms 前不得提前激活")
+            ch.advanceTimeBy(100L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
+            assertFalse(battle.launchedBombActivationPending(firstServerBombId), "到点后应已完成落地激活且不重复触发")
         }) { battle, replies ->
+            assertEquals(2, replies.size, "应仅下发 op139 与一次 op138 state=1")
             val sent = replies[0]
             assertEquals(27, sent.size, "bombFlags & 0x20 时 op139 必须从 24B 变 27B")
             val expectedReply = encode(
@@ -148,8 +154,10 @@ class SetBomberEventTest {
 
     @Test
     fun testLatestTankSampleActivatesBomb() {
-        runBombRequest(tankBombBodyToken60, beforePackets = { battle ->
-            assertTrue(battle.activateLaunchedBomb(firstServerBombId))
+        runBombRequest(tankBombBodyToken60, beforePackets = { battle, ch ->
+            ch.advanceTimeBy(550L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
+            assertFalse(battle.launchedBombActivationPending(firstServerBombId))
         }) { battle, replies ->
             val expectedReply = encode(
                 SetBomberEvent(
@@ -179,13 +187,15 @@ class SetBomberEventTest {
 
     @Test
     fun testEarlyDetonationSkipsActivation() {
-        // 射到钉子/飞镖提前引爆 (onObjectHit 立刻从活跃水泡池移除) → 延时到点不得再发激活包
-        runBombRequest(tankBombBody, beforePackets = { battle ->
+        // 射到钉子/飞镖提前引爆 (onBombHit 立刻从活跃水泡池移除) → 延时到点不得再发激活包
+        runBombRequest(tankBombBody, beforePackets = { battle, ch ->
             assertTrue(
                 battle.onBombHit(targetObjectId = 999, gridX = 10, gridY = 12, delayMs = 0, broadcast = false),
                 "按落点应能命中这颗泡"
             )
-            assertFalse(battle.activateLaunchedBomb(firstServerBombId), "泡已被移除, 激活必须跳过")
+            assertFalse(battle.launchedBombActivationPending(firstServerBombId), "泡已被移除, 不应再有待激活状态")
+            ch.advanceTimeBy(600L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
         }) { _, replies ->
             assertEquals(1, replies.size, "提前引爆后不得再下发给死泡的 state=1 激活包")
         }
@@ -193,9 +203,10 @@ class SetBomberEventTest {
 
     @Test
     fun testPlainBombReplyStays24BytesAndNeedsNoActivation() {
-        runBombRequest(plainBombBody, beforePackets = { battle ->
+        runBombRequest(plainBombBody, beforePackets = { battle, ch ->
             assertFalse(battle.launchedBombActivationPending(firstServerBombId), "普通泡不排程落地激活")
-            assertFalse(battle.activateLaunchedBomb(firstServerBombId), "没有排程记录时激活应幂等跳过")
+            ch.advanceTimeBy(600L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
         }) { battle, replies ->
             assertEquals(1, replies.size, "普通泡只回 op139 一包")
             assertEquals(24, replies[0].size, "普通放泡不得多写扩展字节")
@@ -220,8 +231,9 @@ class SetBomberEventTest {
     @Test
     fun testLaunchedFlagWithoutExtensionFallsBackToOrigin() {
         // 标志置位但扩展字节缺失 (跨包截断): 不得越界读取断线, 仍需补 3B 保持客户端读序对齐
-        runBombRequest(launchedFlagWithoutExtension, beforePackets = { battle ->
-            assertTrue(battle.activateLaunchedBomb(firstServerBombId))
+        runBombRequest(launchedFlagWithoutExtension, beforePackets = { _, ch ->
+            ch.advanceTimeBy(550L, TimeUnit.MILLISECONDS)
+            ch.runPendingTasks()
         }) { _, replies ->
             assertEquals(27, replies[0].size, "只要 bombFlags 带 0x20, 回显就必须带 3B 扩展")
             val expectedReply = encode(

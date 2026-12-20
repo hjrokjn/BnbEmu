@@ -917,7 +917,7 @@ class NormalPvpBotTest {
         assertNull(battle.getBomb(101))
 
         // 2) C→S op 108 路径：真人泡 101 (baseR+1, baseC) 被 op 108 引爆 ->
-        //    同时连锁相邻 Bot 泡 203 (baseR+1, baseC+1)（含取消延时激活）与相邻真人泡 102 (baseR, baseC)
+        //    同时连锁相邻已激活 Bot 泡 203 (baseR+1, baseC+1) 与相邻真人泡 102 (baseR, baseC)
         battle.sim.registerBomb(
             bombId = 101,
             ownerSlotId = 0,
@@ -935,8 +935,6 @@ class NormalPvpBotTest {
             isSpecial = true,
             expireAtOverrideMs = battle.sim.nowMs + 2_800L,
         )
-        battle.scheduleLaunchedBombActivation(203)
-        assertTrue(battle.launchedBombActivationPending(203))
         battle.sim.registerBomb(
             bombId = 102,
             ownerSlotId = 0,
@@ -960,7 +958,6 @@ class NormalPvpBotTest {
         assertNull(battle.getBomb(101))
         assertNull(battle.getBomb(203))
         assertNull(battle.getBomb(102))
-        assertFalse(battle.launchedBombActivationPending(203), "被连锁引爆的泡必须取消待执行的落地激活排程")
 
         // 3) 线上防幽灵消块回归：找同一行内连续 2 格空地 + 2 格可破坏箱（空, 空, 箱1, 箱2）
         var rowClear = -1
