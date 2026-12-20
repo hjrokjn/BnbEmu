@@ -798,4 +798,83 @@ class LocalPlayDriverTest {
         bridge.updateEffects(PresentationBridge.BOX_DAMAGE_SHAKE_MS)
         assertEquals(null, bridge.findBoxDamageShake(br, bc))
     }
+
+    @Test
+    fun `chain bomb detonation keeps first-exploding flame on top and skips overlapped chained cells`() {
+        val driver = LocalPlayDriver(mapName = "Village10", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val board = sim.board
+        val bridge = PresentationBridge()
+
+        // 找一列连续 3 格空地 (r..r+2, c)，在 (r, c) 放先爆泡 A，在 (r+1, c) 放后爆泡 B（power=1）
+        var runStart: Pair<Int, Int>? = null
+        outer@ for (c in 0 until sim.width) {
+            for (r in 0 until sim.height - 2) {
+                if ((0..2).all { d -> board.tileKindAt(r + d, c) == bnbemu.data.TileKind.EMPTY }) {
+                    runStart = r to c
+                    break@outer
+                }
+            }
+        }
+        val (rA, c) = requireNotNull(runStart) { "Village10 should have 3 consecutive vertical empty cells" }
+        val rB = rA + 1
+
+        val s0 = sim.slots[0]
+        s0.stats.bombCapacity = 3
+        s0.stats.bombPower = 1
+        s0.posX = c * 40
+        s0.posY = rA * 40 + 39
+        s0.gridRow = rA
+        s0.gridCol = c
+        bridge.syncImmediate(sim)
+
+        // Tick 0: 在 (rA, c) 放置先爆泡 A
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+
+        // 等 5 tick 后在 (rB, c) 放置后爆泡 B，保证 A 先到期并连锁引爆 B
+        repeat(5) {
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        s0.posX = c * 40
+        s0.posY = rB * 40 + 39
+        s0.gridRow = rB
+        s0.gridCol = c
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+
+        // 推进直到两颗泡在同一波连锁引爆
+        var detonated = false
+        for (tick in 0 until 120) {
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+            if (bridge.totalBombsExploded >= 2) {
+                detonated = true
+                break
+            }
+        }
+        assertTrue(detonated, "Primary bomb A should chain-detonate bomb B")
+
+        // (rA, c) 仅保留 A 的中心水花（actionId = power - 1 = 0），不被 B 的上臂覆盖
+        val flamesAtA = bridge.activeFlames.filter { it.row == rA && it.col == c }
+        assertEquals(1, flamesAtA.size, "First bomb center cell should not be overwritten by chained bomb")
+        assertEquals(0, flamesAtA.single().actionId, "Center of bomb A (power=1) must keep center actionId=0")
+
+        // (rB, c) 仅保留 A 的下臂水柱（dir=3, rem=1 -> 15*3+1+14=60），不被 B 的中心水花（actionId=0）覆盖
+        val flamesAtB = bridge.activeFlames.filter { it.row == rB && it.col == c }
+        assertEquals(1, flamesAtB.size, "Chained bomb center cell should keep triggering bomb's arm flame")
+        assertEquals(15 * 3 + 1 + 14, flamesAtB.single().actionId, "Cell (rB, c) must keep bomb A's down arm")
+
+        // (rA+2, c) 超出 A 射程但落在 B 下臂末端（dir=3, rem=1 -> 60），应由 B 正常延伸覆盖
+        val flamesAtB2 = bridge.activeFlames.filter { it.row == rA + 2 && it.col == c }
+        assertEquals(1, flamesAtB2.size, "Chained bomb arm must still extend beyond primary bomb reach")
+        assertEquals(15 * 3 + 1 + 14, flamesAtB2.single().actionId)
+    }
 }

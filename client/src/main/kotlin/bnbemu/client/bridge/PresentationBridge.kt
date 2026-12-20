@@ -230,6 +230,8 @@ class PresentationBridge(
     private var boardHeight: Int = 0
     private var prevBlockTileIds = IntArray(0)
     private var prevTileHps = IntArray(0)
+    private var flameWaveVisited = BooleanArray(0)
+    private var flameWaveTickMs: Long = Long.MIN_VALUE
 
     private val _effects = mutableListOf<VisualEffect>()
     val effects: List<VisualEffect> get() = _effects
@@ -272,6 +274,8 @@ class PresentationBridge(
             dismountShipSpec[i] = null
         }
         snapshotBoardBlocks(sim)
+        flameWaveVisited.fill(false)
+        flameWaveTickMs = Long.MIN_VALUE
         _effects.clear()
         _flames.clear()
         _eventLog.clear()
@@ -294,6 +298,17 @@ class PresentationBridge(
             prevShipSpec[i] = s.stats.activeShipSpec
         }
         snapshotBoardBlocks(sim)
+        resetFlameWaveVisited(sim)
+    }
+
+    private fun resetFlameWaveVisited(sim: BattleSimulation) {
+        val total = sim.width * sim.height
+        if (flameWaveVisited.size != total) {
+            flameWaveVisited = BooleanArray(total)
+        } else {
+            flameWaveVisited.fill(false)
+        }
+        flameWaveTickMs = sim.nowMs
     }
 
     private fun snapshotBoardBlocks(sim: BattleSimulation) {
@@ -605,17 +620,32 @@ class PresentationBridge(
         totalBombsExploded++
         _effects.removeAll { it is VisualEffect.BombSlide && it.bombId == bombId }
         audio.playBombExplode(multi = false)
-        val board = boundSim?.board ?: return
+        val sim = boundSim ?: return
+        val board = sim.board
+        val w = sim.width
+        val h = sim.height
+        if (flameWaveTickMs != sim.nowMs || flameWaveVisited.size != w * h) {
+            resetFlameWaveVisited(sim)
+        }
         val effPower = power.coerceAtLeast(1)
         val centerAction = (effPower.coerceIn(1, 15) - 1)
         val centerLen = (9 + centerAction).coerceAtMost(18)
-        _flames += FlameCellAnim(
-            row = row,
-            col = col,
-            actionId = centerAction,
-            startFrame = 0,
-            frameCount = centerLen,
-        )
+        // 对齐 CA.exe sub_56371B / 0x564xxx：同波连锁爆炸共享 visited 网格，
+        // 最先爆炸的水泡先占格并写入 CGOFlame，后续被引爆的水泡跳过已占格（保留先爆水柱在上层），
+        // 但水柱传播本身仍继续穿透已占格以延伸到未覆盖区域。
+        if (row in 0 until h && col in 0 until w) {
+            val centerIdx = row * w + col
+            if (!flameWaveVisited[centerIdx]) {
+                flameWaveVisited[centerIdx] = true
+                _flames += FlameCellAnim(
+                    row = row,
+                    col = col,
+                    actionId = centerAction,
+                    startFrame = 0,
+                    frameCount = centerLen,
+                )
+            }
+        }
         // 对齐 CA.exe sub_56371B：0=Left, 1=Up, 2=Right, 3=Down
         for (dir in 0 until 4) {
             val dr = FLAME_DIR_DR[dir]
@@ -626,15 +656,19 @@ class PresentationBridge(
                 val r = row + dr * (step + 1)
                 val c = col + dc * (step + 1)
                 if (!board.canFlameStep(prevR, prevC, r, c, dir)) break
-                val rem = (effPower - step).coerceIn(1, 15)
-                val actionId = 15 * dir + rem + 14
-                _flames += FlameCellAnim(
-                    row = r,
-                    col = c,
-                    actionId = actionId,
-                    startFrame = -step,
-                    frameCount = FLAME_ARM_FRAME_COUNT,
-                )
+                val cellIdx = r * w + c
+                if (!flameWaveVisited[cellIdx]) {
+                    flameWaveVisited[cellIdx] = true
+                    val rem = (effPower - step).coerceIn(1, 15)
+                    val actionId = 15 * dir + rem + 14
+                    _flames += FlameCellAnim(
+                        row = r,
+                        col = c,
+                        actionId = actionId,
+                        startFrame = -step,
+                        frameCount = FLAME_ARM_FRAME_COUNT,
+                    )
+                }
                 prevR = r
                 prevC = c
             }
