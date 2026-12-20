@@ -62,9 +62,9 @@ data class InitialCellTile(
     val groundTileId: Int = -1,
     val isBlockAnchor: Boolean = true,
     /** 仅对 [TileKind.PASSABLE_HIDE] 有效：水柱穿过该格时是否直接烧毁消失（草丛/植物为 true，帐篷/冰屋为 false）。 */
-    val destroyOnFlame: Boolean = (kind == TileKind.PASSABLE_HIDE),
+    val passDestroyable: Boolean = (kind == TileKind.PASSABLE_HIDE),
     /** 仅对 [TileKind.PASSABLE_HIDE] 有效：角色与水泡位于该格时是否隐藏。 */
-    val hidesOccupants: Boolean = (kind == TileKind.PASSABLE_HIDE),
+    val passHidesOccupants: Boolean = (kind == TileKind.PASSABLE_HIDE),
     /** 4-bit 角色移动方向通行掩码（[TileDirMask]）。 */
     val passMoveMask: Int = TileDirMask.ALL,
     /** 4-bit 投射物/踢泡/飞镖方向通行掩码（[TileDirMask]）。 */
@@ -84,8 +84,8 @@ data class InitialCellTile(
             isPinTile = false,
             groundTileId = -1,
             isBlockAnchor = true,
-            destroyOnFlame = false,
-            hidesOccupants = false,
+            passDestroyable = false,
+            passHidesOccupants = false,
         )
     }
 }
@@ -306,8 +306,8 @@ data class MapTemplate(
                                         kind = spec.kind,
                                         durability = if (spec.kind.destructible) spec.durability else 0,
                                         blockTileId = blockTileId,
-                                        destroyOnFlame = spec.destroyOnFlame,
-                                        hidesOccupants = spec.hidesOccupants,
+                                        passDestroyable = spec.passDestroyable,
+                                        passHidesOccupants = spec.passHidesOccupants,
                                         passMoveMask = spec.passMoveMask,
                                         passProjectileMask = spec.passProjectileMask,
                                         passFlameMask = spec.passFlameMask,

@@ -85,14 +85,14 @@ class SimBoardTest {
             g[2 * 7 + 3] = InitialCellTile(
                 kind = TileKind.PASSABLE_HIDE,
                 blockTileId = 326,
-                destroyOnFlame = true,
-                hidesOccupants = true,
+                passDestroyable = true,
+                passHidesOccupants = true,
             )
             g[4 * 7 + 3] = InitialCellTile(
                 kind = TileKind.PASSABLE_HIDE,
                 blockTileId = 1111,
-                destroyOnFlame = false,
-                hidesOccupants = true,
+                passDestroyable = false,
+                passHidesOccupants = true,
             )
         }
 
@@ -410,15 +410,15 @@ class SimBoardTest {
 
         val tent = TileInfoCatalog.ofName("Tile16_Passble/ArmyTent01")!!
         assertEquals(TileKind.PASSABLE_HIDE, tent.kind)
-        assertFalse(tent.destroyOnFlame)
-        assertTrue(tent.hidesOccupants)
+        assertFalse(tent.passDestroyable)
+        assertTrue(tent.passHidesOccupants)
         assertEquals(upDown, tent.passMoveMask)
         assertEquals(upDown, tent.passProjectileMask)
         assertEquals(upDown, tent.passFlameMask)
 
         val bombProof = TileInfoCatalog.ofName("Tile16_Passble/BombProof01")!!
         assertEquals(TileKind.PASSABLE_HIDE, bombProof.kind)
-        assertFalse(bombProof.destroyOnFlame)
+        assertFalse(bombProof.passDestroyable)
         assertEquals(1, Integer.bitCount(bombProof.passMoveMask))
         assertEquals(bombProof.passMoveMask, bombProof.passFlameMask)
 
@@ -440,8 +440,8 @@ class SimBoardTest {
             g[3 * 7 + 3] = InitialCellTile(
                 kind = TileKind.PASSABLE_HIDE,
                 blockTileId = 1111,
-                destroyOnFlame = false,
-                hidesOccupants = true,
+                passDestroyable = false,
+                passHidesOccupants = true,
                 passMoveMask = upDown,
                 passProjectileMask = upDown,
                 passFlameMask = upDown,
@@ -542,16 +542,16 @@ class SimBoardTest {
         val board = buildBoard { g ->
             g[3 * 7 + 3] = InitialCellTile(
                 kind = TileKind.PASSABLE_HIDE,
-                destroyOnFlame = false,
-                hidesOccupants = true,
+                passDestroyable = false,
+                passHidesOccupants = true,
                 passMoveMask = downOnly,
                 passProjectileMask = downOnly,
                 passFlameMask = downOnly,
             )
             g[3 * 7 + 5] = InitialCellTile(
                 kind = TileKind.BARBED_WIRE,
-                destroyOnFlame = false,
-                hidesOccupants = false,
+                passDestroyable = false,
+                passHidesOccupants = false,
                 passMoveMask = TileDirMask.NONE,
                 passProjectileMask = TileDirMask.NONE,
                 passFlameMask = TileDirMask.NONE,

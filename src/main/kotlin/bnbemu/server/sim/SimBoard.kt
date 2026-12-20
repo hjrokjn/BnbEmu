@@ -31,9 +31,9 @@ class SimBoard(
     /** ground 层固定钉子/地刺格（与 block 层正交；箱子被炸开/推走后钉子依然保留）。 */
     private val pinTileAtCell = BooleanArray(cellCount)
     /** [TileKind.PASSABLE_HIDE] 格被水柱穿过时是否烧毁消失（草丛/植物 true，帐篷/冰屋 false）。 */
-    private val passableDestroyOnFlame = BooleanArray(cellCount)
+    private val passDestroyable = BooleanArray(cellCount)
     /** [TileKind.PASSABLE_HIDE] 格当前是否隐藏其中的角色与水泡。 */
-    private val passableHidesOccupants = BooleanArray(cellCount)
+    private val passHidesOccupants = BooleanArray(cellCount)
     /** 4-bit 角色移动/投射物/水柱方向通行掩码（[TileDirMask]）。 */
     private val passMoveMask = ByteArray(cellCount) { TileDirMask.ALL.toByte() }
     private val passProjectileMask = ByteArray(cellCount) { TileDirMask.ALL.toByte() }
@@ -133,8 +133,8 @@ class SimBoard(
             tileHp[idx] = src.durability.coerceIn(0, 127).toByte()
             blockTileId[idx] = src.blockTileId.toShort()
             pinTileAtCell[idx] = src.isPinTile
-            passableDestroyOnFlame[idx] = src.kind == TileKind.PASSABLE_HIDE && src.destroyOnFlame
-            passableHidesOccupants[idx] = src.kind == TileKind.PASSABLE_HIDE && src.hidesOccupants
+            passDestroyable[idx] = src.kind == TileKind.PASSABLE_HIDE && src.passDestroyable
+            passHidesOccupants[idx] = src.kind == TileKind.PASSABLE_HIDE && src.passHidesOccupants
             passMoveMask[idx] = (src.passMoveMask and TileDirMask.ALL).toByte()
             passProjectileMask[idx] = (src.passProjectileMask and TileDirMask.ALL).toByte()
             passFlameMask[idx] = (src.passFlameMask and TileDirMask.ALL).toByte()
@@ -199,7 +199,7 @@ class SimBoard(
     fun isHideTileAt(row: Int, col: Int): Boolean {
         if (!inBounds(row, col)) return false
         val idx = cellIndex(row, col)
-        return tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passableHidesOccupants[idx]
+        return tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passHidesOccupants[idx]
     }
 
     /** 4-bit 角色移动方向通行掩码（[TileDirMask]；越界返回 [TileDirMask.NONE]）。 */
@@ -447,8 +447,8 @@ class SimBoard(
         boxSlideUntilAtCell[dstIdx] = slideUntilMs
         hiddenItemSeq[dstIdx] = movedSeq
         hiddenItemType[dstIdx] = movedType
-        passableDestroyOnFlame[dstIdx] = false
-        passableHidesOccupants[dstIdx] = false
+        passDestroyable[dstIdx] = false
+        passHidesOccupants[dstIdx] = false
         passMoveMask[dstIdx] = TileDirMask.ALL.toByte()
         passProjectileMask[dstIdx] = TileDirMask.ALL.toByte()
         passFlameMask[dstIdx] = TileDirMask.ALL.toByte()
@@ -597,11 +597,11 @@ class SimBoard(
                 removeGroundItemAtIndex(idx)
             }
             // 对齐 CA.exe 0x56647A：水柱穿过可烧毁的 PASSABLE_HIDE（草丛/植物）时直接消除
-            if (tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passableDestroyOnFlame[idx]) {
+            if (tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passDestroyable[idx]) {
                 tileKindOrd[idx] = TILE_EMPTY_ORD
                 blockTileId[idx] = -1
-                passableDestroyOnFlame[idx] = false
-                passableHidesOccupants[idx] = false
+                passDestroyable[idx] = false
+                passHidesOccupants[idx] = false
                 passMoveMask[idx] = TileDirMask.ALL.toByte()
                 passProjectileMask[idx] = TileDirMask.ALL.toByte()
                 passFlameMask[idx] = TileDirMask.ALL.toByte()

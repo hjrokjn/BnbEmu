@@ -16,6 +16,7 @@
         <sqlite.jdbc.version>3.54.1.0</sqlite.jdbc.version>
         <serialization.version>1.10.0</serialization.version>
         <kotlin.code.style>official</kotlin.code.style>
+        <kotlin.compiler.incremental>true</kotlin.compiler.incremental>
         <maven.compiler.target>${java.version}</maven.compiler.target>
         <maven.compiler.source>${java.version}</maven.compiler.source>
         <testExcludedGroups>slow</testExcludedGroups>

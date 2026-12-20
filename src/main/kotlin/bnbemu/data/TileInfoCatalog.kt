@@ -97,12 +97,12 @@ data class TileInfoSpec(
      * 仅对 [TileKind.PASSABLE_HIDE] 有效，`true` 表示水柱穿过该格时会直接烧毁/隐藏草丛（如 `Herb00/01`、`Plant*`），
      * `false` 表示不可被水柱烧毁（如帐篷 `Tent*`、`ArmyTent*`、`IceHouse*`、`BombProof*`）。
      */
-    val destroyOnFlame: Boolean = false,
+    val passDestroyable: Boolean = false,
     /**
      * 对齐 CA.exe `sub_4650FE` (`*(_BYTE *)(TileInfo + 19) == 0`)：
      * 仅对 [TileKind.PASSABLE_HIDE] 有效，`true` 表示角色与水泡位于该格时会被遮挡隐藏。
      */
-    val hidesOccupants: Boolean = false,
+    val passHidesOccupants: Boolean = false,
     /** 4-bit 角色移动方向通行掩码（[TileDirMask]；`Data[1]`，仅 `rawType == 3` 按位解析）。 */
     val passMoveMask: Int = TileDirMask.ALL,
     /** 4-bit 投射物/踢泡/飞镖方向通行掩码（[TileDirMask]；`Data[2]`，仅 `rawType == 3` 按位解析）。 */
@@ -185,8 +185,8 @@ object TileInfoCatalog {
                         name = name,
                         rawType = 3,
                         kind = if (isPassableHide) TileKind.PASSABLE_HIDE else TileKind.BARBED_WIRE,
-                        destroyOnFlame = isPassableHide && f5 == 0,
-                        hidesOccupants = isPassableHide && ((f4 ushr 24) and 0xFF) == 0,
+                        passDestroyable = isPassableHide && f5 == 0,
+                        passHidesOccupants = isPassableHide && ((f4 ushr 24) and 0xFF) == 0,
                         passMoveMask = moveMask,
                         passProjectileMask = projMask,
                         passFlameMask = flameMask,
