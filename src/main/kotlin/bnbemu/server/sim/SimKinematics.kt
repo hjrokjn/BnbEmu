@@ -1,5 +1,6 @@
 package bnbemu.server.sim
 
+import bnbemu.data.TileDirMask
 import bnbemu.server.bot.BotMoveDirection
 
 /**
@@ -56,6 +57,7 @@ object SimKinematics {
         hasActiveBomb: (row: Int, col: Int) -> Boolean,
         canAlignMovableBox: (boxRow: Int, boxCol: Int, dir: BotMoveDirection) -> Boolean = { _, _, _ -> false },
         tickDivisorMs: Long = SimConfig.CLIENT_TICK_MS,
+        tileMoveMask: (row: Int, col: Int) -> Int = { _, _ -> TileDirMask.ALL },
     ) {
         cursor.actualDir = dir
         cursor.moved = false
@@ -88,7 +90,10 @@ object SimKinematics {
             val candY = (curY + dir.dy * chunk).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
 
             if ((candX != curX || candY != curY) &&
-                canOccupy(curX, curY, candX, candY, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                canOccupy(
+                    curX, curY, candX, candY, width, height, canPassBox,
+                    isWalkable, isDestructible, hasActiveBomb, tileMoveMask,
+                )
             ) {
                 cursor.posX = candX
                 cursor.posY = candY
@@ -107,6 +112,7 @@ object SimKinematics {
                     isWalkable = isWalkable,
                     isDestructible = isDestructible,
                     hasActiveBomb = hasActiveBomb,
+                    tileMoveMask = tileMoveMask,
                 )
                 if (nudgedDir != null) {
                     cursor.actualDir = nudgedDir
@@ -133,6 +139,7 @@ object SimKinematics {
         isWalkable: (row: Int, col: Int) -> Boolean,
         isDestructible: (row: Int, col: Int) -> Boolean,
         hasActiveBomb: (row: Int, col: Int) -> Boolean,
+        tileMoveMask: (row: Int, col: Int) -> Int = { _, _ -> TileDirMask.ALL },
     ): Boolean {
         val cell = SimConfig.CELL_PX
         val maxRight = width * cell - 1
@@ -164,6 +171,16 @@ object SimKinematics {
                 }
                 if (!alreadyInCell && hasActiveBomb(r, c)) {
                     return false
+                }
+                // 对齐 CA.exe sub_4784B1：方向受限可穿行方块（帐篷/防空洞/加油站等）禁止跨越封闭侧壁
+                val mask = tileMoveMask(r, c)
+                if (mask != TileDirMask.ALL && mask != TileDirMask.NONE) {
+                    val cellLeft = c * cell
+                    val cellTop = r * cell
+                    if ((mask and TileDirMask.BIT_LEFT) == 0 && nextX < cellLeft) return false
+                    if ((mask and TileDirMask.BIT_RIGHT) == 0 && nextRight > cellLeft + cell - 1) return false
+                    if ((mask and TileDirMask.BIT_UP) == 0 && nextTop < cellTop) return false
+                    if ((mask and TileDirMask.BIT_DOWN) == 0 && nextY > cellTop + cell - 1) return false
                 }
             }
         }
@@ -205,6 +222,7 @@ object SimKinematics {
         isWalkable: (row: Int, col: Int) -> Boolean,
         isDestructible: (row: Int, col: Int) -> Boolean,
         hasActiveBomb: (row: Int, col: Int) -> Boolean,
+        tileMoveMask: (row: Int, col: Int) -> Int = { _, _ -> TileDirMask.ALL },
     ): BotMoveDirection? {
         val curX = cursor.posX
         val curY = cursor.posY
@@ -215,7 +233,10 @@ object SimKinematics {
             val nx = (curX + dir.dx * d).coerceIn(SimConfig.MIN_POS_X, maxPosX)
             val ny = (curY + dir.dy * d).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
             if ((nx != curX || ny != curY) &&
-                canOccupy(curX, curY, nx, ny, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                canOccupy(
+                    curX, curY, nx, ny, width, height, canPassBox,
+                    isWalkable, isDestructible, hasActiveBomb, tileMoveMask,
+                )
             ) {
                 cursor.posX = nx
                 cursor.posY = ny
@@ -241,24 +262,40 @@ object SimKinematics {
                 if (rem != 0) {
                     val r0 = topY / cell
                     val r1 = curY / cell
-                    val targetCol = (curX / cell) + dir.dx
+                    val curCol = curX / cell
+                    val targetCol = curCol + dir.dx
                     if (targetCol in 0 until width) {
+                        val dirIdx = dir.dirIndex
                         val r0Open = r0 in 0 until height &&
                             (isWalkable(r0, targetCol) || (canPassBox && isDestructible(r0, targetCol))) &&
-                            !hasActiveBomb(r0, targetCol)
+                            !hasActiveBomb(r0, targetCol) &&
+                            TileDirMask.allowsExit(tileMoveMask(r0, curCol), dirIdx) &&
+                            TileDirMask.allowsEnter(tileMoveMask(r0, targetCol), dirIdx)
                         val r1Open = r1 in 0 until height &&
                             (isWalkable(r1, targetCol) || (canPassBox && isDestructible(r1, targetCol))) &&
-                            !hasActiveBomb(r1, targetCol)
+                            !hasActiveBomb(r1, targetCol) &&
+                            TileDirMask.allowsExit(tileMoveMask(r1, curCol), dirIdx) &&
+                            TileDirMask.allowsEnter(tileMoveMask(r1, targetCol), dirIdx)
                         val targetY = when {
                             r0Open && !r1Open -> if (topY + 30 < r1 * cell + 14) r0 * cell + (cell - 1) else -1
                             r1Open && !r0Open -> if (topY + 30 >= r0 * cell + 26) r1 * cell + (cell - 1) else -1
+                            // 对齐 CA.exe CGOBomber_TryCornerSlideHorizontal (0x467599)：
+                            // 两行入口均通畅但被方向砖水平侧壁卡住跨格时，同样按原版阈值向对应行滑齐
+                            r0Open && r1Open -> when {
+                                topY + 30 < r1 * cell + 14 -> r0 * cell + (cell - 1)
+                                topY + 30 >= r0 * cell + 26 -> r1 * cell + (cell - 1)
+                                else -> -1
+                            }
                             else -> -1
                         }
                         if (targetY >= 0) {
                             val delta = (targetY - curY).coerceIn(-stepPx, stepPx)
                             val ny = (curY + delta).coerceIn(SimConfig.MIN_POS_Y, maxPosY)
                             if (ny != curY &&
-                                canOccupy(curX, curY, curX, ny, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                                canOccupy(
+                                    curX, curY, curX, ny, width, height, canPassBox,
+                                    isWalkable, isDestructible, hasActiveBomb, tileMoveMask,
+                                )
                             ) {
                                 cursor.posY = ny
                                 return if (ny < curY) BotMoveDirection.UP else BotMoveDirection.DOWN
@@ -274,24 +311,40 @@ object SimKinematics {
                 if (rem != 0) {
                     val c0 = curX / cell
                     val c1 = (curX + cell - 1) / cell
-                    val targetRow = (topY / cell) + dir.dy
+                    val curRow = topY / cell
+                    val targetRow = curRow + dir.dy
                     if (targetRow in 0 until height) {
+                        val dirIdx = dir.dirIndex
                         val c0Open = c0 in 0 until width &&
                             (isWalkable(targetRow, c0) || (canPassBox && isDestructible(targetRow, c0))) &&
-                            !hasActiveBomb(targetRow, c0)
+                            !hasActiveBomb(targetRow, c0) &&
+                            TileDirMask.allowsExit(tileMoveMask(curRow, c0), dirIdx) &&
+                            TileDirMask.allowsEnter(tileMoveMask(targetRow, c0), dirIdx)
                         val c1Open = c1 in 0 until width &&
                             (isWalkable(targetRow, c1) || (canPassBox && isDestructible(targetRow, c1))) &&
-                            !hasActiveBomb(targetRow, c1)
+                            !hasActiveBomb(targetRow, c1) &&
+                            TileDirMask.allowsExit(tileMoveMask(curRow, c1), dirIdx) &&
+                            TileDirMask.allowsEnter(tileMoveMask(targetRow, c1), dirIdx)
                         val targetX = when {
                             c0Open && !c1Open -> if (curX + 20 < c1 * cell + 14) c0 * cell else -1
                             c1Open && !c0Open -> if (curX + 20 >= c0 * cell + 26) c1 * cell else -1
+                            // 对齐 CA.exe CGOBomber_TryCornerSlideVertical (0x467741)：
+                            // 两列入口均通畅但被方向砖（如帐篷）垂直侧壁卡住跨列时，按原版阈值向对应列滑齐
+                            c0Open && c1Open -> when {
+                                curX + 20 < c1 * cell + 14 -> c0 * cell
+                                curX + 20 >= c0 * cell + 26 -> c1 * cell
+                                else -> -1
+                            }
                             else -> -1
                         }
                         if (targetX >= 0) {
                             val delta = (targetX - curX).coerceIn(-stepPx, stepPx)
                             val nx = (curX + delta).coerceIn(SimConfig.MIN_POS_X, maxPosX)
                             if (nx != curX &&
-                                canOccupy(curX, curY, nx, curY, width, height, canPassBox, isWalkable, isDestructible, hasActiveBomb)
+                                canOccupy(
+                                    curX, curY, nx, curY, width, height, canPassBox,
+                                    isWalkable, isDestructible, hasActiveBomb, tileMoveMask,
+                                )
                             ) {
                                 cursor.posX = nx
                                 return if (nx < curX) BotMoveDirection.LEFT else BotMoveDirection.RIGHT

@@ -5,6 +5,7 @@ import bnbemu.data.BattleItemCategory
 import bnbemu.data.InitialCellTile
 import bnbemu.data.MapTemplate
 import bnbemu.data.ObjectTableCatalog
+import bnbemu.data.TileDirMask
 import bnbemu.data.TileKind
 import bnbemu.server.PrecomputedMapItems
 import kotlin.collections.iterator
@@ -33,6 +34,10 @@ class SimBoard(
     private val passableDestroyOnFlame = BooleanArray(cellCount)
     /** [TileKind.PASSABLE_HIDE] 格当前是否隐藏其中的角色与水泡。 */
     private val passableHidesOccupants = BooleanArray(cellCount)
+    /** 4-bit 角色移动/投射物/水柱方向通行掩码（[TileDirMask]）。 */
+    private val passMoveMask = ByteArray(cellCount) { TileDirMask.ALL.toByte() }
+    private val passProjectileMask = ByteArray(cellCount) { TileDirMask.ALL.toByte() }
+    private val passFlameMask = ByteArray(cellCount) { TileDirMask.ALL.toByte() }
     /**
      * 可移动箱子在客户端 `CGameMap` 数组 (`map + 0x19A23C + 4*seq`) 中的 0-based 序号（非可推箱为 `-1`）。
      * 开局按行主序 (`row * width + col`) 为所有 [TileKind.MOVABLE_BOX] 顺序编号，与 CA.exe `LoadMap` 完全一致；
@@ -130,6 +135,9 @@ class SimBoard(
             pinTileAtCell[idx] = src.isPinTile
             passableDestroyOnFlame[idx] = src.kind == TileKind.PASSABLE_HIDE && src.destroyOnFlame
             passableHidesOccupants[idx] = src.kind == TileKind.PASSABLE_HIDE && src.hidesOccupants
+            passMoveMask[idx] = (src.passMoveMask and TileDirMask.ALL).toByte()
+            passProjectileMask[idx] = (src.passProjectileMask and TileDirMask.ALL).toByte()
+            passFlameMask[idx] = (src.passFlameMask and TileDirMask.ALL).toByte()
             movableBoxSeqAtCell[idx] = if (src.kind == TileKind.MOVABLE_BOX) nextMovableBoxSeq++ else -1
             boxSlideUntilAtCell[idx] = 0L
             hiddenItemSeq[idx] = (hidden?.itemSeq ?: -1).toShort()
@@ -192,6 +200,49 @@ class SimBoard(
         if (!inBounds(row, col)) return false
         val idx = cellIndex(row, col)
         return tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passableHidesOccupants[idx]
+    }
+
+    /** 4-bit 角色移动方向通行掩码（[TileDirMask]；越界返回 [TileDirMask.NONE]）。 */
+    fun moveMaskAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return TileDirMask.NONE
+        return passMoveMask[cellIndex(row, col)].toInt() and TileDirMask.ALL
+    }
+
+    /** 4-bit 投射物/踢泡/飞镖方向通行掩码（[TileDirMask]；越界返回 [TileDirMask.NONE]）。 */
+    fun projectileMaskAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return TileDirMask.NONE
+        return passProjectileMask[cellIndex(row, col)].toInt() and TileDirMask.ALL
+    }
+
+    /** 4-bit 水柱传播方向通行掩码（[TileDirMask]；越界返回 [TileDirMask.NONE]）。 */
+    fun flameMaskAt(row: Int, col: Int): Int {
+        if (!inBounds(row, col)) return TileDirMask.NONE
+        return passFlameMask[cellIndex(row, col)].toInt() and TileDirMask.ALL
+    }
+
+    /**
+     * 判定水柱沿 [dirIndex]（`0=Left, 1=Up, 2=Right, 3=Down`）能否从 `(fromRow, fromCol)` 传播到相邻格 `(toRow, toCol)`。
+     * 同时校验起点的离开掩码（`sub_478433`）、目标格 `blocksFlame` 与目标格的进入掩码（`sub_478472`）。
+     */
+    fun canFlameStep(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int, dirIndex: Int): Boolean {
+        if (!inBounds(fromRow, fromCol) || !inBounds(toRow, toCol)) return false
+        val fromMask = passFlameMask[cellIndex(fromRow, fromCol)].toInt() and TileDirMask.ALL
+        if (!TileDirMask.allowsExit(fromMask, dirIndex)) return false
+        val toIdx = cellIndex(toRow, toCol)
+        if (TILE_KINDS[tileKindOrd[toIdx].toInt()].blocksFlame) return false
+        val toMask = passFlameMask[toIdx].toInt() and TileDirMask.ALL
+        return TileDirMask.allowsEnter(toMask, dirIndex)
+    }
+
+    /**
+     * 判定投射物（飞镖/踢泡）沿 [dirIndex]（`0=Left, 1=Up, 2=Right, 3=Down`）能否穿过 `(fromRow, fromCol) -> (toRow, toCol)` 边界。
+     */
+    fun canProjectileStep(fromRow: Int, fromCol: Int, toRow: Int, toCol: Int, dirIndex: Int): Boolean {
+        if (!inBounds(fromRow, fromCol) || !inBounds(toRow, toCol)) return false
+        val fromMask = passProjectileMask[cellIndex(fromRow, fromCol)].toInt() and TileDirMask.ALL
+        if (!TileDirMask.allowsExit(fromMask, dirIndex)) return false
+        val toMask = passProjectileMask[cellIndex(toRow, toCol)].toInt() and TileDirMask.ALL
+        return TileDirMask.allowsEnter(toMask, dirIndex)
     }
 
     /** 是否为可破坏箱子或正在碎裂的箱子残骸（供穿箱载具 `canPassBox` 与 `alreadyInCell` 脱离判定）。 */
@@ -396,6 +447,11 @@ class SimBoard(
         boxSlideUntilAtCell[dstIdx] = slideUntilMs
         hiddenItemSeq[dstIdx] = movedSeq
         hiddenItemType[dstIdx] = movedType
+        passableDestroyOnFlame[dstIdx] = false
+        passableHidesOccupants[dstIdx] = false
+        passMoveMask[dstIdx] = TileDirMask.ALL.toByte()
+        passProjectileMask[dstIdx] = TileDirMask.ALL.toByte()
+        passFlameMask[dstIdx] = TileDirMask.ALL.toByte()
     }
 
     fun onDrill(row: Int, col: Int, nowMs: Long, sink: BattleEventSink? = null, ownerSlotId: Int = -1) {
@@ -431,13 +487,16 @@ class SimBoard(
         for (d in 0 until 4) {
             val dr = DIR_DR[d]
             val dc = DIR_DC[d]
+            val maskDir = DIR_TO_MASK_INDEX[d]
+            var prevR = centerRow
+            var prevC = centerCol
             for (step in 1..effPower) {
                 val r = centerRow + dr * step
                 val c = centerCol + dc * step
-                if (!inBounds(r, c)) break
-                val idx = cellIndex(r, c)
-                if (TILE_KINDS[tileKindOrd[idx].toInt()].blocksFlame) break
-                outBuf[outOffset + count++] = idx
+                if (!canFlameStep(prevR, prevC, r, c, maskDir)) break
+                outBuf[outOffset + count++] = cellIndex(r, c)
+                prevR = r
+                prevC = c
             }
         }
         return count
@@ -485,7 +544,11 @@ class SimBoard(
         for (d in 0 until 4) {
             val dr = DIR_DR[d]
             val dc = DIR_DC[d]
+            val maskDir = DIR_TO_MASK_INDEX[d]
+            var prevIdx = centerIdx
             for (step in 1..effPower) {
+                val prevMask = passFlameMask[prevIdx].toInt() and TileDirMask.ALL
+                if (!TileDirMask.allowsExit(prevMask, maskDir)) break
                 val r = centerRow + dr * step
                 val c = centerCol + dc * step
                 if (!inBounds(r, c)) break
@@ -498,11 +561,14 @@ class SimBoard(
                     waveBlockedCells[waveBlockedCount++] = idx
                     break
                 }
+                val dstMask = passFlameMask[idx].toInt() and TileDirMask.ALL
+                if (!TileDirMask.allowsEnter(dstMask, maskDir)) break
                 if (mark == WAVE_NONE) {
                     waveMark[idx] = WAVE_OPEN
                     waveOpenOwners[waveOpenCount] = ownerSlotId
                     waveOpenCells[waveOpenCount++] = idx
                 }
+                prevIdx = idx
             }
         }
     }
@@ -536,6 +602,9 @@ class SimBoard(
                 blockTileId[idx] = -1
                 passableDestroyOnFlame[idx] = false
                 passableHidesOccupants[idx] = false
+                passMoveMask[idx] = TileDirMask.ALL.toByte()
+                passProjectileMask[idx] = TileDirMask.ALL.toByte()
+                passFlameMask[idx] = TileDirMask.ALL.toByte()
             }
             waveMark[idx] = WAVE_NONE
         }
@@ -998,6 +1067,8 @@ class SimBoard(
         private val TILE_BREAKING_BOX_ORD = TileKind.BREAKING_BOX.ordinal.toByte()
         private val DIR_DR = intArrayOf(-1, 1, 0, 0)
         private val DIR_DC = intArrayOf(0, 0, -1, 1)
+        /** [DIR_DR]/[DIR_DC] 下标（0=Up, 1=Down, 2=Left, 3=Right）到 [TileDirMask] 方向位（0=Left, 1=Up, 2=Right, 3=Down）的映射。 */
+        private val DIR_TO_MASK_INDEX = intArrayOf(1, 3, 0, 2)
 
         fun fromMapTemplate(
             template: MapTemplate?,

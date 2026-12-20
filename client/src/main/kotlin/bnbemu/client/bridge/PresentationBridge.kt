@@ -571,11 +571,12 @@ class PresentationBridge(
         for (dir in 0 until 4) {
             val dr = FLAME_DIR_DR[dir]
             val dc = FLAME_DIR_DC[dir]
+            var prevR = row
+            var prevC = col
             for (step in 0 until effPower) {
                 val r = row + dr * (step + 1)
                 val c = col + dc * (step + 1)
-                if (!board.inBounds(r, c)) break
-                if (board.tileKindAt(r, c).blocksFlame) break
+                if (!board.canFlameStep(prevR, prevC, r, c, dir)) break
                 val rem = (effPower - step).coerceIn(1, 15)
                 val actionId = 15 * dir + rem + 14
                 _flames += FlameCellAnim(
@@ -585,6 +586,8 @@ class PresentationBridge(
                     startFrame = -step,
                     frameCount = FLAME_ARM_FRAME_COUNT,
                 )
+                prevR = r
+                prevC = c
             }
         }
     }

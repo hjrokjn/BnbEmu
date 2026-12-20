@@ -41,6 +41,42 @@ enum class TileKind(
 }
 
 /**
+ * 4-bit 方向通行掩码（对齐 CA.exe `TileInfoList.bin` `Data[1..3]` 与 `BotMoveDirection.dirIndex`）：
+ * - bit 0 ([BIT_LEFT])  = Left  (`dirIndex = 0`)
+ * - bit 1 ([BIT_UP])    = Up    (`dirIndex = 1`)
+ * - bit 2 ([BIT_RIGHT]) = Right (`dirIndex = 2`)
+ * - bit 3 ([BIT_DOWN])  = Down  (`dirIndex = 3`)
+ */
+object TileDirMask {
+    const val NONE: Int = 0
+    const val BIT_LEFT: Int = 1 shl 0
+    const val BIT_UP: Int = 1 shl 1
+    const val BIT_RIGHT: Int = 1 shl 2
+    const val BIT_DOWN: Int = 1 shl 3
+    const val ALL: Int = BIT_LEFT or BIT_UP or BIT_RIGHT or BIT_DOWN
+
+    fun bitForDirIndex(dirIndex: Int): Int = 1 shl (dirIndex and 3)
+
+    fun oppositeDirIndex(dirIndex: Int): Int = (dirIndex + 2) and 3
+
+    /** 沿 [dirIndex] 方向离开拥有 [mask] 的格子。 */
+    fun allowsExit(mask: Int, dirIndex: Int): Boolean = (mask and bitForDirIndex(dirIndex)) != 0
+
+    /** 沿 [dirIndex] 方向从外部进入拥有 [mask] 的格子（需目标格对应开口面开放）。 */
+    fun allowsEnter(mask: Int, dirIndex: Int): Boolean = (mask and bitForDirIndex(oppositeDirIndex(dirIndex))) != 0
+
+    /** 从 CA.exe `Data[k]` 的 4 字节 `(Left, Up, Right, Down)` 解析 4-bit 掩码。 */
+    fun fromPackedIntLE(raw: Int): Int {
+        var mask = 0
+        if ((raw and 0xFF) != 0) mask = mask or BIT_LEFT
+        if (((raw ushr 8) and 0xFF) != 0) mask = mask or BIT_UP
+        if (((raw ushr 16) and 0xFF) != 0) mask = mask or BIT_RIGHT
+        if (((raw ushr 24) and 0xFF) != 0) mask = mask or BIT_DOWN
+        return mask
+    }
+}
+
+/**
  * `TileInfo/TileInfoList.bin` 单条方块属性记录（52B = 13 × LE int32）。
  */
 data class TileInfoSpec(
@@ -67,6 +103,12 @@ data class TileInfoSpec(
      * 仅对 [TileKind.PASSABLE_HIDE] 有效，`true` 表示角色与水泡位于该格时会被遮挡隐藏。
      */
     val hidesOccupants: Boolean = false,
+    /** 4-bit 角色移动方向通行掩码（[TileDirMask]；`Data[1]`，仅 `rawType == 3` 按位解析）。 */
+    val passMoveMask: Int = TileDirMask.ALL,
+    /** 4-bit 投射物/踢泡/飞镖方向通行掩码（[TileDirMask]；`Data[2]`，仅 `rawType == 3` 按位解析）。 */
+    val passProjectileMask: Int = TileDirMask.ALL,
+    /** 4-bit 水柱传播方向通行掩码（[TileDirMask]；`Data[3]`，仅 `rawType == 3 && Data[5] != 0` 时生效，可烧毁草丛为 [TileDirMask.ALL]）。 */
+    val passFlameMask: Int = TileDirMask.ALL,
 )
 
 /**
@@ -101,6 +143,7 @@ object TileInfoCatalog {
             val f0 = hexIntLE(hex, 0)
             val f1 = hexIntLE(hex, 8)
             val f2 = hexIntLE(hex, 16)
+            val f3 = hexIntLE(hex, 24)
             val f4 = hexIntLE(hex, 32)
             val f5 = hexIntLE(hex, 40)
             val f10 = hexIntLE(hex, 80)
@@ -130,9 +173,13 @@ object TileInfoCatalog {
                     )
                 }
                 3 -> {
-                    val isPassableHide = f1 != 0
-                    // Data[1] 的低 4 字节是「从四个方向能否踏入」的位（客户端 sub_478376 读取）：
-                    // 全 0 = 四面都进不去（铁丝网 / 实心建筑变体），否则可穿行（草丛/帐篷/冰屋等）。
+                    val moveMask = TileDirMask.fromPackedIntLE(f1)
+                    val projMask = TileDirMask.fromPackedIntLE(f2)
+                    // 对齐 CA.exe 304167/304275：Data[5] == 0 时水柱直接烧毁且不阻挡火焰；Data[5] != 0 时按 Data[3] 方向截断火焰
+                    val flameMask = if (f5 == 0) TileDirMask.ALL else TileDirMask.fromPackedIntLE(f3)
+                    val isPassableHide = moveMask != TileDirMask.NONE
+                    // Data[1] 的低 4 字节是「从四个方向能否踏入/离开」的位（客户端 sub_478337/sub_478376 读取）：
+                    // 全 0 = 四面都进不去（铁丝网 / 实心建筑变体），否则可穿行（草丛/帐篷/冰屋/防空洞等）。
                     // Data[5] (+20) == 0 表示水柱穿过时烧毁消失；raw[19] (Data[4] 高字节) == 0 表示隐藏角色与水泡。
                     TileInfoSpec(
                         name = name,
@@ -140,6 +187,9 @@ object TileInfoCatalog {
                         kind = if (isPassableHide) TileKind.PASSABLE_HIDE else TileKind.BARBED_WIRE,
                         destroyOnFlame = isPassableHide && f5 == 0,
                         hidesOccupants = isPassableHide && ((f4 ushr 24) and 0xFF) == 0,
+                        passMoveMask = moveMask,
+                        passProjectileMask = projMask,
+                        passFlameMask = flameMask,
                     )
                 }
                 else -> TileInfoSpec(

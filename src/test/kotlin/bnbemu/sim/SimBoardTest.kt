@@ -2,12 +2,17 @@ package bnbemu.sim
 
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.InitialCellTile
+import bnbemu.data.TileDirMask
+import bnbemu.data.TileInfoCatalog
 import bnbemu.data.TileKind
+import bnbemu.server.bot.BotMoveDirection
 import bnbemu.server.sim.ActorBattleStats
 import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBoard
 import bnbemu.server.sim.SimBomb
 import bnbemu.server.sim.SimConfig
+import bnbemu.server.sim.SimKinematicCursor
+import bnbemu.server.sim.SimKinematics
 import bnbemu.server.sim.SimSlotSpec
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -397,5 +402,180 @@ class SimBoardTest {
         assertEquals(1, board.advanceBreakingBoxes(1_480L))
         assertEquals(TileKind.EMPTY, board.tileKindAt(3, 5))
         assertEquals(0, board.activeBreakingBoxCount)
+    }
+
+    @Test
+    fun `TileInfoCatalog parses directional masks for ArmyTent BombProof IceHouse and Line`() {
+        val upDown = TileDirMask.BIT_UP or TileDirMask.BIT_DOWN
+
+        val tent = TileInfoCatalog.ofName("Tile16_Passble/ArmyTent01")!!
+        assertEquals(TileKind.PASSABLE_HIDE, tent.kind)
+        assertFalse(tent.destroyOnFlame)
+        assertTrue(tent.hidesOccupants)
+        assertEquals(upDown, tent.passMoveMask)
+        assertEquals(upDown, tent.passProjectileMask)
+        assertEquals(upDown, tent.passFlameMask)
+
+        val bombProof = TileInfoCatalog.ofName("Tile16_Passble/BombProof01")!!
+        assertEquals(TileKind.PASSABLE_HIDE, bombProof.kind)
+        assertFalse(bombProof.destroyOnFlame)
+        assertEquals(1, Integer.bitCount(bombProof.passMoveMask))
+        assertEquals(bombProof.passMoveMask, bombProof.passFlameMask)
+
+        val iceCorner = TileInfoCatalog.ofName("Tile02_Passble/IceHouse00")!!
+        assertEquals(TileKind.BARBED_WIRE, iceCorner.kind)
+        assertEquals(TileDirMask.NONE, iceCorner.passMoveMask)
+        assertEquals(TileDirMask.NONE, iceCorner.passFlameMask)
+
+        val wire = TileInfoCatalog.ofName("Tile16_Passble/Line01")!!
+        assertEquals(TileKind.BARBED_WIRE, wire.kind)
+        assertEquals(TileDirMask.NONE, wire.passMoveMask)
+        assertEquals(TileDirMask.ALL, wire.passFlameMask)
+    }
+
+    @Test
+    fun `ArmyTent restricts movement to up-down and truncates left-right flames`() {
+        val upDown = TileDirMask.BIT_UP or TileDirMask.BIT_DOWN
+        val board = buildBoard { g ->
+            g[3 * 7 + 3] = InitialCellTile(
+                kind = TileKind.PASSABLE_HIDE,
+                blockTileId = 1111,
+                destroyOnFlame = false,
+                hidesOccupants = true,
+                passMoveMask = upDown,
+                passProjectileMask = upDown,
+                passFlameMask = upDown,
+            )
+            // 帐篷左侧放一个普通箱，验证帐篷内引爆不会伤到左右两侧的箱子
+            g[3 * 7 + 2] = InitialCellTile(TileKind.BOX, durability = 1)
+        }
+
+        // 1) 帐篷内 (3,3) 引爆：只向上下传播，左右截断，左侧箱子完好
+        val insideCells = board.computeFlameCells(centerRow = 3, centerCol = 3, power = 2).toSet()
+        assertTrue(board.cellIndex(3, 3) in insideCells)
+        assertTrue(board.cellIndex(2, 3) in insideCells)
+        assertTrue(board.cellIndex(1, 3) in insideCells)
+        assertTrue(board.cellIndex(4, 3) in insideCells)
+        assertTrue(board.cellIndex(5, 3) in insideCells)
+        assertFalse(board.cellIndex(3, 2) in insideCells)
+        assertFalse(board.cellIndex(3, 4) in insideCells)
+        assertFalse(board.cellIndex(3, 5) in insideCells)
+
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 2, nowMs = 1_000L)
+        assertEquals(TileKind.BOX, board.tileKindAt(3, 2), "帐篷内爆炸不应炸毁左右侧箱子")
+        assertEquals(TileKind.PASSABLE_HIDE, board.tileKindAt(3, 3), "帐篷本身不可炸毁")
+
+        // 2) 帐篷右侧 (3,5) 引爆：向左水柱停在 (3,4)，不能进入帐篷 (3,3)
+        val rightCells = board.computeFlameCells(centerRow = 3, centerCol = 5, power = 3).toSet()
+        assertTrue(board.cellIndex(3, 4) in rightCells)
+        assertFalse(board.cellIndex(3, 3) in rightCells)
+        assertFalse(board.cellIndex(3, 2) in rightCells)
+
+        // 3) 帐篷上方 (1,3) 引爆：向下水柱穿过帐篷 (3,3) 继续传到 (4,3)
+        val topCells = board.computeFlameCells(centerRow = 1, centerCol = 3, power = 3).toSet()
+        assertTrue(board.cellIndex(2, 3) in topCells)
+        assertTrue(board.cellIndex(3, 3) in topCells)
+        assertTrue(board.cellIndex(4, 3) in topCells)
+
+        // 4) 运动学验证：可上下进出，不可左右进出
+        val cursor = SimKinematicCursor()
+        fun stepDir(dir: BotMoveDirection) {
+            SimKinematics.step(
+                cursor = cursor,
+                dir = dir,
+                effectiveSpeedLevel = 5,
+                dtMs = 30L,
+                width = board.width,
+                height = board.height,
+                canPassBox = false,
+                isWalkable = { r, c -> board.isWalkable(r, c) },
+                isDestructible = { r, c -> board.isBoxOrBreaking(r, c) },
+                hasActiveBomb = { _, _ -> false },
+                tileMoveMask = { r, c -> board.moveMaskAt(r, c) },
+            )
+        }
+
+        // 从右侧 (3,4) 向左进帐篷 (3,3)：被挡住
+        cursor.set(posX = 4 * 40, posY = 3 * 40 + 39)
+        stepDir(BotMoveDirection.LEFT)
+        assertFalse(cursor.moved, "不能从右侧水平进入上下开口的帐篷")
+        assertEquals(4 * 40, cursor.posX)
+
+        // 从上方 (2,3) 向下进帐篷 (3,3)：顺利进入
+        cursor.set(posX = 3 * 40, posY = 2 * 40 + 39)
+        stepDir(BotMoveDirection.DOWN)
+        assertTrue(cursor.moved, "应允许从上方进入帐篷")
+        assertTrue(cursor.posY > 2 * 40 + 39)
+
+        // 在帐篷内 (3,3) 向左/向右走：被侧壁挡住
+        cursor.set(posX = 3 * 40, posY = 3 * 40 + 39)
+        stepDir(BotMoveDirection.LEFT)
+        assertFalse(cursor.moved, "在帐篷内不能向左穿出")
+        stepDir(BotMoveDirection.RIGHT)
+        assertFalse(cursor.moved, "在帐篷内不能向右穿出")
+
+        // 在帐篷内 (3,3) 向上/向下走：顺利离开
+        stepDir(BotMoveDirection.UP)
+        assertTrue(cursor.moved, "在帐篷内应能向上离开")
+        cursor.set(posX = 3 * 40, posY = 3 * 40 + 39)
+        stepDir(BotMoveDirection.DOWN)
+        assertTrue(cursor.moved, "在帐篷内应能向下离开")
+
+        // 5) 垂直方向跨列进帐篷时的拐角滑行（对齐 CA.exe CGOBomber_TryCornerSlideVertical 0x467741）：
+        //    上方跨 (3,3) 帐篷与 (3,4) 空地向下走：偏左 (remX=10 < 34) 应向左滑齐进帐篷，偏右 (remX=35 >= 34) 应向右滑齐进空地
+        cursor.set(posX = 3 * 40 + 10, posY = 2 * 40 + 39)
+        stepDir(BotMoveDirection.DOWN)
+        assertTrue(cursor.moved, "从上方偏右跨列对准帐篷向下走应触发向左滑齐")
+        assertEquals(BotMoveDirection.LEFT, cursor.actualDir)
+        assertTrue(cursor.posX < 3 * 40 + 10)
+
+        cursor.set(posX = 3 * 40 + 35, posY = 2 * 40 + 39)
+        stepDir(BotMoveDirection.DOWN)
+        assertTrue(cursor.moved, "从上方微蹭帐篷右侧边缘向下走应触发向右滑齐")
+        assertEquals(BotMoveDirection.RIGHT, cursor.actualDir)
+        assertTrue(cursor.posX > 3 * 40 + 35)
+    }
+
+    @Test
+    fun `single-opening shelter and solid IceHouse corner enforce directional masks`() {
+        val downOnly = TileDirMask.BIT_DOWN
+        val board = buildBoard { g ->
+            g[3 * 7 + 3] = InitialCellTile(
+                kind = TileKind.PASSABLE_HIDE,
+                destroyOnFlame = false,
+                hidesOccupants = true,
+                passMoveMask = downOnly,
+                passProjectileMask = downOnly,
+                passFlameMask = downOnly,
+            )
+            g[3 * 7 + 5] = InitialCellTile(
+                kind = TileKind.BARBED_WIRE,
+                destroyOnFlame = false,
+                hidesOccupants = false,
+                passMoveMask = TileDirMask.NONE,
+                passProjectileMask = TileDirMask.NONE,
+                passFlameMask = TileDirMask.NONE,
+            )
+        }
+
+        // 单向下开口防空洞：内部引爆只向下传
+        val inside = board.computeFlameCells(3, 3, 2).toSet()
+        assertEquals(setOf(board.cellIndex(3, 3), board.cellIndex(4, 3), board.cellIndex(5, 3)), inside)
+
+        // 下方引爆向上冲入防空洞，但被洞顶截断不会穿透到 (2,3)
+        val fromBelow = board.computeFlameCells(5, 3, 3).toSet()
+        assertTrue(board.cellIndex(4, 3) in fromBelow)
+        assertTrue(board.cellIndex(3, 3) in fromBelow)
+        assertFalse(board.cellIndex(2, 3) in fromBelow)
+
+        // 上方引爆向下被洞顶挡在外面，无法进入 (3,3)
+        val fromAbove = board.computeFlameCells(1, 3, 3).toSet()
+        assertTrue(board.cellIndex(2, 3) in fromAbove)
+        assertFalse(board.cellIndex(3, 3) in fromAbove)
+
+        // 实心 IceHouse 角块 (3,5) 的 passFlameMask=NONE，挡住水柱
+        val intoIce = board.computeFlameCells(3, 4, 2).toSet()
+        assertFalse(board.cellIndex(3, 5) in intoIce)
+        assertFalse(board.cellIndex(3, 6) in intoIce)
     }
 }

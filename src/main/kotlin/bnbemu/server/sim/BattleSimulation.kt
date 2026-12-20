@@ -849,6 +849,7 @@ class BattleSimulation(
                     canPushMovableBox(slot.slotId, boxRow, boxCol, pushDir) ||
                         (board.isMovableBoxSliding(boxRow, boxCol, nowMs) && canPushMovableBoxTarget(boxRow, boxCol, pushDir))
                 },
+                tileMoveMask = { r, c -> board.moveMaskAt(r, c) },
             )
             slot.posX = kinematicCursor.posX
             slot.posY = kinematicCursor.posY
@@ -908,6 +909,7 @@ class BattleSimulation(
                 isDestructible = { r, c -> board.isBoxOrBreaking(r, c) },
                 hasActiveBomb = { r, c -> hasActiveBombAt(r, c) },
                 tickDivisorMs = SimConfig.TRAPPED_MOVE_TICK_MS,
+                tileMoveMask = { r, c -> board.moveMaskAt(r, c) },
             )
             slot.posX = kinematicCursor.posX
             slot.posY = kinematicCursor.posY
@@ -1372,10 +1374,13 @@ class BattleSimulation(
 
         var r = startRow
         var c = startCol
+        var prevR = r
+        var prevC = c
         while (true) {
             r += dir.dy
             c += dir.dx
             if (!board.inBounds(r, c)) break
+            if (!board.canProjectileStep(prevR, prevC, r, c, dir.dirIndex)) break
             val bIdx = bombIndexAtCell[board.cellIndex(r, c)]
             if (bIdx >= 0) {
                 val b = bombPool[bIdx]
@@ -1386,10 +1391,12 @@ class BattleSimulation(
                     break
                 }
             }
-            // 对齐 CA.exe sub_560803：墙与箱子挡住飞镖；铁丝网 (BARBED_WIRE) 与草丛允许飞镖穿透
+            // 对齐 CA.exe sub_560803：墙与箱子挡住飞镖；铁丝网 (BARBED_WIRE) 与草丛按 Data[2] 方向掩码穿透
             val kind = board.tileKindAt(r, c)
             if (kind.blocksFlame) break
             rangePx += SimConfig.CELL_PX
+            prevR = r
+            prevC = c
         }
 
         val delayMs = if (hitBombId >= 0) (1200 * rangePx / 1000).coerceAtLeast(0) else 0
@@ -1845,6 +1852,7 @@ class BattleSimulation(
             val nc = c + dir.dx
             if (!board.inBounds(nr, nc)) break
             if (!board.isWalkable(nr, nc)) break
+            if (!board.canProjectileStep(r, c, nr, nc, dir.dirIndex)) break
             if (hasActiveBombAt(nr, nc)) break
             if (board.obstacleTypeAt(nr, nc) >= 0) break
             if (hasAliveActorAtCell(nr, nc, excludeSlotId = excludeSlotId)) break

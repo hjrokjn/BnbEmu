@@ -606,4 +606,78 @@ class LocalPlayDriverTest {
         assertFalse(board.isHideTileAt(gr, gc))
         assertEquals(null, bridge.findTileShake(gr, gc))
     }
+
+    @Test
+    fun `Camp03 ArmyTent allows vertical movement only and truncates horizontal flames in sim and bridge`() {
+        val driver = LocalPlayDriver(mapName = "Camp03", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val board = sim.board
+        val upDown = bnbemu.data.TileDirMask.BIT_UP or bnbemu.data.TileDirMask.BIT_DOWN
+
+        // 在 Camp03 上找一个上下开口的 ArmyTent 格（1111/1112），且上下至少有一侧可通行
+        var tentCell: Pair<Int, Int>? = null
+        outer@ for (r in 1 until sim.height - 1) {
+            for (c in 1 until sim.width - 1) {
+                if (board.isHideTileAt(r, c) && board.moveMaskAt(r, c) == upDown) {
+                    if (board.isWalkable(r - 1, c) || board.isWalkable(r + 1, c)) {
+                        tentCell = r to c
+                        break@outer
+                    }
+                }
+            }
+        }
+        val (tr, tc) = requireNotNull(tentCell) { "Camp03 should contain an ArmyTent with up-down mask" }
+
+        val bridge = PresentationBridge()
+        val s0 = sim.slots[0]
+        s0.stats.bombPower = 3
+        s0.posX = tc * 40
+        s0.posY = tr * 40 + 39
+        s0.gridRow = tr
+        s0.gridCol = tc
+        bridge.syncImmediate(sim)
+
+        // 1. 帐篷内向左/向右移动应被侧壁挡住
+        driver.setMoveDirection(BotMoveDirection.LEFT)
+        repeat(4) { driver.stepOneTick(bridge) }
+        assertEquals(tc * 40, s0.posX, "Actor inside ArmyTent must not exit LEFT")
+
+        driver.setMoveDirection(BotMoveDirection.RIGHT)
+        repeat(4) { driver.stepOneTick(bridge) }
+        assertEquals(tc * 40, s0.posX, "Actor inside ArmyTent must not exit RIGHT")
+
+        // 2. 在帐篷内放泡，再沿可通行的垂直方向走出帐篷
+        driver.setMoveDirection(BotMoveDirection.NONE)
+        driver.queuePlaceBomb()
+        driver.stepOneTick(bridge)
+
+        val exitDir = if (board.isWalkable(tr - 1, tc)) BotMoveDirection.UP else BotMoveDirection.DOWN
+        driver.setMoveDirection(exitDir)
+        repeat(10) { driver.stepOneTick(bridge) }
+        assertNotEquals(tr * 40 + 39, s0.posY, "Actor inside ArmyTent should exit vertically")
+        driver.setMoveDirection(BotMoveDirection.NONE)
+
+        // 3. 等水泡爆炸，检查 SimBoard 与 PresentationBridge.activeFlames 均截断左右水柱
+        var exploded = false
+        for (tick in 0 until 120) {
+            driver.stepOneTick(bridge)
+            if (bridge.totalBombsExploded > 0) {
+                exploded = true
+                break
+            }
+        }
+        assertTrue(exploded, "Bomb inside ArmyTent should explode")
+        assertEquals(bnbemu.data.TileKind.PASSABLE_HIDE, board.tileKindAt(tr, tc), "ArmyTent must survive explosion")
+
+        val flameCoords = bridge.activeFlames.map { it.row to it.col }.toSet()
+        assertTrue((tr to tc) in flameCoords, "Center cell of tent should have flame")
+        assertFalse((tr to tc - 1) in flameCoords, "Left flame must be truncated by ArmyTent")
+        assertFalse((tr to tc + 1) in flameCoords, "Right flame must be truncated by ArmyTent")
+        assertFalse(board.isCellOnFlame(tr, tc - 1, sim.nowMs), "SimBoard must not ignite left cell")
+        assertFalse(board.isCellOnFlame(tr, tc + 1, sim.nowMs), "SimBoard must not ignite right cell")
+
+        val openVertRow = if (exitDir == BotMoveDirection.UP) tr - 1 else tr + 1
+        assertTrue((openVertRow to tc) in flameCoords, "Vertical flame should exit ArmyTent")
+        assertTrue(board.isCellOnFlame(openVertRow, tc, sim.nowMs), "SimBoard should ignite vertical cell")
+    }
 }
