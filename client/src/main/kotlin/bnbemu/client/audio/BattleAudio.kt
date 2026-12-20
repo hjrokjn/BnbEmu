@@ -87,23 +87,55 @@ internal class InMemoryWavFileHandle(
 }
 
 /**
+ * 单实例播放冷却闸门（对齐原版 CA.exe `sub_76B420(this, soundId, a3=1, 0)` + EOS 回调 `sub_76ADD0` 语义）：
+ * 同一音效在自身完整播放时长内再次触发时直接忽略，待当前实例播毕后才允许下一次播放。
+ */
+internal class SfxCooldownGate(
+    val cooldownNs: Long,
+    private val clockNs: () -> Long = System::nanoTime,
+) {
+    private var lastPlayedNs: Long = Long.MIN_VALUE
+
+    fun tryAcquire(): Boolean {
+        val now = clockNs()
+        if (lastPlayedNs != Long.MIN_VALUE && now - lastPlayedNs < cooldownNs) {
+            return false
+        }
+        lastPlayedNs = now
+        return true
+    }
+
+    fun reset() {
+        lastPlayedNs = Long.MIN_VALUE
+    }
+}
+
+/**
  * 基于 LibGDX OpenAL 的客户端音频管理器：
  * - 初始化时将高频短音效全量预解码到 OpenAL 内存缓冲区，保证放泡 / 爆炸 / 吃道具毫秒级响应；
  * - 原版 `Wave/<name>.bin` 均为单声道且峰值偏低（-3~-5 dB），直接以单声道交给 LibGDX OpenAL 时会被
  *   `AL_POSITION=(0,0,+1)` 触发 3D/HRTF 后方衰减导致音量极小；预加载时先上混为双声道（Stereo16）
  *   并做峰值安全归一化，使其绕过 3D 衰减、与双声道 BGM 响度平衡；
  * - 地图 BGM 通过 `Ogg.Music` 流式循环播放，并与暂停 / 重开 / 静音状态联动；
- * - 内置极短防叠加窗口（25ms），避免连环爆炸或倍速回放时同帧多音叠放爆音。
+ * - 坦克发射（`Itm_TankFire`）与踢泡/炮泡滑行（`Cha_KickBomb`）对齐原版 `sub_76B420` 单实例播毕冷却
+ *   （按解码后音频实际时长抑制重入，分别约 449ms / 380ms），按住连发时自然呈现发射与踢泡交替节奏；
+ * - 其余短音效内置极短防叠加窗口（25ms），避免连环爆炸或倍速回放时同帧多音叠放爆音。
  */
 class GdxBattleAudio(
     private val fxRoot: File = NexonBinSpriteRepository.resolveFxRoot(),
+    private val clockNs: () -> Long = System::nanoTime,
 ) : BattleAudio {
+
+    private data class LoadedSound(
+        val sound: Sound,
+        val durationNs: Long,
+    )
 
     private val sfxBombPlace: Sound? = preloadSound("Wave/Cha_BombIgnite.bin")
     private val sfxBombExplode: Sound? = preloadSound("Wave/Cha_BombExplode.bin")
     private val sfxBombExplodeMulti: Sound? = preloadSound("Wave/Cha_BombExplodeMulti.bin")
-    private val sfxBombKick: Sound? = preloadSound("Wave/Cha_KickBomb.bin")
-    private val sfxTankFire: Sound? = preloadSound("Wave/Itm_TankFire.bin")
+    private val sfxBombKick: LoadedSound? = preloadSoundWithDuration("Wave/Cha_KickBomb.bin", DEFAULT_KICK_COOLDOWN_NS)
+    private val sfxTankFire: LoadedSound? = preloadSoundWithDuration("Wave/Itm_TankFire.bin", DEFAULT_TANK_FIRE_COOLDOWN_NS)
     private val sfxItemPick: Sound? = preloadSound("Wave/Itm_ItemEaten.bin")
     private val sfxCoinPick: Sound? = preloadSound("Wave/Itm_TakeCoin.bin")
     private val sfxActorTrapped: Sound? = preloadSound("Wave/Cha_LockedIn.bin")
@@ -117,10 +149,11 @@ class GdxBattleAudio(
     private var bgm: Music? = null
     private var bgmPaused: Boolean = false
 
+    private val kickGate = SfxCooldownGate(sfxBombKick?.durationNs ?: DEFAULT_KICK_COOLDOWN_NS, clockNs)
+    private val tankFireGate = SfxCooldownGate(sfxTankFire?.durationNs ?: DEFAULT_TANK_FIRE_COOLDOWN_NS, clockNs)
+
     private var lastPlaceNs: Long = 0L
     private var lastExplodeNs: Long = 0L
-    private var lastKickNs: Long = 0L
-    private var lastTankFireNs: Long = 0L
     private var lastItemNs: Long = 0L
     private var lastTrappedNs: Long = 0L
     private var lastDiedNs: Long = 0L
@@ -192,19 +225,15 @@ class GdxBattleAudio(
 
     override fun playBombKick() {
         if (muted) return
-        val sound = sfxBombKick ?: return
-        val now = System.nanoTime()
-        if (now - lastKickNs < SFX_BURST_GUARD_NS) return
-        lastKickNs = now
+        val sound = sfxBombKick?.sound ?: return
+        if (!kickGate.tryAcquire()) return
         sound.play(SFX_VOLUME)
     }
 
     override fun playTankFire() {
         if (muted) return
-        val sound = sfxTankFire ?: return
-        val now = System.nanoTime()
-        if (now - lastTankFireNs < SFX_BURST_GUARD_NS) return
-        lastTankFireNs = now
+        val sound = sfxTankFire?.sound ?: return
+        if (!tankFireGate.tryAcquire()) return
         sound.play(SFX_VOLUME)
     }
 
@@ -276,8 +305,8 @@ class GdxBattleAudio(
         runCatching { sfxBombPlace?.dispose() }
         runCatching { sfxBombExplode?.dispose() }
         runCatching { sfxBombExplodeMulti?.dispose() }
-        runCatching { sfxBombKick?.dispose() }
-        runCatching { sfxTankFire?.dispose() }
+        runCatching { sfxBombKick?.sound?.dispose() }
+        runCatching { sfxTankFire?.sound?.dispose() }
         runCatching { sfxItemPick?.dispose() }
         runCatching { sfxCoinPick?.dispose() }
         runCatching { sfxActorTrapped?.dispose() }
@@ -298,16 +327,21 @@ class GdxBattleAudio(
         }
     }
 
-    private fun preloadSound(relativePath: String): Sound? {
+    private fun preloadSound(relativePath: String): Sound? =
+        preloadSoundWithDuration(relativePath, SFX_BURST_GUARD_NS)?.sound
+
+    private fun preloadSoundWithDuration(relativePath: String, fallbackDurationNs: Long): LoadedSound? {
         val audio = Gdx.audio ?: return null
         val file = File(fxRoot, relativePath)
         if (!file.isFile) return null
         val stereoWav = runCatching { decodeOggToStereoWav(file.readBytes()) }.getOrNull()
         if (stereoWav != null) {
+            val durationNs = wavDurationNs(stereoWav).takeIf { it > 0L } ?: fallbackDurationNs
             val handle = InMemoryWavFileHandle(file.nameWithoutExtension, stereoWav)
-            runCatching { audio.newSound(handle) }.getOrNull()?.let { return it }
+            runCatching { audio.newSound(handle) }.getOrNull()?.let { return LoadedSound(it, durationNs) }
         }
-        return runCatching { audio.newSound(OggAliasedFileHandle(file)) }.getOrNull()
+        val fallbackSound = runCatching { audio.newSound(OggAliasedFileHandle(file)) }.getOrNull() ?: return null
+        return LoadedSound(fallbackSound, fallbackDurationNs)
     }
 
     companion object {
@@ -316,6 +350,20 @@ class GdxBattleAudio(
         private const val SFX_TARGET_PEAK = 30_500f // ~-0.6 dBFS，避免削波同时保证清晰度
         private const val SFX_MAX_GAIN = 2.5f
         private const val SFX_BURST_GUARD_NS = 25_000_000L // 25ms 同帧防爆音保护
+        /** `Wave/Cha_KickBomb.bin` 兜底冷却时长（原版 Ogg 实测 ~379.5ms，对齐 `sub_76B420` 单实例播毕冷却）。 */
+        internal const val DEFAULT_KICK_COOLDOWN_NS = 380_000_000L
+        /** `Wave/Itm_TankFire.bin` 兜底冷却时长（原版 Ogg 实测 ~449.4ms，对齐 `sub_76B420` 单实例播毕冷却）。 */
+        internal const val DEFAULT_TANK_FIRE_COOLDOWN_NS = 450_000_000L
+
+        /** 从标准 44 字节 RIFF/WAVE PCM 字节数组中计算音频实际时长（纳秒）。 */
+        internal fun wavDurationNs(wavBytes: ByteArray): Long {
+            if (wavBytes.size < 44) return 0L
+            val bb = ByteBuffer.wrap(wavBytes).order(ByteOrder.LITTLE_ENDIAN)
+            val byteRate = bb.getInt(28)
+            val dataSize = bb.getInt(40)
+            if (byteRate <= 0 || dataSize <= 0) return 0L
+            return (dataSize.toLong() * 1_000_000_000L) / byteRate.toLong()
+        }
 
         /**
          * 将 Ogg Vorbis 字节流解码为双声道 16-bit PCM WAV（单声道自动复制到左右声道并做峰值安全归一化），

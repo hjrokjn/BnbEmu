@@ -241,6 +241,7 @@ class PresentationBridge(
 
     private var boundSim: BattleSimulation? = null
     private var seekFallbackUntilMs: Long = -1L
+    private val tankFiredBombIds = HashSet<Int>()
 
     private val _eventLog = ArrayDeque<String>(MAX_LOG_LINES + 1)
     val eventLog: List<String> get() = _eventLog.toList()
@@ -279,6 +280,15 @@ class PresentationBridge(
         _effects.clear()
         _flames.clear()
         _eventLog.clear()
+        tankFiredBombIds.clear()
+        if (sim.nowMs > 0L) {
+            for (i in 0 until sim.activeBombCount) {
+                val b = sim.activeBombAt(i)
+                if (b.pendingLaunchAtMs > 0L) {
+                    tankFiredBombIds.add(b.id)
+                }
+            }
+        }
         totalBombsPlaced = 0
         totalBombsExploded = 0
         totalBoxesDestroyed = 0
@@ -407,6 +417,22 @@ class PresentationBridge(
             }
             if (!s.hasSeat || !s.isAlive || s.isRiding || !s.isRideAnimLocked(sim.nowMs)) {
                 dismountShipSpec[i] = null
+            }
+        }
+        // 对齐 CA.exe（0x45xxxx 按键发射瞬间播 Wave/Itm_TankFire，随后 bombKickDelayMs 到期起飞滑行时在
+        // CGameContext_ApplyBombSlideOrPlace / onBombLaunched 播 Wave/Cha_KickBomb）：
+        // 检测本 tick 新入队的坦克待发射炮泡并立即触发发射音效。
+        if (tankFiredBombIds.isNotEmpty()) {
+            val activeIds = HashSet<Int>(sim.activeBombCount * 2 + 1)
+            for (i in 0 until sim.activeBombCount) {
+                activeIds.add(sim.activeBombAt(i).id)
+            }
+            tankFiredBombIds.retainAll(activeIds)
+        }
+        for (i in 0 until sim.activeBombCount) {
+            val b = sim.activeBombAt(i)
+            if (b.pendingLaunchAtMs > 0L && tankFiredBombIds.add(b.id)) {
+                audio.playTankFire()
             }
         }
     }
@@ -563,6 +589,11 @@ class PresentationBridge(
 
     override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
         totalBombsPlaced++
+        val wasPendingTank = tankFiredBombIds.remove(bombId)
+        val isTank = boundSim?.slots?.getOrNull(slotId)?.stats?.activeShipSpec?.isTank == true
+        if (isTank && !wasPendingTank) {
+            audio.playTankFire()
+        }
         audio.playBombPlace()
     }
 
@@ -577,7 +608,12 @@ class PresentationBridge(
         power: Int,
     ) {
         totalBombsPlaced++
-        audio.playTankFire()
+        val alreadyPlayedTankFire = tankFiredBombIds.remove(bombId)
+        if (!alreadyPlayedTankFire) {
+            audio.playTankFire()
+        }
+        // 对齐 CA.exe CGameContext_ApplyBombSlideOrPlace(0x534C3D)：坦克炮泡开始滑行时播放与踢泡相同的 Wave/Cha_KickBomb
+        audio.playBombKick()
         _effects.removeAll { it is VisualEffect.BombSlide && it.bombId == bombId }
         val slideMs = BattleSimulation.estimateClientBombSlideMs(originRow, originCol, landingRow, landingCol)
             .coerceAtLeast(SimConfig.CLIENT_TICK_MS)

@@ -192,6 +192,7 @@ class BattleAudioTest {
         assertEquals(40f to 119f, bridge.findSlidingBombAnchor(77))
 
         val tankBefore = tankFireCount
+        val kickBeforeLaunch = kickCount
         bridge.onBombLaunched(
             slotId = 0,
             bombId = 88,
@@ -202,8 +203,122 @@ class BattleAudioTest {
             launchDirIndex = 2,
             power = 3,
         )
-        assertEquals(tankBefore + 1, tankFireCount, "Expected tank fire SFX to trigger")
+        assertEquals(tankBefore + 1, tankFireCount, "Expected tank fire SFX to trigger on direct onBombLaunched")
+        assertEquals(kickBeforeLaunch + 1, kickCount, "Expected kick/slide SFX to trigger when tank bomb slides out")
         val launchFx = bridge.effects.filterIsInstance<bnbemu.client.bridge.VisualEffect.BombSlide>().lastOrNull { it.bombId == 88 }
         assertNotNull(launchFx, "Expected VisualEffect.BombSlide to be queued on tank launch")
+    }
+
+    @Test
+    fun `tank fire plays TankFire on enqueue, KickBomb on slide-out, and alternates under single-instance cooldown`() {
+        val tankFireWav = GdxBattleAudio.decodeOggToStereoWav(File(fxRoot, "Wave/Itm_TankFire.bin").readBytes())
+        val kickWav = GdxBattleAudio.decodeOggToStereoWav(File(fxRoot, "Wave/Cha_KickBomb.bin").readBytes())
+        assertNotNull(tankFireWav)
+        assertNotNull(kickWav)
+        val tankFireDurationNs = GdxBattleAudio.wavDurationNs(tankFireWav!!)
+        val kickDurationNs = GdxBattleAudio.wavDurationNs(kickWav!!)
+        assertTrue(tankFireDurationNs in 440_000_000L..460_000_000L, "Expected Itm_TankFire ~449ms, got $tankFireDurationNs")
+        assertTrue(kickDurationNs in 370_000_000L..390_000_000L, "Expected Cha_KickBomb ~380ms, got $kickDurationNs")
+
+        var clockNs = 0L
+        val tankFireGate = SfxCooldownGate(tankFireDurationNs) { clockNs }
+        val kickGate = SfxCooldownGate(kickDurationNs) { clockNs }
+        val rawEvents = mutableListOf<Pair<Long, String>>()
+        val gatedEvents = mutableListOf<Pair<Long, String>>()
+
+        val spyAudio = object : BattleAudio {
+            override var muted: Boolean = false
+            override fun startMapBgm(mapTemplate: MapTemplate) = Unit
+            override fun setBgmPaused(paused: Boolean) = Unit
+            override fun restartBgm() = Unit
+            override fun playBombPlace() = Unit
+            override fun playBombExplode(multi: Boolean) = Unit
+            override fun playBombKick() {
+                rawEvents += (clockNs / 1_000_000L) to "KICK"
+                if (kickGate.tryAcquire()) {
+                    gatedEvents += (clockNs / 1_000_000L) to "KICK"
+                }
+            }
+            override fun playTankFire() {
+                rawEvents += (clockNs / 1_000_000L) to "FIRE"
+                if (tankFireGate.tryAcquire()) {
+                    gatedEvents += (clockNs / 1_000_000L) to "FIRE"
+                }
+            }
+            override fun playItemPick(isCoin: Boolean) = Unit
+            override fun playActorTrapped() = Unit
+            override fun playActorDied() = Unit
+            override fun dispose() = Unit
+        }
+
+        val driver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 42,
+            bombRepeatDelayMs = 120L,
+        )
+        val sim = driver.sim
+        val tankItemType = bnbemu.data.BattleAttrCatalog.findItemType("Tank")
+        assertTrue(tankItemType >= 0, "Expected Tank item type in catalog")
+        // 使用空旷棋盘，确保 P0 骑乘坦克可向右连续发射多发水泡
+        sim.reset(
+            initialTiles = Array(sim.height * sim.width) { bnbemu.data.InitialCellTile(bnbemu.data.TileKind.EMPTY) },
+            slotSpecs = listOf(
+                bnbemu.server.sim.SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159),
+                bnbemu.server.sim.SimSlotSpec(slotId = 1, teamId = 1, bomberId = 1, isSimulated = false, spawnPosX = 40, spawnPosY = 39),
+            ),
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = tankItemType)
+        sim.slots[0].lastMoveDir = bnbemu.server.bot.BotMoveDirection.RIGHT
+
+        val bridge = PresentationBridge(audio = spyAudio)
+        bridge.syncImmediate(sim)
+
+        // 1) 单次发射：第 1 tick 入队时立即播 Itm_TankFire，此时尚未滑行不播 Cha_KickBomb
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+        assertEquals(listOf(0L to "FIRE"), rawEvents, "Expected immediate TankFire on enqueue tick")
+
+        // 2) 推进至 bombKickDelayMs(90ms) 到期起飞：此时仅补播一次 Cha_KickBomb，不重复播 TankFire
+        repeat(3) {
+            clockNs += driver.tickDtMs * 1_000_000L
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertEquals(
+            listOf(0L to "FIRE", 90L to "KICK"),
+            rawEvents,
+            "Expected KickBomb on slide-out without duplicating TankFire",
+        )
+
+        // 3) 持续按住连发约 1.2s：同类音效在播毕前被冷却抑制，整体呈现 FIRE 与 KICK 交替播放
+        driver.setPlaceBombHeld(true)
+        repeat(40) {
+            clockNs += driver.tickDtMs * 1_000_000L
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertTrue(rawEvents.size > gatedEvents.size, "Rapid-fire should suppress overlapping same-sound triggers")
+        val fireTimes = gatedEvents.filter { it.second == "FIRE" }.map { it.first }
+        val kickTimes = gatedEvents.filter { it.second == "KICK" }.map { it.first }
+        assertTrue(fireTimes.size >= 2, "Expected multiple gated TankFire plays during rapid-fire: $gatedEvents")
+        assertTrue(kickTimes.size >= 2, "Expected multiple gated KickBomb plays during rapid-fire: $gatedEvents")
+        for (i in 1 until fireTimes.size) {
+            assertTrue(
+                fireTimes[i] - fireTimes[i - 1] >= tankFireDurationNs / 1_000_000L,
+                "TankFire cooldown violated: $fireTimes",
+            )
+        }
+        for (i in 1 until kickTimes.size) {
+            assertTrue(
+                kickTimes[i] - kickTimes[i - 1] >= kickDurationNs / 1_000_000L,
+                "KickBomb cooldown violated: $kickTimes",
+            )
+        }
     }
 }
