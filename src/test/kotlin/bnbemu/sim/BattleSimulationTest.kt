@@ -1673,15 +1673,15 @@ class BattleSimulationTest {
         assertTrue(kickedEvents.isEmpty(), "无踢泡能力时不得踢动水泡")
         assertTrue(sim.hasActiveBombAt(3, 2))
 
-        // 2) 赋予踢泡能力后继续向右顶泡：前 120ms（4 帧）水泡保持占位造成短暂阻力，到期后踢至墙前一格 (3, 4) 且角色顺势向前通过
+        // 2) 赋予踢泡能力后继续向右顶泡：前 90ms（3 帧）水泡保持占位造成短暂阻力，到期后踢至墙前一格 (3, 4) 且角色顺势向前通过
         sim.applyItemToSlot(0, 3) // ItemShoe
         assertTrue(sim.slots[0].stats.canKick)
         val blockedPosX = sim.slots[0].posX
-        repeat(4) {
+        repeat(3) {
             sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
             sim.step(30L, sink)
         }
-        assertTrue(kickedEvents.isEmpty(), "踢泡起脚阻力期（120ms 内）水泡尚未飞出")
+        assertTrue(kickedEvents.isEmpty(), "踢泡起脚阻力期内水泡尚未飞出")
         assertEquals(blockedPosX, sim.slots[0].posX, "阻力期内角色应被水泡短暂挡住")
         assertTrue(sim.hasActiveBombAt(3, 2))
 
@@ -1820,22 +1820,22 @@ class BattleSimulationTest {
             }
         }
 
-        // 1) 向右发射：slot1 站在 (3, 5)，炮泡先在炮口格 (3, 1) 驻留 bombKickDelayMs(120ms)，再射出并停在角色前一格 (3, 4)
+        // 1) 向右发射：slot1 站在 (3, 5)，炮泡先在炮口格 (3, 1) 驻留 bombKickDelayMs(90ms)，再射出并停在角色前一格 (3, 4)
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = true)
         sim.step(30L, sink)
-        assertTrue(launched.isEmpty(), "起手驻留期内（< 120ms）炮泡应暂留在炮口格尚未射出")
+        assertTrue(launched.isEmpty(), "起手驻留期内炮泡应暂留在炮口格尚未射出")
         assertTrue(placed.isEmpty())
         assertTrue(sim.hasActiveBombAt(3, 1), "驻留期内炮泡应停留在炮口格 (3, 1)")
 
-        // 推进 90ms 仍在 120ms 驻留期内
-        sim.advanceBombsAt(sim.nowMs + 90L, sink)
-        assertTrue(launched.isEmpty(), "未满 120ms 时炮泡仍未射出")
+        // 推进 60ms 仍在驻留期内
+        sim.advanceBombsAt(sim.nowMs + 60L, sink)
+        assertTrue(launched.isEmpty(), "驻留期未满时炮泡仍未射出")
         assertTrue(sim.hasActiveBombAt(3, 1))
 
-        // 满 120ms：正式射出，触发 onBombLaunched
+        // 满驻留期：正式射出，触发 onBombLaunched
         val launchAtMs = sim.nowMs + 30L
         sim.advanceBombsAt(launchAtMs, sink)
-        assertEquals(1, launched.size, "驻留满 120ms 后应触发 onBombLaunched")
+        assertEquals(1, launched.size, "驻留满后应触发 onBombLaunched")
         val firstBombId = launched[0][1]
         assertEquals(listOf(0, firstBombId, 3, 1, 3, 4, BotMoveDirection.RIGHT.dirIndex, 1), launched[0])
         val b1 = sim.findBombById(firstBombId)!!
@@ -1854,7 +1854,7 @@ class BattleSimulationTest {
         assertEquals(3, exploded[0].first)
         assertEquals(4, exploded[0].second)
 
-        // 2) 移至 (1, 1) 向右发射穿过 (1, 4) 固定钉子格：驻留满 120ms 后射出并截断在 (1, 4) 撞钉即爆
+        // 2) 移至 (1, 1) 向右发射穿过 (1, 4) 固定钉子格：驻留满 90ms 后射出并截断在 (1, 4) 撞钉即爆
         sim.slots[0].posX = 40
         sim.slots[0].posY = 79 // row=1, col=1
         sim.slots[0].gridRow = 1
@@ -1970,13 +1970,13 @@ class BattleSimulationTest {
             }
         }
 
-        // 1) 横向踢到水泡上边角：首帧发生向上拐角滑行并锁存待踢水泡；即使松手，120ms 阻力延时到期后仍将 (3, 2) 踢至 (3, 4)
+        // 1) 横向踢到水泡上边角：首帧发生向上拐角滑行并锁存待踢水泡；即使松手，90ms 阻力延时到期后仍将 (3, 2) 踢至 (3, 4)
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
         sim.step(30L, sink)
         assertTrue(sim.slots[0].posY < 135, "踢到水泡边角时应保留原版向上拐角滑行")
         assertTrue(kicked.isEmpty(), "首帧仅锁存踢泡请求，阻力期内尚未起飞")
         sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
-        repeat(4) { sim.step(30L, sink) }
+        repeat(3) { sim.step(30L, sink) }
         assertEquals(listOf(Triple(bombId, 3, 4)), kicked, "拐角触碰锁存的边角水泡在阻力延时到期后必须踢出")
         assertTrue(sim.findBombById(bombId)!!.isMoving)
 
@@ -1992,11 +1992,11 @@ class BattleSimulationTest {
         sim.step(30L, sink)
         assertTrue(sim.slots[0].posX < 90, "纵向踢到水泡边角时应保留原版向左拐角滑行")
         sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
-        repeat(4) { sim.step(30L, sink) }
+        repeat(3) { sim.step(30L, sink) }
         assertEquals(listOf(Triple(vBombId, 6, 3)), kicked, "纵向拐角触碰锁存的边角水泡在延时到期后必须踢出")
 
         // 3) 第二段碰撞（15px 内缩中心盒）：角色 40×40 盒仍轻微重叠 (4, 2) 水泡（posX=52，中心盒在 col=1），
-        //    折返向右撞泡应锁存并在 120ms 延时到期后将 (4, 2) 水泡踢至 (4, 6)（对齐 CA.exe sub_4636D2 a6=1）
+        //    折返向右撞泡应锁存并在 90ms 延时到期后将 (4, 2) 水泡踢至 (4, 6)（对齐 CA.exe sub_4636D2 a6=1）
         sim.slots[0].posX = 52
         sim.slots[0].posY = 199 // row=4
         sim.slots[0].gridRow = 4
@@ -2006,7 +2006,7 @@ class BattleSimulationTest {
         sim.setIntent(0, BotMoveDirection.RIGHT, placeBomb = false)
         sim.step(30L, sink)
         sim.setIntent(0, BotMoveDirection.NONE, placeBomb = false)
-        repeat(4) { sim.step(30L, sink) }
+        repeat(3) { sim.step(30L, sink) }
         assertEquals(listOf(Triple(insetBombId, 4, 6)), kicked, "离开 15px 内缩中心盒后折返撞泡应在延时到期后踢出")
     }
 

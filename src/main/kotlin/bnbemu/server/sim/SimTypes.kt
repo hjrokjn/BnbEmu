@@ -105,8 +105,8 @@ data class SimConfig(
         const val DEFAULT_SHIELD_DURATION_MS = BattleAttrCatalog.DEFAULT_SHIELD_DURATION_MS
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
-        /** 踢泡与坦克发泡共享的起手队列延时（4 帧 × 30ms = 120ms，短于推箱 180ms）。 */
-        const val DEFAULT_BOMB_KICK_DELAY_MS = 120L
+        /** 踢泡与坦克发泡共享的起手队列延时（3 帧 × 30ms = 90ms，短于推箱 180ms）。 */
+        const val DEFAULT_BOMB_KICK_DELAY_MS = 90L
         const val DEFAULT_BOX_SLIDE_MS = 300L
         /** 缺少 `ObjectTable.bin` `Broken` 动作时的兜底破箱阻挡时长（12 帧 × 30ms = 360ms）。 */
         const val DEFAULT_BOX_BREAK_MS = 360L
