@@ -126,7 +126,15 @@ val StartGameReq = PKTHandler { c ->
     val clientAiCount = activeSlots.count { room.slots[it].occupant is SlotOccupant.ClientAi }
     Logger.info("StartGame. activeSlots=$activeSlots (ServerBot=$botCount, ClientAI=$clientAiCount)")
 
-    val spawnPositions = assignSpawnPositions(effectiveMapId, activeSlots)
+    val slotTeams = activeSlots.associateWith { i ->
+        val slot = room.slots.getOrNull(i)
+        when (room.mode) {
+            RoomMode.NORMAL_PVP -> room.teamIdForSlot(i)
+            RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER ->
+                if (i == 0 || slot?.occupant is SlotOccupant.Human) 0 else 8
+        }
+    }
+    val spawnPositions = assignSpawnPositions(effectiveMapId, activeSlots, slotTeams)
     val slotConfigs = activeSlots.map { i ->
         val slot = room.slots.getOrNull(i)
         val rawBomber = slot?.bomber?.toInt()
@@ -136,11 +144,7 @@ val StartGameReq = PKTHandler { c ->
             i == 0 -> CharacterType.Dao.value
             else -> CharacterType.Boz.value
         }
-        val team = when (room.mode) {
-            RoomMode.NORMAL_PVP -> room.teamIdForSlot(i)
-            RoomMode.PRACTICE, RoomMode.AI_BATTLE, RoomMode.MONSTER ->
-                if (i == 0 || slot?.occupant is SlotOccupant.Human) 0 else 8
-        }
+        val team = slotTeams.getValue(i)
         val spawn = if (i < spawnPositions.size) spawnPositions[i] else i
         GameStartSlotConfig(slotIdx = i, spawnPos = spawn, bomber = bomberId, team = team)
     }

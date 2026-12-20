@@ -106,6 +106,9 @@ object MapCatalog {
     /** 人数上限；查不到时退回 8 槽（与真端缺模板时的 MAX_SESSION_SLOTS 兜底一致）。 */
     fun maxPlayerOf(mapId: Int): Int = of(mapId)?.maxPlayer ?: MAX_SESSION_SLOTS
 
+    /** 最大队伍数；查不到时退回 8（混战）。 */
+    fun maxTeamOf(mapId: Int): Int = of(mapId)?.maxTeam ?: MAX_SESSION_SLOTS
+
     /** 本局出生点数量；查不到时退回 8。 */
     fun spawnCount(mapId: Int): Int = of(mapId)?.maxPlayer ?: MAX_SESSION_SLOTS
 

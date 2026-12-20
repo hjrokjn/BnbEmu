@@ -29,16 +29,77 @@ const val RANDOM_CHARACTER_ID = 13
 /**
  * 產生本局的出生點分配表, 按「真實槽號」索引 (見 [GameStartMapInfo])。
  *
- * 與真端 CGameSession::LaunchGameStage 同序: 先把 0 until spawnCount 洗成一個排列,
- * 再按參戰槽號從小到大依次取用; 未參戰的槽位保持自身槽號 (不會被編碼進 op112)。
- * 參戰人數超過該圖出生點數時, 多出來的槽位退回自身槽號 (房間本應先擋掉超额人數)。
+ * - 對於分隊圖（`maxTeam in 2 until spawnCount` 且 `spawnCount % maxTeam == 0`，例如 Camp 2 隊 4+4、
+ *   Bula 3 隊 2+2+2 / 4 隊 2+2+2+2）：地圖 `.bin` 的出生點已按 `maxTeam` 個等長連續分段排好隊區。
+ *   當 [slotTeams] 提供各槽隊伍歸屬且參戰隊伍數不超過 `maxTeam` 時，先把各隊隨機映射到不同隊區，
+ *   再在各隊區內隨機分配出生點，確保同隊同側、異隊分居鐵絲網/地形兩側；單隊超員（如練習房 1v7）時，
+ *   超出單區容量的槽位從其餘空餘出生點隨機補齊。
+ * - 其餘情況（混戰圖 `maxTeam == 8`、單人/怪物圖、未提供 [slotTeams] 或參戰隊數超過 `maxTeam`）：
+ *   把 `0 until spawnCount` 洗成隨機排列，按參戰槽號從小到大依次取用。
+ * - 未參戰的槽位保持自身槽號（不會被編碼進 op112）。
  */
-fun assignSpawnPositions(mapId: Int, activeSlots: List<Int>): IntArray {
-    val order = MapCatalog.spawnPermutation(mapId, spawnRandom)
+fun assignSpawnPositions(
+    mapId: Int,
+    activeSlots: List<Int>,
+    slotTeams: Map<Int, Int> = emptyMap(),
+): IntArray {
     val out = IntArray(MAX_SESSION_SLOTS) { it }
-    activeSlots.filter { it in 0 until MAX_SESSION_SLOTS }
-        .sorted()
-        .forEachIndexed { i, slot -> if (i < order.size) out[slot] = order[i] }
+    val validSlots = activeSlots.filter { it in 0 until MAX_SESSION_SLOTS }.distinct().sorted()
+    if (validSlots.isEmpty()) return out
+
+    val spawnCount = MapCatalog.spawnCount(mapId)
+    val maxTeam = MapCatalog.maxTeamOf(mapId)
+
+    if (slotTeams.isNotEmpty() && maxTeam in 2 until spawnCount && spawnCount % maxTeam == 0) {
+        val groupedByTeam = LinkedHashMap<Int, MutableList<Int>>()
+        for (slot in validSlots) {
+            val team = slotTeams[slot] ?: slot
+            groupedByTeam.getOrPut(team) { mutableListOf() }.add(slot)
+        }
+        if (groupedByTeam.size <= maxTeam) {
+            val groupSize = spawnCount / maxTeam
+            val shuffledZones = (0 until maxTeam).shuffled(spawnRandom)
+            val overflowSlots = mutableListOf<Int>()
+            val leftoverSpawns = mutableListOf<Int>()
+
+            val teams = groupedByTeam.entries.toList()
+            for (teamIdx in teams.indices) {
+                val zone = shuffledZones[teamIdx]
+                val zoneStart = zone * groupSize
+                val zoneSpawns = (zoneStart until zoneStart + groupSize).shuffled(spawnRandom)
+                val members = teams[teamIdx].value
+                members.forEachIndexed { idx, slot ->
+                    if (idx < zoneSpawns.size) {
+                        out[slot] = zoneSpawns[idx]
+                    } else {
+                        overflowSlots += slot
+                    }
+                }
+                for (unusedIdx in members.size until zoneSpawns.size) {
+                    leftoverSpawns += zoneSpawns[unusedIdx]
+                }
+            }
+            for (zoneIdx in teams.size until maxTeam) {
+                val zone = shuffledZones[zoneIdx]
+                val zoneStart = zone * groupSize
+                for (sp in zoneStart until zoneStart + groupSize) {
+                    leftoverSpawns += sp
+                }
+            }
+            if (overflowSlots.isNotEmpty()) {
+                val shuffledLeftovers = leftoverSpawns.shuffled(spawnRandom)
+                overflowSlots.forEachIndexed { idx, slot ->
+                    if (idx < shuffledLeftovers.size) {
+                        out[slot] = shuffledLeftovers[idx]
+                    }
+                }
+            }
+            return out
+        }
+    }
+
+    val order = MapCatalog.spawnPermutation(mapId, spawnRandom)
+    validSlots.forEachIndexed { i, slot -> if (i < order.size) out[slot] = order[i] }
     return out
 }
 

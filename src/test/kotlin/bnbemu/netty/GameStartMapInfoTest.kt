@@ -11,8 +11,13 @@ import bnbemu.CaptureFixtures
 import bnbemu.packet.battle.GameStartSlotConfig
 import bnbemu.packet.battle.assignSpawnPositions
 import bnbemu.packet.battle.spawnRandom
+import bnbemu.packet.lobby.SESSION_TYPE_NORMAL
+import bnbemu.server.FLAG_CHIEF
+import bnbemu.server.FLAG_READY
 import bnbemu.server.Room
 import bnbemu.server.bomber
+import bnbemu.server.color
+import bnbemu.server.state
 import io.netty.channel.embedded.EmbeddedChannel
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -426,18 +431,155 @@ class GameStartMapInfoTest {
         }
     }
 
+    @Test
+    fun testTeamZonedSpawnPositionsForTwoTeamMaps() {
+        val saved = spawnRandom
+        try {
+            spawnRandom = Random(20261220)
+            val camp02Id = MapCatalog.refByName("Camp02")!!.mapId
+            val teamMap = mapOf(
+                0 to 0, 1 to 1, 2 to 0, 3 to 1,
+                4 to 0, 5 to 1, 6 to 0, 7 to 1,
+            )
+            var team0OnLeftCount = 0
+            var team0OnRightCount = 0
+            repeat(32) {
+                val spawns = assignSpawnPositions(camp02Id, (0..7).toList(), teamMap)
+                assertEquals((0..7).toList(), spawns.sorted(), "Camp02 8 人满房必须覆盖 0..7 且无重复")
+                val team0Spawns = listOf(0, 2, 4, 6).map { spawns[it] }
+                val team1Spawns = listOf(1, 3, 5, 7).map { spawns[it] }
+                val team0Zones = team0Spawns.map { it / 4 }.toSet()
+                val team1Zones = team1Spawns.map { it / 4 }.toSet()
+                assertEquals(1, team0Zones.size, "Camp02 同队(team 0)必须全在铁丝网同一侧: $team0Spawns")
+                assertEquals(1, team1Zones.size, "Camp02 同队(team 1)必须全在铁丝网同一侧: $team1Spawns")
+                assertTrue(team0Zones != team1Zones, "Camp02 两队必须分居铁丝网两侧")
+                if (team0Zones.single() == 0) team0OnLeftCount++ else team0OnRightCount++
+            }
+            assertTrue(team0OnLeftCount > 0 && team0OnRightCount > 0, "两队应随机互换左右半场")
+
+            // Camp18: maxTeam=2, maxPlayer=4 -> 0..1 与 2..3 分立铁丝网两侧
+            val camp18Id = MapCatalog.refByName("Camp18")!!.mapId
+            val team4p = mapOf(0 to 0, 1 to 1, 2 to 0, 3 to 1)
+            repeat(24) {
+                val spawns = assignSpawnPositions(camp18Id, listOf(0, 1, 2, 3), team4p)
+                assertEquals(listOf(0, 1, 2, 3), spawns.copyOfRange(0, 4).sorted())
+                val z0 = setOf(spawns[0] / 2, spawns[2] / 2)
+                val z1 = setOf(spawns[1] / 2, spawns[3] / 2)
+                assertEquals(1, z0.size, "Camp18 team 0 必须在同一侧")
+                assertEquals(1, z1.size, "Camp18 team 1 必须在同一侧")
+                assertTrue(z0 != z1, "Camp18 两队必须分居两侧")
+            }
+        } finally {
+            spawnRandom = saved
+        }
+    }
+
+    @Test
+    fun testTeamZonedSpawnPositionsForThreeAndFourTeamMaps() {
+        val saved = spawnRandom
+        try {
+            spawnRandom = Random(20261221)
+            // Bula03: maxTeam=3, maxPlayer=6 -> 3 个 2 人队区 [0..1], [2..3], [4..5]
+            val bula03Id = MapCatalog.refByName("Bula03")!!.mapId
+            val teams3 = mapOf(0 to 0, 1 to 1, 2 to 2, 3 to 0, 4 to 1, 5 to 2)
+            repeat(24) {
+                val spawns = assignSpawnPositions(bula03Id, (0..5).toList(), teams3)
+                assertEquals((0..5).toList(), spawns.copyOfRange(0, 6).sorted())
+                val zones = listOf(
+                    setOf(spawns[0] / 2, spawns[3] / 2),
+                    setOf(spawns[1] / 2, spawns[4] / 2),
+                    setOf(spawns[2] / 2, spawns[5] / 2),
+                )
+                zones.forEach { assertEquals(1, it.size, "Bula03 同队两人应落在同一队区") }
+                assertEquals(3, zones.map { it.single() }.distinct().size, "Bula03 三队应分占 3 个不同队区")
+            }
+
+            // Camp05: maxTeam=4, maxPlayer=8 -> 4 个 2 人队区 [0..1], [2..3], [4..5], [6..7]
+            val camp05Id = MapCatalog.refByName("Camp05")!!.mapId
+            val teams4 = mapOf(0 to 0, 1 to 1, 2 to 2, 3 to 3, 4 to 0, 5 to 1, 6 to 2, 7 to 3)
+            repeat(24) {
+                val spawns = assignSpawnPositions(camp05Id, (0..7).toList(), teams4)
+                assertEquals((0..7).toList(), spawns.sorted())
+                val zones = (0..3).map { t -> setOf(spawns[t] / 2, spawns[t + 4] / 2) }
+                zones.forEach { assertEquals(1, it.size, "Camp05 同队两人应落在同一象限") }
+                assertEquals(4, zones.map { it.single() }.distinct().size, "Camp05 四队应分占 4 个不同象限")
+            }
+        } finally {
+            spawnRandom = saved
+        }
+    }
+
+    @Test
+    fun testTeamZonedSpawnPositionsOverflowAndFallback() {
+        val saved = spawnRandom
+        try {
+            spawnRandom = Random(20261222)
+            val camp02Id = MapCatalog.refByName("Camp02")!!.mapId
+            // 练习房 1v7：玩家(team 0) 1 人，AI(team 8) 7 人；AI 超出单侧 4 人容量时应先占满对侧 4 点再补齐剩余 3 点
+            val practice1v7 = mapOf(0 to 0, 1 to 8, 2 to 8, 3 to 8, 4 to 8, 5 to 8, 6 to 8, 7 to 8)
+            repeat(16) {
+                val spawns = assignSpawnPositions(camp02Id, (0..7).toList(), practice1v7)
+                assertEquals((0..7).toList(), spawns.sorted(), "1v7 超员补齐仍须覆盖 0..7 且无重复")
+                val humanZone = spawns[0] / 4
+                val enemyOtherZoneCount = (1..7).count { spawns[it] / 4 != humanZone }
+                assertEquals(4, enemyOtherZoneCount, "敌方应先占满玩家对侧的全部 4 个出生点")
+            }
+
+            // 参战队数超过 maxTeam（3 队打 maxTeam=2 地图）：安全回退全图洗牌
+            val threeTeamsOnCamp02 = mapOf(0 to 0, 1 to 1, 2 to 2, 3 to 0, 4 to 1, 5 to 2)
+            val fallback = assignSpawnPositions(camp02Id, (0..5).toList(), threeTeamsOnCamp02)
+            assertEquals(6, (0..5).map { fallback[it] }.distinct().size, "回退全图洗牌后出生点互不重复")
+            assertTrue((0..5).all { fallback[it] in 0..7 })
+        } finally {
+            spawnRandom = saved
+        }
+    }
+
+    @Test
+    fun testStartGameReqSeparatesTeamsOnCamp02() {
+        val savedRandom = spawnRandom
+        try {
+            spawnRandom = Random(20261223)
+            val camp02Ref = MapCatalog.refByName("Camp02")!!
+            room.sessionMode = 1
+            room.sessionType = SESSION_TYPE_NORMAL
+            room.mapId = camp02Ref.mapId
+            room.themeId = camp02Ref.themeId
+            // 4v4 交错槽位分两队：偶数槽红队(color=0)，奇数槽蓝队(color=1)
+            for (i in 0..7) {
+                room.slots[i].assignHuman(1000 + i, null)
+                room.slots[i].bomber = 5
+                room.slots[i].color = i % 2
+                room.slots[i].state = if (i == 0) FLAG_CHIEF else FLAG_READY
+            }
+
+            repeat(10) {
+                val spawns = startGameSpawnPositions(camp02Ref.mapId, camp02Ref.themeId)
+                assertEquals(8, spawns.size)
+                assertEquals((0..7).toList(), spawns.sorted())
+                val redZones = listOf(0, 2, 4, 6).map { spawns[it] / 4 }.toSet()
+                val blueZones = listOf(1, 3, 5, 7).map { spawns[it] / 4 }.toSet()
+                assertEquals(1, redZones.size, "op112 下发 Camp02 红队必须在同侧")
+                assertEquals(1, blueZones.size, "op112 下发 Camp02 蓝队必须在同侧")
+                assertTrue(redZones != blueZones, "op112 下发 Camp02 红蓝两队必须分居铁丝网两侧")
+            }
+        } finally {
+            spawnRandom = savedRandom
+        }
+    }
+
     /** 走一次真的 op 92 開局流程, 從 op112 解出逐槽出生點。 */
-    private fun startGameSpawnPositions(): List<Int> {
+    private fun startGameSpawnPositions(mapId: Int = 176, themeId: Int = 29): List<Int> {
         val ch = EmbeddedChannel()
         val client = ClientSocket()
         ch.pipeline().addLast(client)
 
         val req = Unpooled.buffer()
         val reqPkt = SendPacketBase(req)
-        reqPkt.Encode4(176)   // mapId
-        reqPkt.Encode2(29)    // themeId
+        reqPkt.Encode4(mapId)   // mapId
+        reqPkt.Encode2(themeId) // themeId
         reqPkt.Encode1(0)     // subType
-        reqPkt.Encode4(176)   // roomSelectedMapId
+        reqPkt.Encode4(mapId) // roomSelectedMapId
         reqPkt.Encode1(0)     // isCustomMap
         reqPkt.Encode1(1)     // fileCheckType = 1 (無 CRC)
         reqPkt.Encode4(0)     // eventParam
