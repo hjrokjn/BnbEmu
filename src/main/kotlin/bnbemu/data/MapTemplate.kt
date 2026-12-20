@@ -61,6 +61,10 @@ data class InitialCellTile(
     val isPinTile: Boolean = false,
     val groundTileId: Int = -1,
     val isBlockAnchor: Boolean = true,
+    /** 仅对 [TileKind.PASSABLE_HIDE] 有效：水柱穿过该格时是否直接烧毁消失（草丛/植物为 true，帐篷/冰屋为 false）。 */
+    val destroyOnFlame: Boolean = (kind == TileKind.PASSABLE_HIDE),
+    /** 仅对 [TileKind.PASSABLE_HIDE] 有效：角色与水泡位于该格时是否隐藏。 */
+    val hidesOccupants: Boolean = (kind == TileKind.PASSABLE_HIDE),
 ) {
     val walkable: Boolean get() = kind.walkable
     val destructible: Boolean get() = kind.destructible
@@ -74,6 +78,8 @@ data class InitialCellTile(
             isPinTile = false,
             groundTileId = -1,
             isBlockAnchor = true,
+            destroyOnFlame = false,
+            hidesOccupants = false,
         )
     }
 }
@@ -294,6 +300,8 @@ data class MapTemplate(
                                         kind = spec.kind,
                                         durability = if (spec.kind.destructible) spec.durability else 0,
                                         blockTileId = blockTileId,
+                                        destroyOnFlame = spec.destroyOnFlame,
+                                        hidesOccupants = spec.hidesOccupants,
                                     )
                                 }
                             }

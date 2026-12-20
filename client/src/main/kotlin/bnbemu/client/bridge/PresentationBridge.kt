@@ -5,7 +5,9 @@ import bnbemu.client.audio.BattleAudio
 import bnbemu.client.audio.NoOpBattleAudio
 import bnbemu.data.BattleAttrCatalog
 import bnbemu.data.BattleItemCategory
+import bnbemu.data.ObjectTableCatalog
 import bnbemu.data.ShipSpec
+import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.sim.BattleEventSink
 import bnbemu.server.sim.BattleSimulation
@@ -24,6 +26,16 @@ sealed interface VisualEffect {
         val blockTileId: Int = -1,
         override var elapsedMs: Float = 0f,
         override val durationMs: Float = PresentationBridge.DEFAULT_BOX_BREAK_MS,
+    ) : VisualEffect
+
+    /** 草丛/帐篷等 `PASSABLE_HIDE` 方块在角色进入或退出时播放的抖动动画（对齐 `ShakenHorz`/`ShakenVert`）。 */
+    data class TileShake(
+        val row: Int,
+        val col: Int,
+        val blockTileId: Int,
+        val horizontalMove: Boolean,
+        override var elapsedMs: Float = 0f,
+        override val durationMs: Float = PresentationBridge.DEFAULT_TILE_SHAKE_MS,
     ) : VisualEffect
 
     data class RingPulse(
@@ -188,6 +200,7 @@ data class FlameCellAnim(
  */
 class PresentationBridge(
     private val boxBreakDurationMsProvider: (blockTileId: Int) -> Float = { DEFAULT_BOX_BREAK_MS },
+    private val tileShakeDurationMsProvider: (blockTileId: Int, horizontalMove: Boolean) -> Float = { _, _ -> DEFAULT_TILE_SHAKE_MS },
     private val audio: BattleAudio = NoOpBattleAudio,
 ) : BattleEventSink {
 
@@ -195,6 +208,8 @@ class PresentationBridge(
     private val prevPosY = IntArray(MAX_SESSION_SLOTS)
     private val currPosX = IntArray(MAX_SESSION_SLOTS)
     private val currPosY = IntArray(MAX_SESSION_SLOTS)
+    private val prevGridRow = IntArray(MAX_SESSION_SLOTS) { -1 }
+    private val prevGridCol = IntArray(MAX_SESSION_SLOTS) { -1 }
     private val prevAction = IntArray(MAX_SESSION_SLOTS) { -1 }
     private val actionElapsedTicks = IntArray(MAX_SESSION_SLOTS)
     private val trappedElapsedMs = FloatArray(MAX_SESSION_SLOTS) { -1f }
@@ -233,6 +248,8 @@ class PresentationBridge(
             prevPosY[i] = s.posY
             currPosX[i] = s.posX
             currPosY[i] = s.posY
+            prevGridRow[i] = if (s.hasSeat && s.isAlive) s.gridRow else -1
+            prevGridCol[i] = if (s.hasSeat && s.isAlive) s.gridCol else -1
             prevAction[i] = s.action
             actionElapsedTicks[i] = 0
             trappedElapsedMs[i] = if (s.hasSeat && s.isAlive && s.isTrapped) {
@@ -260,6 +277,8 @@ class PresentationBridge(
             val s = sim.slots[i]
             prevPosX[i] = s.posX
             prevPosY[i] = s.posY
+            prevGridRow[i] = if (s.hasSeat && s.isAlive) s.gridRow else -1
+            prevGridCol[i] = if (s.hasSeat && s.isAlive) s.gridCol else -1
             prevAction[i] = s.action
             prevShipSpec[i] = s.stats.activeShipSpec
         }
@@ -290,16 +309,37 @@ class PresentationBridge(
     }
 
     fun capturePostStep(sim: BattleSimulation) {
+        val board = sim.board
+        // 草丛被水柱炸毁后立即清理该格可能残留的抖动动画
+        if (_effects.isNotEmpty()) {
+            _effects.removeAll { fx ->
+                fx is VisualEffect.TileShake && board.tileKindAt(fx.row, fx.col) != TileKind.PASSABLE_HIDE
+            }
+        }
         for (i in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[i]
             currPosX[i] = s.posX
             currPosY[i] = s.posY
             // 大幅瞬移（如重生/重置）直接吸附，避免拉丝
-            if (abs(currPosX[i] - prevPosX[i]) > SimConfig.CELL_PX * 2 ||
+            val teleported = abs(currPosX[i] - prevPosX[i]) > SimConfig.CELL_PX * 2 ||
                 abs(currPosY[i] - prevPosY[i]) > SimConfig.CELL_PX * 2
-            ) {
+            if (teleported) {
                 prevPosX[i] = currPosX[i]
                 prevPosY[i] = currPosY[i]
+            } else if (s.hasSeat && s.isAlive) {
+                val oldR = prevGridRow[i]
+                val oldC = prevGridCol[i]
+                val newR = s.gridRow
+                val newC = s.gridCol
+                if (oldR >= 0 && oldC >= 0 && (oldR != newR || oldC != newC)) {
+                    val horizontalMove = newC != oldC
+                    if (board.tileKindAt(oldR, oldC) == TileKind.PASSABLE_HIDE) {
+                        triggerTileShake(board, oldR, oldC, horizontalMove, playAudio = (i == 0))
+                    }
+                    if (board.tileKindAt(newR, newC) == TileKind.PASSABLE_HIDE) {
+                        triggerTileShake(board, newR, newC, horizontalMove, playAudio = (i == 0))
+                    }
+                }
             }
             if (!s.hasSeat || !s.isAlive || s.action != prevAction[i]) {
                 actionElapsedTicks[i] = 0
@@ -315,6 +355,47 @@ class PresentationBridge(
                 dismountShipSpec[i] = null
             }
         }
+    }
+
+    private fun triggerTileShake(
+        board: bnbemu.server.sim.SimBoard,
+        row: Int,
+        col: Int,
+        horizontalMove: Boolean,
+        playAudio: Boolean,
+    ) {
+        val blockId = board.blockTileIdAt(row, col)
+        val durationMs = tileShakeDurationMsProvider(blockId, horizontalMove).let {
+            if (it > 0f) it else DEFAULT_TILE_SHAKE_MS
+        }
+        _effects.removeAll { it is VisualEffect.TileShake && it.row == row && it.col == col }
+        _effects += VisualEffect.TileShake(
+            row = row,
+            col = col,
+            blockTileId = blockId,
+            horizontalMove = horizontalMove,
+            durationMs = durationMs,
+        )
+        if (playAudio && blockId >= 0) {
+            val name = ObjectTableCatalog.nameOf(blockId) ?: ""
+            when {
+                name.contains("Tent", ignoreCase = true) -> audio.playTileShake(isTent = true)
+                name.contains("Herb", ignoreCase = true) ||
+                    name.contains("Plant", ignoreCase = true) ||
+                    name.contains("BasicBlock_pass", ignoreCase = true) ||
+                    name.contains("Z_PassA", ignoreCase = true) -> audio.playTileShake(isTent = false)
+            }
+        }
+    }
+
+    /** 返回 `(row, col)` 当前正在播放的草丛/帐篷抖动特效；无则返回 `null`。 */
+    fun findTileShake(row: Int, col: Int): VisualEffect.TileShake? {
+        for (fx in _effects) {
+            if (fx is VisualEffect.TileShake && fx.row == row && fx.col == col) {
+                return fx
+            }
+        }
+        return null
     }
 
     /**
@@ -702,6 +783,7 @@ class PresentationBridge(
         private const val MAX_LOG_LINES = 6
         private const val FLAME_ARM_FRAME_COUNT = 19
         const val DEFAULT_BOX_BREAK_MS = 280f
+        const val DEFAULT_TILE_SHAKE_MS = 180f // 对齐 CA.exe Tile00/Herb00 ShakenHorz/ShakenVert: 6 tick × 30ms
         const val ITEM_POP_IN_MS = 150f // 对齐 CA.exe CGOItem_Init: 5 tick × 30ms
         const val DART_START_Y_OFFSET_PX = 20 // 对齐 CA.exe CGODart sub_44CBC9: SetPos(x, y - 20)
         const val DART_SPEED_PX_PER_MS = 1.0f // 对齐 CA.exe CGODart sub_452BC3: 每 30ms tick 推进 30px

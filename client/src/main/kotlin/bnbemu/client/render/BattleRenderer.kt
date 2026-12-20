@@ -13,6 +13,7 @@ import bnbemu.data.ActiveItemKind
 import bnbemu.data.TileKind
 import bnbemu.domain.MAX_SESSION_SLOTS
 import bnbemu.server.bot.BotMoveDirection
+import bnbemu.server.sim.BattleSimulation
 import bnbemu.server.sim.SimBoard
 import bnbemu.server.sim.SimConfig
 import bnbemu.server.sim.SimMatchOutcome
@@ -402,11 +403,14 @@ class BattleRenderer : Disposable {
             for (i in 0 until sim.activeBombCount) {
                 val b = sim.activeBombAt(i)
                 if (!b.active) continue
+                val slidePos = bridge.findSlidingBombAnchor(b.id)
+                val localX = slidePos?.first ?: (b.gridCol * cellPx)
+                val localY = slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f))
+                if (isBombHiddenInPassable(sim, localX, localY)) continue
                 val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
                 val bombShadow = sprites.bombShadowFrame(bombFrameIdx) ?: actorShadow ?: continue
-                val slidePos = bridge.findSlidingBombAnchor(b.id)
-                val anchorX = boardX + (slidePos?.first ?: (b.gridCol * cellPx))
-                val anchorY = boardY + (slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f)))
+                val anchorX = boardX + localX
+                val anchorY = boardY + localY
                 batch.setColor(Color.WHITE)
                 drawSpriteFrame(bombShadow, anchorX, anchorY)
             }
@@ -414,6 +418,7 @@ class BattleRenderer : Disposable {
             for (slotId in 0 until MAX_SESSION_SLOTS) {
                 val s = sim.slots[slotId]
                 if (!s.hasSeat || !s.isAlive) continue
+                if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
                 val rideCount = shipRideCount(s.isRiding, s.rideAnimLockUntilMs, sim.nowMs, alpha)
                 val shadowShipSpec = when {
                     s.isTrapped -> null
@@ -575,6 +580,7 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
+            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
             val px = boardX + bridge.interpPosX(slotId, alpha)
             val py = boardY + bridge.interpPosY(slotId, alpha)
             val rideLift = if (s.isRiding) NAME_TAG_RIDE_LIFT else 0f
@@ -619,7 +625,13 @@ class BattleRenderer : Disposable {
                 val oy = slideOffset?.second ?: 0f
                 val anchorX = boardX + c * cellPx + ox
                 val anchorY = boardY + r * cellPx + (cellPx - 1f) + oy
-                val frame = sprites.blockFrame(blockId, animTimeSec)
+                val shake = if (kind == TileKind.PASSABLE_HIDE) bridge.findTileShake(r, c) else null
+                val frame = if (shake != null) {
+                    sprites.tileShakeFrame(blockId, shake.horizontalMove, shake.elapsedMs)
+                        ?: sprites.blockFrame(blockId, animTimeSec)
+                } else {
+                    sprites.blockFrame(blockId, animTimeSec)
+                }
                 val hp = board.tileHpAt(r, c)
                 sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 0, sortY = anchorY, tieBreaker = c) {
                     if (frame != null) {
@@ -706,8 +718,11 @@ class BattleRenderer : Disposable {
             val b = sim.activeBombAt(i)
             if (!b.active) continue
             val slidePos = bridge.findSlidingBombAnchor(b.id)
-            val anchorX = boardX + (slidePos?.first ?: (b.gridCol * cellPx))
-            val anchorY = boardY + (slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f)))
+            val localX = slidePos?.first ?: (b.gridCol * cellPx)
+            val localY = slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f))
+            if (isBombHiddenInPassable(sim, localX, localY)) continue
+            val anchorX = boardX + localX
+            val anchorY = boardY + localY
             val bombFrameIdx = bombFrameIndexFor(b.id, animTimeSec)
             val frame = sprites.bombFrameAt(bombFrameIdx) ?: sprites.bombFrame(animTimeSec + b.id * 0.18f)
             sortQueue += SortItem(sortRow = sortRowOf(anchorY), layer = 2, sortY = anchorY, tieBreaker = b.id) {
@@ -726,6 +741,7 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
+            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
             val px = boardX + bridge.interpPosX(slotId, alpha)
             val py = boardY + bridge.interpPosY(slotId, alpha)
             val jumping = s.isSpringJumping(sim.nowMs)
@@ -878,6 +894,15 @@ class BattleRenderer : Disposable {
         }
     }
 
+    private fun isActorHiddenInPassable(sim: BattleSimulation, gridRow: Int, gridCol: Int): Boolean =
+        sim.board.isHideTileAt(gridRow, gridCol)
+
+    private fun isBombHiddenInPassable(sim: BattleSimulation, localAnchorX: Float, localAnchorY: Float): Boolean {
+        val col = floor((localAnchorX + cellPx * 0.5f) / cellPx).toInt()
+        val row = floor((localAnchorY - (cellPx * 0.5f - 1f)) / cellPx).toInt()
+        return sim.board.isHideTileAt(row, col)
+    }
+
     private fun isActorMoving(action: Int): Boolean =
         (BotMoveDirection.isWalkAction(action) && action >= BotMoveDirection.WALK_MOVE_BASE) ||
             (BotMoveDirection.isRideAction(action) && action < BotMoveDirection.RIDE_IDLE_BASE)
@@ -975,8 +1000,15 @@ class BattleRenderer : Disposable {
                 val blockId = board.blockTileIdAt(r, c)
                 val hp = board.tileHpAt(r, c)
                 val slideOffset = if (kind == TileKind.MOVABLE_BOX) bridge.findSlidingBoxOffset(r, c) else null
-                val ox = slideOffset?.first ?: 0f
-                val oy = slideOffset?.second ?: 0f
+                val shake = if (kind == TileKind.PASSABLE_HIDE) bridge.findTileShake(r, c) else null
+                val shakeAmp = if (shake != null && shake.durationMs > 0f) {
+                    val p = (shake.elapsedMs / shake.durationMs).coerceIn(0f, 1f)
+                    sin(p * Math.PI.toFloat() * 3f) * 3.5f
+                } else {
+                    0f
+                }
+                val ox = (slideOffset?.first ?: 0f) + if (shake != null && !shake.horizontalMove) shakeAmp else 0f
+                val oy = (slideOffset?.second ?: 0f) + if (shake != null && shake.horizontalMove) shakeAmp else 0f
                 val baseX = boardX + c * cellPx + ox
                 val baseY = boardY + r * cellPx + oy
                 val anchorY = baseY + (cellPx - 1f)
@@ -1008,6 +1040,7 @@ class BattleRenderer : Disposable {
             val slidePos = bridge.findSlidingBombAnchor(b.id)
             val bx = slidePos?.first ?: (b.gridCol * cellPx)
             val by = slidePos?.second ?: (b.gridRow * cellPx + (cellPx - 1f))
+            if (isBombHiddenInPassable(sim, bx, by)) continue
             val cx = boardX + bx + cellPx * 0.5f
             val cy = boardY + by - (cellPx - 1f) + cellPx * 0.50f
             val anchorY = boardY + by
@@ -1022,6 +1055,7 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
+            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
             val px = boardX + bridge.interpPosX(slotId, alpha)
             val py = boardY + bridge.interpPosY(slotId, alpha)
             val jumping = s.isSpringJumping(sim.nowMs)

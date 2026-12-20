@@ -41,6 +41,10 @@ class BattleScreen(
                 else -> PresentationBridge.DEFAULT_BOX_BREAK_MS
             }
         },
+        tileShakeDurationMsProvider = { blockTileId, horizontalMove ->
+            val ms = sprites.tileShakeDurationMs(blockTileId, horizontalMove)
+            if (ms > 0f) ms else PresentationBridge.DEFAULT_TILE_SHAKE_MS
+        },
         audio = audio,
     )
     private val debug = RenderDebugOptions()

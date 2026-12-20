@@ -499,4 +499,111 @@ class LocalPlayDriverTest {
         bridge.updateEffects((slideMs - 30L).toFloat())
         assertEquals(null, bridge.findSlidingBombAnchor(bombId), "BombSlide should finish and clear at slideMs")
     }
+
+    @Test
+    fun `TileAnimTable parses ShakenHorz and ShakenVert for PASSABLE_HIDE tiles`() {
+        val table = requireNotNull(TileAnimTable.load(NexonBinSpriteRepository.resolveFxRoot()))
+        // 326 = Tile00_Passable/Herb00
+        val vertMoveShake = requireNotNull(table.shakenAction(326, horizontalMove = false))
+        assertEquals("ShakenHorz", vertMoveShake.name)
+        assertEquals(180f, vertMoveShake.durationMs(), 0.01f)
+
+        val horzMoveShake = requireNotNull(table.shakenAction(326, horizontalMove = true))
+        assertEquals("ShakenVert", horzMoveShake.name)
+        assertEquals(180f, horzMoveShake.durationMs(), 0.01f)
+
+        // 1111 = Tile16_Passble/ArmyTent01（ShakenVert 仅 1 帧，水平查询时回退到 3 帧的 ShakenHorz）
+        val tentShake = requireNotNull(table.shakenAction(1111, horizontalMove = true))
+        assertEquals("ShakenHorz", tentShake.name)
+        assertTrue(tentShake.frameIds.size > 1)
+    }
+
+    @Test
+    fun `PASSABLE_HIDE grass shakes on enter and exit, hides bomb, and vanishes when blasted`() {
+        val table = requireNotNull(TileAnimTable.load(NexonBinSpriteRepository.resolveFxRoot()))
+        val driver = LocalPlayDriver(mapName = "Village10", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val board = sim.board
+
+        // 在 Village10 上找一格与空地相邻的 PASSABLE_HIDE 草丛
+        var grassCell: Pair<Int, Int>? = null
+        var openCell: Pair<Int, Int>? = null
+        outer@ for (r in 0 until sim.height) {
+            for (c in 0 until sim.width) {
+                if (board.isHideTileAt(r, c)) {
+                    for ((dr, dc) in listOf(0 to -1, 0 to 1, -1 to 0, 1 to 0)) {
+                        val nr = r + dr
+                        val nc = c + dc
+                        if (board.inBounds(nr, nc) && board.tileKindAt(nr, nc) == bnbemu.data.TileKind.EMPTY) {
+                            grassCell = r to c
+                            openCell = nr to nc
+                            break@outer
+                        }
+                    }
+                }
+            }
+        }
+        val (gr, gc) = requireNotNull(grassCell) { "Village10 should contain PASSABLE_HIDE grass" }
+        val (or, oc) = requireNotNull(openCell) { "Grass should have an adjacent EMPTY cell" }
+
+        val bridge = PresentationBridge(
+            tileShakeDurationMsProvider = { id, horz ->
+                table.shakenAction(id, horz)?.durationMs() ?: PresentationBridge.DEFAULT_TILE_SHAKE_MS
+            },
+        )
+
+        // 将角色 0 放到相邻空地，同步初始状态
+        val s0 = sim.slots[0]
+        s0.posX = oc * 40
+        s0.posY = or * 40 + 39
+        s0.gridRow = or
+        s0.gridCol = oc
+        bridge.syncImmediate(sim)
+
+        // 1. 进入草丛：触发草丛抖动，且角色所在格处于隐藏态
+        bridge.capturePreStep(sim)
+        s0.posX = gc * 40
+        s0.posY = gr * 40 + 39
+        s0.gridRow = gr
+        s0.gridCol = gc
+        bridge.capturePostStep(sim)
+
+        val enterShake = requireNotNull(bridge.findTileShake(gr, gc)) { "Entering grass should trigger TileShake" }
+        assertEquals(gc != oc, enterShake.horizontalMove)
+        assertTrue(board.isHideTileAt(s0.gridRow, s0.gridCol), "Actor inside grass should be hidden")
+
+        // 2. 在草丛格放泡：水泡位于隐藏格内
+        driver.queuePlaceBomb()
+        bridge.capturePreStep(sim)
+        driver.stepOneTick(bridge)
+        bridge.capturePostStep(sim)
+        val bomb = (0 until sim.activeBombCount).map { sim.activeBombAt(it) }.first { it.active && it.ownerSlotId == 0 }
+        assertEquals(gr, bomb.gridRow)
+        assertEquals(gc, bomb.gridCol)
+        assertTrue(board.isHideTileAt(bomb.gridRow, bomb.gridCol), "Bomb placed in grass should be hidden")
+
+        // 播完进入抖动后退出草丛：再次触发草丛抖动且角色脱离隐藏态
+        bridge.updateEffects(enterShake.durationMs + 10f)
+        assertEquals(null, bridge.findTileShake(gr, gc))
+
+        bridge.capturePreStep(sim)
+        s0.posX = oc * 40
+        s0.posY = or * 40 + 39
+        s0.gridRow = or
+        s0.gridCol = oc
+        bridge.capturePostStep(sim)
+
+        assertNotNull(bridge.findTileShake(gr, gc), "Exiting grass should trigger TileShake")
+        assertFalse(board.isHideTileAt(s0.gridRow, s0.gridCol), "Actor outside grass should be visible")
+
+        // 3. 推进到草丛内水泡爆炸：草丛消失，残留抖动被清理，该格不再隐藏
+        repeat(120) {
+            bridge.capturePreStep(sim)
+            driver.stepOneTick(bridge)
+            bridge.capturePostStep(sim)
+        }
+        assertEquals(bnbemu.data.TileKind.EMPTY, board.tileKindAt(gr, gc), "Grass should vanish after explosion")
+        assertFalse(board.isHideTileAt(gr, gc))
+        assertEquals(null, bridge.findTileShake(gr, gc))
+    }
 }

@@ -65,12 +65,28 @@ data class TileAction(
 class TileAnimTable(
     private val defaultActions: Array<TileAction?>,
     private val brokenActions: Array<TileAction?>,
+    private val shakenHorzActions: Array<TileAction?> = arrayOfNulls(defaultActions.size),
+    private val shakenVertActions: Array<TileAction?> = arrayOfNulls(defaultActions.size),
 ) {
     val entryCount: Int get() = defaultActions.size
 
     fun defaultAction(tileId: Int): TileAction? = defaultActions.getOrNull(tileId)
 
     fun brokenAction(tileId: Int): TileAction? = brokenActions.getOrNull(tileId)
+
+    /**
+     * 对齐 CA.exe `sub_478680(tile, (dir % 2 == 0) + 1, ...)`：
+     * - 垂直进出（`horizontalMove = false`，上下穿过）：优先播放动作 1（`ShakenHorz`，草丛/帐篷左右摇摆）；
+     * - 水平进出（`horizontalMove = true`，左右穿过）：优先播放动作 2（`ShakenVert`，草丛上下摇摆）；
+     * 若目标方向缺失或仅 1 帧静图，则回退到另一方向抖动动作。
+     */
+    fun shakenAction(tileId: Int, horizontalMove: Boolean): TileAction? {
+        val primary = if (horizontalMove) shakenVertActions.getOrNull(tileId) else shakenHorzActions.getOrNull(tileId)
+        if (primary != null && primary.frameIds.size > 1) return primary
+        val fallback = if (horizontalMove) shakenHorzActions.getOrNull(tileId) else shakenVertActions.getOrNull(tileId)
+        if (fallback != null && fallback.frameIds.size > 1) return fallback
+        return primary ?: fallback
+    }
 
     companion object {
         fun load(fxRoot: File): TileAnimTable? {
@@ -96,6 +112,8 @@ class TileAnimTable(
 
             val defaults = arrayOfNulls<TileAction>(entryCount)
             val brokens = arrayOfNulls<TileAction>(entryCount)
+            val shakenHorzs = arrayOfNulls<TileAction>(entryCount)
+            val shakenVerts = arrayOfNulls<TileAction>(entryCount)
 
             for (i in 0 until entryCount) {
                 val off = offsets[i]
@@ -113,8 +131,10 @@ class TileAnimTable(
 
                     val isDefault = defaults[i] == null && actionName.equals("Default", ignoreCase = true)
                     val isBroken = brokens[i] == null && actionName.equals("Broken", ignoreCase = true)
+                    val isShakenHorz = shakenHorzs[i] == null && actionName.equals("ShakenHorz", ignoreCase = true)
+                    val isShakenVert = shakenVerts[i] == null && actionName.equals("ShakenVert", ignoreCase = true)
 
-                    if (isDefault || isBroken) {
+                    if (isDefault || isBroken || isShakenHorz || isShakenVert) {
                         val frameIds = IntArray(frameCount)
                         val frameDelays = IntArray(frameCount)
                         for (f in 0 until frameCount) {
@@ -130,6 +150,8 @@ class TileAnimTable(
                             )
                             if (isDefault) defaults[i] = act
                             if (isBroken) brokens[i] = act
+                            if (isShakenHorz) shakenHorzs[i] = act
+                            if (isShakenVert) shakenVerts[i] = act
                         }
                     } else {
                         buf.position(buf.position() + frameCount * 8)
@@ -137,7 +159,7 @@ class TileAnimTable(
                 }
             }
 
-            return TileAnimTable(defaults, brokens)
+            return TileAnimTable(defaults, brokens, shakenHorzs, shakenVerts)
         }
 
         private fun readLengthPrefixedString(buf: ByteBuffer): String? {

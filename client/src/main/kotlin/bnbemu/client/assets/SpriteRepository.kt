@@ -35,6 +35,10 @@ interface SpriteRepository : Disposable {
     fun hasBoxBreakAnim(blockTileId: Int): Boolean = false
     fun boxBreakDurationMs(blockTileId: Int): Float = 0f
     fun boxBreakFrame(blockTileId: Int, elapsedMs: Float): SpriteFrame? = null
+    /** 草丛/帐篷等 `PASSABLE_HIDE` 方块进出抖动动画总时长（ms，无抖动动画返回 `0f`）。 */
+    fun tileShakeDurationMs(blockTileId: Int, horizontalMove: Boolean): Float = 0f
+    /** 草丛/帐篷等 `PASSABLE_HIDE` 方块进出抖动动画当前帧（对齐 `ShakenHorz`/`ShakenVert`）。 */
+    fun tileShakeFrame(blockTileId: Int, horizontalMove: Boolean, elapsedMs: Float): SpriteFrame? = null
     fun itemFrame(itemType: Int, animTimeSec: Float): SpriteFrame? = null
     /** 场上道具 1px 外部轮廓纯白遮罩帧（与 [itemFrame] 逐帧同相，尺寸宽/高各 +2px、pivot 各 +1px）。 */
     fun itemOutlineFrame(itemType: Int, animTimeSec: Float): SpriteFrame? = null

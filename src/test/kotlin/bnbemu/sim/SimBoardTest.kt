@@ -74,6 +74,41 @@ class SimBoardTest {
         assertTrue(board.cellIndex(6, 3) in cells)
     }
 
+    @Test
+    fun `PASSABLE_HIDE grass vanishes on explosion while indestructible tent stays`() {
+        val board = buildBoard { g ->
+            g[2 * 7 + 3] = InitialCellTile(
+                kind = TileKind.PASSABLE_HIDE,
+                blockTileId = 326,
+                destroyOnFlame = true,
+                hidesOccupants = true,
+            )
+            g[4 * 7 + 3] = InitialCellTile(
+                kind = TileKind.PASSABLE_HIDE,
+                blockTileId = 1111,
+                destroyOnFlame = false,
+                hidesOccupants = true,
+            )
+        }
+
+        assertTrue(board.isHideTileAt(2, 3))
+        assertTrue(board.isHideTileAt(4, 3))
+
+        board.explodeAt(centerRow = 3, centerCol = 3, power = 2, nowMs = 1_000L)
+
+        // 草丛被炸后消失，水柱穿透到 (1,3)
+        assertEquals(TileKind.EMPTY, board.tileKindAt(2, 3))
+        assertEquals(-1, board.blockTileIdAt(2, 3))
+        assertFalse(board.isHideTileAt(2, 3))
+        assertTrue(board.isCellOnFlame(1, 3, 1_000L))
+
+        // 不可炸毁的帐篷保留，水柱同样穿透到 (5,3)
+        assertEquals(TileKind.PASSABLE_HIDE, board.tileKindAt(4, 3))
+        assertEquals(1111, board.blockTileIdAt(4, 3))
+        assertTrue(board.isHideTileAt(4, 3))
+        assertTrue(board.isCellOnFlame(5, 3, 1_000L))
+    }
+
     private fun simBomb(
         id: Int,
         ownerSlotId: Int,

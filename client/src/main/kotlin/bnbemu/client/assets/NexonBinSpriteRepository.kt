@@ -76,6 +76,21 @@ class NexonBinSpriteRepository(
         return anim.frames.getOrNull(fid)
     }
 
+    override fun tileShakeDurationMs(blockTileId: Int, horizontalMove: Boolean): Float {
+        if (blockTileId < 0) return 0f
+        val action = tileAnimTable?.shakenAction(blockTileId, horizontalMove) ?: return 0f
+        return action.durationMs()
+    }
+
+    override fun tileShakeFrame(blockTileId: Int, horizontalMove: Boolean, elapsedMs: Float): SpriteFrame? {
+        if (blockTileId < 0) return null
+        val action = tileAnimTable?.shakenAction(blockTileId, horizontalMove) ?: return null
+        val fid = action.frameIdAtElapsedMs(elapsedMs, loop = false)
+        if (fid < 0) return null
+        val anim = loadAnim("${action.resource}.bin") ?: return null
+        return anim.frames.getOrNull(fid)
+    }
+
     private fun resolveDefaultTileFrame(tileId: Int, animTimeSec: Float): SpriteFrame? {
         val action = tileAnimTable?.defaultAction(tileId) ?: return null
         val anim = loadAnim("${action.resource}.bin") ?: return null

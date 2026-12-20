@@ -29,6 +29,10 @@ class SimBoard(
     private val blockTileId = ShortArray(cellCount) { -1 }
     /** ground 层固定钉子/地刺格（与 block 层正交；箱子被炸开/推走后钉子依然保留）。 */
     private val pinTileAtCell = BooleanArray(cellCount)
+    /** [TileKind.PASSABLE_HIDE] 格被水柱穿过时是否烧毁消失（草丛/植物 true，帐篷/冰屋 false）。 */
+    private val passableDestroyOnFlame = BooleanArray(cellCount)
+    /** [TileKind.PASSABLE_HIDE] 格当前是否隐藏其中的角色与水泡。 */
+    private val passableHidesOccupants = BooleanArray(cellCount)
     /**
      * 可移动箱子在客户端 `CGameMap` 数组 (`map + 0x19A23C + 4*seq`) 中的 0-based 序号（非可推箱为 `-1`）。
      * 开局按行主序 (`row * width + col`) 为所有 [TileKind.MOVABLE_BOX] 顺序编号，与 CA.exe `LoadMap` 完全一致；
@@ -124,6 +128,8 @@ class SimBoard(
             tileHp[idx] = src.durability.coerceIn(0, 127).toByte()
             blockTileId[idx] = src.blockTileId.toShort()
             pinTileAtCell[idx] = src.isPinTile
+            passableDestroyOnFlame[idx] = src.kind == TileKind.PASSABLE_HIDE && src.destroyOnFlame
+            passableHidesOccupants[idx] = src.kind == TileKind.PASSABLE_HIDE && src.hidesOccupants
             movableBoxSeqAtCell[idx] = if (src.kind == TileKind.MOVABLE_BOX) nextMovableBoxSeq++ else -1
             boxSlideUntilAtCell[idx] = 0L
             hiddenItemSeq[idx] = (hidden?.itemSeq ?: -1).toShort()
@@ -180,6 +186,13 @@ class SimBoard(
     fun isWalkable(row: Int, col: Int): Boolean = tileKindAt(row, col).walkable
 
     fun isDestructible(row: Int, col: Int): Boolean = tileKindAt(row, col).destructible
+
+    /** 该格当前是否为可隐藏角色与水泡的 [TileKind.PASSABLE_HIDE] 方块（草丛/帐篷/冰屋等；被炸毁后返回 `false`）。 */
+    fun isHideTileAt(row: Int, col: Int): Boolean {
+        if (!inBounds(row, col)) return false
+        val idx = cellIndex(row, col)
+        return tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passableHidesOccupants[idx]
+    }
 
     /** 是否为可破坏箱子或正在碎裂的箱子残骸（供穿箱载具 `canPassBox` 与 `alreadyInCell` 脱离判定）。 */
     fun isBoxOrBreaking(row: Int, col: Int): Boolean {
@@ -516,6 +529,13 @@ class SimBoard(
             }
             if (itemSeqAtCell[idx] >= 0 && itemSpawnedAtCell[idx] < nowMs) {
                 removeGroundItemAtIndex(idx)
+            }
+            // 对齐 CA.exe 0x56647A：水柱穿过可烧毁的 PASSABLE_HIDE（草丛/植物）时直接消除
+            if (tileKindOrd[idx] == TILE_PASSABLE_HIDE_ORD && passableDestroyOnFlame[idx]) {
+                tileKindOrd[idx] = TILE_EMPTY_ORD
+                blockTileId[idx] = -1
+                passableDestroyOnFlame[idx] = false
+                passableHidesOccupants[idx] = false
             }
             waveMark[idx] = WAVE_NONE
         }
@@ -974,6 +994,7 @@ class SimBoard(
         private val TILE_KINDS = TileKind.entries.toTypedArray()
         private val TILE_EMPTY_ORD = TileKind.EMPTY.ordinal.toByte()
         private val TILE_MOVABLE_BOX_ORD = TileKind.MOVABLE_BOX.ordinal.toByte()
+        private val TILE_PASSABLE_HIDE_ORD = TileKind.PASSABLE_HIDE.ordinal.toByte()
         private val TILE_BREAKING_BOX_ORD = TileKind.BREAKING_BOX.ordinal.toByte()
         private val DIR_DR = intArrayOf(-1, 1, 0, 0)
         private val DIR_DC = intArrayOf(0, 0, -1, 1)

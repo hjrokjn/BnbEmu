@@ -56,6 +56,17 @@ data class TileInfoSpec(
     val isMovable: Boolean = false,
     /** 是否为地面固定钉子/地刺（对齐 CA.exe `sub_55C6B0`：`Data[0]==0 && *(int16*)(Data+42) >= 10000`）。 */
     val isPinTile: Boolean = false,
+    /**
+     * 对齐 CA.exe `0x56647A` (`*(_DWORD *)(TileInfo + 20) == 0`)：
+     * 仅对 [TileKind.PASSABLE_HIDE] 有效，`true` 表示水柱穿过该格时会直接烧毁/隐藏草丛（如 `Herb00/01`、`Plant*`），
+     * `false` 表示不可被水柱烧毁（如帐篷 `Tent*`、`ArmyTent*`、`IceHouse*`、`BombProof*`）。
+     */
+    val destroyOnFlame: Boolean = false,
+    /**
+     * 对齐 CA.exe `sub_4650FE` (`*(_BYTE *)(TileInfo + 19) == 0`)：
+     * 仅对 [TileKind.PASSABLE_HIDE] 有效，`true` 表示角色与水泡位于该格时会被遮挡隐藏。
+     */
+    val hidesOccupants: Boolean = false,
 )
 
 /**
@@ -90,6 +101,8 @@ object TileInfoCatalog {
             val f0 = hexIntLE(hex, 0)
             val f1 = hexIntLE(hex, 8)
             val f2 = hexIntLE(hex, 16)
+            val f4 = hexIntLE(hex, 32)
+            val f5 = hexIntLE(hex, 40)
             val f10 = hexIntLE(hex, 80)
             val spec = when (f0) {
                 0 -> TileInfoSpec(
@@ -116,13 +129,19 @@ object TileInfoCatalog {
                         isMovable = movable,
                     )
                 }
-                3 -> TileInfoSpec(
-                    name = name,
-                    rawType = 3,
+                3 -> {
+                    val isPassableHide = f1 != 0
                     // Data[1] 的低 4 字节是「从四个方向能否踏入」的位（客户端 sub_478376 读取）：
                     // 全 0 = 四面都进不去（铁丝网 / 实心建筑变体），否则可穿行（草丛/帐篷/冰屋等）。
-                    kind = if (f1 == 0) TileKind.BARBED_WIRE else TileKind.PASSABLE_HIDE,
-                )
+                    // Data[5] (+20) == 0 表示水柱穿过时烧毁消失；raw[19] (Data[4] 高字节) == 0 表示隐藏角色与水泡。
+                    TileInfoSpec(
+                        name = name,
+                        rawType = 3,
+                        kind = if (isPassableHide) TileKind.PASSABLE_HIDE else TileKind.BARBED_WIRE,
+                        destroyOnFlame = isPassableHide && f5 == 0,
+                        hidesOccupants = isPassableHide && ((f4 ushr 24) and 0xFF) == 0,
+                    )
+                }
                 else -> TileInfoSpec(
                     name = name,
                     rawType = f0,

@@ -37,6 +37,7 @@ interface BattleAudio : Disposable {
     fun playActorReleased() = Unit
     fun playNeedleUse() = Unit
     fun playDartThrow() = Unit
+    fun playTileShake(isTent: Boolean = false) = Unit
 }
 
 /**
@@ -57,6 +58,7 @@ object NoOpBattleAudio : BattleAudio {
     override fun playActorReleased() = Unit
     override fun playNeedleUse() = Unit
     override fun playDartThrow() = Unit
+    override fun playTileShake(isTent: Boolean) = Unit
     override fun dispose() = Unit
 }
 
@@ -109,6 +111,8 @@ class GdxBattleAudio(
     private val sfxActorReleased: Sound? = preloadSound("Wave/Cha_Release.bin")
     private val sfxNeedleUse: Sound? = preloadSound("Wave/Itm_Niddle.bin")
     private val sfxDartThrow: Sound? = preloadSound("Wave/Itm_ThrowDart.bin")
+    private val sfxHerbShake: Sound? = preloadSound("Wave/Obj_Herb.bin")
+    private val sfxTentShake: Sound? = preloadSound("Wave/Obj_Tent.bin")
 
     private var bgm: Music? = null
     private var bgmPaused: Boolean = false
@@ -123,6 +127,7 @@ class GdxBattleAudio(
     private var lastReleasedNs: Long = 0L
     private var lastNeedleNs: Long = 0L
     private var lastDartNs: Long = 0L
+    private var lastTileShakeNs: Long = 0L
 
     override var muted: Boolean = false
         set(value) {
@@ -257,6 +262,15 @@ class GdxBattleAudio(
         sound.play(SFX_VOLUME)
     }
 
+    override fun playTileShake(isTent: Boolean) {
+        if (muted) return
+        val sound = (if (isTent) sfxTentShake else sfxHerbShake) ?: sfxHerbShake ?: return
+        val now = System.nanoTime()
+        if (now - lastTileShakeNs < SFX_BURST_GUARD_NS) return
+        lastTileShakeNs = now
+        sound.play(SFX_VOLUME)
+    }
+
     override fun dispose() {
         stopAndDisposeBgm()
         runCatching { sfxBombPlace?.dispose() }
@@ -271,6 +285,8 @@ class GdxBattleAudio(
         runCatching { sfxActorReleased?.dispose() }
         runCatching { sfxNeedleUse?.dispose() }
         runCatching { sfxDartThrow?.dispose() }
+        runCatching { sfxHerbShake?.dispose() }
+        runCatching { sfxTentShake?.dispose() }
     }
 
     private fun stopAndDisposeBgm() {
