@@ -1835,7 +1835,11 @@ class BattleSimulation(
 
     /**
      * 沿正交方向 `dir` 从 `(fromRow, fromCol)` 追踪水泡滑行/发射的最远无阻挡落点（不含固定钉子格截断）。
-     * 遇越界、不可通行地形、已有水泡、地面障碍物或其他存活角色占格时停在前一格。
+     * 对齐 CA.exe `sub_5635FB` -> `sub_5619AD`：
+     * - 遇越界、不可通行实体地形（墙/箱/破箱中残骸）、方向投射物掩码阻挡、已有水泡、地面障碍物或其他存活角色占格时停在前一个合法落点；
+     * - 铁丝网（[TileKind.BARBED_WIRE]）在投射物方向掩码允许穿透（如 `Tile16_Passble/Line01..04`）时允许水泡穿过，
+     *   但水泡不能停在铁丝网格本身：若铁丝网对面一格被障碍物/角色/水泡/越界阻挡，则停在铁丝网前一格；
+     *   实心变体（如 `IceHouse00`，`passProjectileMask = NONE`）在 [SimBoard.canProjectileStep] 处直接截断。
      * 返回打包坐标 `(row shl 16) or col`。
      */
     private fun traceBombSlideEnd(
@@ -1846,20 +1850,28 @@ class BattleSimulation(
     ): Int {
         var r = fromRow
         var c = fromCol
-        if (dir == BotMoveDirection.NONE) return (r shl 16) or (c and 0xFFFF)
+        var landRow = fromRow
+        var landCol = fromCol
+        if (dir == BotMoveDirection.NONE) return (landRow shl 16) or (landCol and 0xFFFF)
         while (true) {
             val nr = r + dir.dy
             val nc = c + dir.dx
             if (!board.inBounds(nr, nc)) break
-            if (!board.isWalkable(nr, nc)) break
             if (!board.canProjectileStep(r, c, nr, nc, dir.dirIndex)) break
+            val kind = board.tileKindAt(nr, nc)
+            val isBarbedWire = kind == TileKind.BARBED_WIRE
+            if (!kind.walkable && !isBarbedWire) break
             if (hasActiveBombAt(nr, nc)) break
             if (board.obstacleTypeAt(nr, nc) >= 0) break
             if (hasAliveActorAtCell(nr, nc, excludeSlotId = excludeSlotId)) break
             r = nr
             c = nc
+            if (!isBarbedWire) {
+                landRow = nr
+                landCol = nc
+            }
         }
-        return (r shl 16) or (c and 0xFFFF)
+        return (landRow shl 16) or (landCol and 0xFFFF)
     }
 
     private fun hasAliveActorAtCell(row: Int, col: Int, excludeSlotId: Int = -1): Boolean {

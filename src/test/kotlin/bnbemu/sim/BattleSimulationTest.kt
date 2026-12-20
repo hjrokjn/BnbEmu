@@ -2069,4 +2069,133 @@ class BattleSimulationTest {
         assertEquals(baseCap + 1, s.stats.effectiveBombCapacity, "下马后有效水泡上限应恢复为基础 bombCapacity")
         assertEquals(baseCap + 1, sim.observationView(0).slotBombCapacity(0))
     }
+
+    @Test
+    fun `tank bomb passes through barbed wire and stops one cell before it when opposite cell is blocked`() {
+        val grid = openGrid(9, 7) { g ->
+            // row 1: 铁丝网在 (1, 4)，对面通畅，墙在 (1, 7) -> 应穿过 (1, 4) 落在 (1, 6)
+            g[1 * 9 + 4] = InitialCellTile(TileKind.BARBED_WIRE)
+            g[1 * 9 + 7] = InitialCellTile(TileKind.WALL)
+            // row 2: 铁丝网在 (2, 4)，对面紧贴墙 (2, 5) -> 应挡在铁丝网前一格 (2, 3)
+            g[2 * 9 + 4] = InitialCellTile(TileKind.BARBED_WIRE)
+            g[2 * 9 + 5] = InitialCellTile(TileKind.WALL)
+            // row 3: 铁丝网在 (3, 4)，对面 (3, 5) 动态测试角色/水泡/地面障碍物阻挡
+            g[3 * 9 + 4] = InitialCellTile(TileKind.BARBED_WIRE)
+            // row 4: 铁丝网在最右边界 (4, 8)，对面越界 -> 应挡在铁丝网前一格 (4, 7)
+            g[4 * 9 + 8] = InitialCellTile(TileKind.BARBED_WIRE)
+            // row 5: 实心变体（如 IceHouse00，passProjectileMask = NONE）在 (5, 4)，对面空地 -> 仍应挡在 (5, 3)
+            g[5 * 9 + 4] = InitialCellTile(
+                kind = TileKind.BARBED_WIRE,
+                passMoveMask = bnbemu.data.TileDirMask.NONE,
+                passProjectileMask = bnbemu.data.TileDirMask.NONE,
+                passFlameMask = bnbemu.data.TileDirMask.NONE,
+            )
+        }
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, bombFuseMs = 2_800L),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 79), // (1, 1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 200, spawnPosY = 159), // (3, 5)
+            ),
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = 36) // Tank
+
+        val launched = mutableListOf<Pair<Int, Int>>()
+        val placed = mutableListOf<Pair<Int, Int>>()
+        val sink = object : BattleEventSink {
+            override fun onBombPlaced(slotId: Int, bombId: Int, row: Int, col: Int, power: Int) {
+                placed += row to col
+            }
+
+            override fun onBombLaunched(
+                slotId: Int,
+                bombId: Int,
+                originRow: Int,
+                originCol: Int,
+                landingRow: Int,
+                landingCol: Int,
+                launchDirIndex: Int,
+                power: Int,
+            ) {
+                launched += landingRow to landingCol
+            }
+        }
+
+        fun moveTankTo(row: Int, col: Int) {
+            sim.slots[0].posX = col * SimConfig.CELL_PX
+            sim.slots[0].posY = row * SimConfig.CELL_PX + (SimConfig.CELL_PX - 1)
+            sim.slots[0].gridRow = row
+            sim.slots[0].gridCol = col
+        }
+
+        fun clearAllBombs() {
+            // 先让飞行中水泡落地激活，再推进超过引信引爆，最后清掉残余火焰
+            sim.advanceBombsAt(sim.nowMs + 1_000L, sink)
+            sim.advanceBombsAt(sim.nowMs + 3_500L, sink)
+            sim.advanceBombsAt(sim.nowMs + 1_000L, sink)
+        }
+
+        // 1) 铁丝网对面通畅：从 (1, 1) 向右射出，穿过 (1, 4) 铁丝网落在 (1, 6)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(1 to 6), launched, "铁丝网对面无障碍物时，坦克炮泡应穿过铁丝网落到远端 (1, 6)")
+
+        // 2) 铁丝网对面有墙 (2, 5)：从 (2, 1) 向右射出，挡在铁丝网前一格 (2, 3)
+        launched.clear()
+        moveTankTo(2, 1)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(2 to 3), launched, "铁丝网对面有墙时，坦克炮泡应挡在铁丝网前一格 (2, 3)")
+
+        // 3) 坦克紧贴铁丝网 (2, 3) 且对面有墙 (2, 5)：飞行距离 0 格，应退回原地落泡
+        launched.clear()
+        placed.clear()
+        clearAllBombs()
+        moveTankTo(2, 3)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        assertTrue(launched.isEmpty())
+        assertEquals(listOf(2 to 3), placed, "紧贴铁丝网且对面有障碍时，应退回炮口格 (2, 3) 原地落泡")
+
+        // 4) 铁丝网对面有存活角色 (3, 5)：从 (3, 1) 向右射出，挡在铁丝网前一格 (3, 3)
+        launched.clear()
+        placed.clear()
+        clearAllBombs()
+        moveTankTo(3, 1)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(3 to 3), launched, "铁丝网对面有角色时，坦克炮泡应挡在铁丝网前一格 (3, 3)")
+
+        // 5) 铁丝网对面有地面障碍物 (3, 5)（角色移开后）：仍挡在铁丝网前一格 (3, 3)
+        launched.clear()
+        clearAllBombs()
+        sim.slots[1].posX = 0
+        sim.slots[1].posY = 39
+        sim.slots[1].gridRow = 0
+        sim.slots[1].gridCol = 0
+        sim.board.setObstacle(3, 5, obstacleType = 1)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(3 to 3), launched, "铁丝网对面有地面障碍物时，坦克炮泡应挡在铁丝网前一格 (3, 3)")
+
+        // 6) 铁丝网在地图边缘 (4, 8)，对面越界：挡在铁丝网前一格 (4, 7)
+        launched.clear()
+        clearAllBombs()
+        moveTankTo(4, 5)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(4 to 7), launched, "铁丝网紧贴边界时，坦克炮泡应挡在铁丝网前一格 (4, 7)")
+
+        // 7) 实心变体（passProjectileMask = NONE）在 (5, 4)，对面空地：仍应挡在 (5, 3)
+        launched.clear()
+        clearAllBombs()
+        moveTankTo(5, 1)
+        assertTrue(sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink) >= 0)
+        sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(5 to 3), launched, "投射物掩码封闭的实心 BARBED_WIRE 变体应直接挡在 (5, 3)")
+    }
 }
