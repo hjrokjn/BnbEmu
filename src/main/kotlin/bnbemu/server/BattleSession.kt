@@ -204,6 +204,7 @@ class BattleSlotState internal constructor(
                     simSlot.trappedAtMs = 0L
                     simSlot.trappedUntilMs = 0L
                     simSlot.rescueInvulnUntilMs = 0L
+                    simSlot.clearSuperman()
                 }
                 SlotMatchState.ALIVE -> {
                     simSlot.hasSeat = true
@@ -215,6 +216,7 @@ class BattleSlotState internal constructor(
                     simSlot.trappedAtMs = 0L
                     simSlot.trappedUntilMs = 0L
                     simSlot.rescueInvulnUntilMs = 0L
+                    simSlot.clearSuperman()
                 }
             }
         }
@@ -1834,6 +1836,7 @@ class BattleSession(
         state.isTrapped = true
         sim.slots[slotId].trappedAtMs = sim.nowMs
         sim.slots[slotId].rescueInvulnUntilMs = 0L
+        sim.slots[slotId].clearSuperman()
         state.trappedUntilMs = nowMs + sim.config.trappedTimeoutMs
     }
 

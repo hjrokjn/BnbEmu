@@ -179,6 +179,7 @@ class BattleSimulation(
             s.releaseAnimLockUntilMs = 0L
             s.rideAnimLockUntilMs = 0L
             s.clearShield()
+            s.clearTimedBuffs()
             s.clearSpringJump()
             s.lastDartAtMs = startNowMs - config.dartCooldownMs
             s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(spec.bomberId))
@@ -316,6 +317,7 @@ class BattleSimulation(
         nowMs = newNowMs
         if (resetElapsed) elapsedMs = 0L
         board.advanceBreakingBoxes(nowMs)
+        expireTimedBuffs()
         invalidateDangerCache()
     }
 
@@ -442,8 +444,9 @@ class BattleSimulation(
         tickCount++
         invalidateDangerCache()
 
-        // 0. 推进破箱 Broken 动画计时，到期解锁格子通行碰撞（对齐 CA.exe sub_476E27/sub_4770DE）
+        // 0. 推进破箱 Broken 动画计时与限时 Buff（如超人 4.32s）到期结算
         board.advanceBreakingBoxes(nowMs)
+        expireTimedBuffs()
 
         // 1. 炸弹推进与服务端连锁引爆
         advanceBombs(sink)
@@ -476,11 +479,21 @@ class BattleSimulation(
         this.tickCount++
         invalidateDangerCache()
         board.advanceBreakingBoxes(this.nowMs)
+        expireTimedBuffs()
         stepActorsInternal(clampedDt, sink)
         if (config.enableAutoOutcome) {
             evaluateMatchOutcome(sink)
             if (phase == SimPhase.PENDING_RESULT && this.nowMs >= resultDispatchAtMs) {
                 finalizeMatch(sink)
+            }
+        }
+    }
+
+    /** 统一结算到期的限时状态（对齐 CA.exe 逐帧递减 `m_nSuperManTimer`，涵盖真人与 Bot 全部槽位）。 */
+    private fun expireTimedBuffs() {
+        for (slot in slots) {
+            if (slot.stats.isSuperman && nowMs >= slot.supermanUntilMs) {
+                slot.clearSuperman()
             }
         }
     }
@@ -1232,6 +1245,7 @@ class BattleSimulation(
         s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
+        s.clearTimedBuffs()
         s.clearSpringJump()
         s.stats = ActorBattleStats.fromBase(BattleAttrCatalog.bomberStats(bomberId))
     }
@@ -1245,6 +1259,8 @@ class BattleSimulation(
     fun isSpringJumping(slotId: Int): Boolean = slots.getOrNull(slotId)?.isSpringJumping(nowMs) ?: false
 
     fun isShieldActive(slotId: Int): Boolean = slots.getOrNull(slotId)?.isShieldActive(nowMs) ?: false
+
+    fun isSupermanActive(slotId: Int): Boolean = slots.getOrNull(slotId)?.isSuperman ?: false
 
     fun vehicleItemType(slotId: Int): Int = slots.getOrNull(slotId)?.vehicleItemType ?: -1
 
@@ -1448,6 +1464,9 @@ class BattleSimulation(
         val s = slots.getOrNull(slotId) ?: return null
         if (itemType >= 0) {
             s.stats.applyItem(itemType)
+            if (BattleAttrCatalog.itemSpec(itemType)?.category == BattleItemCategory.SUPERMAN) {
+                s.activateSuperman(nowMs, config.supermanDurationMs)
+            }
         }
         return s.stats.copy()
     }
@@ -1497,7 +1516,7 @@ class BattleSimulation(
             }
             return tryLaunchTankBomb(slotId, launchDir, sink)
         }
-        return placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.bombPower, sink)
+        return placeBotBomb(slotId, s.gridRow, s.gridCol, s.stats.effectiveBombPower, sink)
     }
 
     /**
@@ -1530,14 +1549,14 @@ class BattleSimulation(
         val farRow = farPacked ushr 16
         val farCol = farPacked and 0xFFFF
         if (farRow == originRow && farCol == originCol) {
-            return placeBotBomb(slotId, originRow, originCol, s.stats.bombPower, sink)
+            return placeBotBomb(slotId, originRow, originCol, s.stats.effectiveBombPower, sink)
         }
 
         if (hasActiveBombAt(originRow, originCol)) return -1
         if (activeBombCount >= bombPool.size && !ensureBombCapacity()) return -1
         val bombId = allocateBombId()
         if (bombId < 0) return -1
-        val effPower = s.stats.bombPower.coerceIn(1, 15)
+        val effPower = s.stats.effectiveBombPower.coerceIn(1, 15)
         val delayMs = config.bombKickDelayMs
         val b = addBombInternal(
             bombId = bombId,
@@ -2259,6 +2278,9 @@ class BattleSimulation(
         val isVehicle = effectiveType >= 0 && BattleAttrCatalog.isVehicleItem(effectiveType)
         if (effectiveType >= 0 && !(isVehicle && wasRiding)) {
             s.stats.applyItem(effectiveType)
+            if (BattleAttrCatalog.itemSpec(effectiveType)?.category == BattleItemCategory.SUPERMAN) {
+                s.activateSuperman(nowMs, config.supermanDurationMs)
+            }
         }
         if (effectiveType >= 0 &&
             !(isVehicle && wasRiding) &&
@@ -2312,6 +2334,7 @@ class BattleSimulation(
         s.intentMove = BotMoveDirection.NONE
         s.action = BotMoveDirection.LOCKED_IN_STOP
         s.clearShield()
+        s.clearTimedBuffs()
         s.clearSpringJump()
         resetPushState(s)
         val tx = if (x >= 0) x else s.posX
@@ -2365,6 +2388,7 @@ class BattleSimulation(
         s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
+        s.clearTimedBuffs()
         s.clearSpringJump()
         resetPushState(s)
         dropEatenItemsOnDeath(s, sink)
@@ -2514,6 +2538,7 @@ class BattleSimulation(
         s.releaseAnimLockUntilMs = 0L
         s.rideAnimLockUntilMs = 0L
         s.clearShield()
+        s.clearTimedBuffs()
         s.clearSpringJump()
         resetPushState(s)
         s.clearEatenItems()
@@ -2664,9 +2689,11 @@ class BattleSimulation(
             slots.getOrNull(slotId)?.stats?.effectiveBombCapacity ?: 1
         override fun slotMaxBombCapacity(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombCapacity ?: 1
         override fun slotActiveBombs(slotId: Int): Int = activeBombCountForSlot(slotId)
-        override fun slotBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.bombPower ?: 1
+        override fun slotBombPower(slotId: Int): Int =
+            slots.getOrNull(slotId)?.stats?.effectiveBombPower ?: 1
         override fun slotMaxBombPower(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxBombPower ?: 1
-        override fun slotSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.effectiveSpeedLevel ?: 5
+        override fun slotSpeedLevel(slotId: Int): Int =
+            slots.getOrNull(slotId)?.stats?.effectiveSpeedLevel ?: 5
         override fun slotBaseSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.speedLevel ?: 5
         override fun slotMaxSpeedLevel(slotId: Int): Int = slots.getOrNull(slotId)?.stats?.maxSpeedLevel ?: 5
         override fun slotSpeedPxPerSec(slotId: Int): Long =

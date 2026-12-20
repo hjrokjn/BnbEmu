@@ -137,8 +137,12 @@ class TileInfoAndMapTemplateTest {
         assertEquals(BattleItemCategory.SPEED, BattleAttrCatalog.itemCategory(2))
         assertEquals(BattleItemCategory.KICK, BattleAttrCatalog.itemCategory(3))
         assertEquals(BattleItemCategory.MAX_POWER, BattleAttrCatalog.itemCategory(5))
+        assertEquals(BattleItemCategory.OTHER, BattleAttrCatalog.itemCategory(9)) // Item/ItemMoonWalk 忽略
         assertEquals(BattleItemCategory.SUPERMAN, BattleAttrCatalog.itemCategory(10))
-        assertEquals(BattleItemCategory.MAX_SPEED, BattleAttrCatalog.itemCategory(11))
+        assertEquals(BattleItemCategory.OTHER, BattleAttrCatalog.itemCategory(11)) // Item/ItemGreenDevil 忽略
+        val skateType = BattleAttrCatalog.findItemType("Skate")
+        assertTrue(skateType >= 0)
+        assertEquals(BattleItemCategory.MAX_SPEED, BattleAttrCatalog.itemCategory(skateType))
         val redDevilType = BattleAttrCatalog.findItemType("RedDevil")
         assertTrue(redDevilType >= 0)
         assertEquals(BattleItemCategory.RED_DEVIL, BattleAttrCatalog.itemCategory(redDevilType))

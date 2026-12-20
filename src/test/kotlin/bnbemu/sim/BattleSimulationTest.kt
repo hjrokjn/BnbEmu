@@ -1591,9 +1591,52 @@ class BattleSimulationTest {
     }
 
     @Test
-    fun `eating RedDevil maxes speed and grants kick ability`() {
+    fun `eating RedDevil adds 3 speed capped at max and grants kick ability`() {
         val redDevilType = BattleAttrCatalog.findItemType("RedDevil")
         assertTrue(redDevilType >= 0, "ItemAttr.bin 应包含 RedDevil")
+
+        val sim = BattleSimulation(
+            width = 7,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false),
+        )
+        // bomberId=1 (C01: initSpeed=4, maxSpeed=8) 吃 RedDevil 后应为 4+3=7，而非直接拉满到 8
+        // bomberId=0 (C00: initSpeed=5, maxSpeed=7) 吃 RedDevil 后受上限截断为 7
+        sim.reset(
+            initialTiles = openGrid(7, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 1, spawnPosX = 80, spawnPosY = 159), // (row=3, col=2)
+                SimSlotSpec(slotId = 1, teamId = 1, bomberId = 0, spawnPosX = 240, spawnPosY = 279),
+            ),
+        )
+        val initSpeed0 = sim.slots[0].stats.speedLevel
+        val initBomb0 = sim.slots[0].stats.bombCapacity
+        val initPower0 = sim.slots[0].stats.bombPower
+        assertTrue(initSpeed0 + 3 < sim.slots[0].stats.maxSpeedLevel)
+        assertFalse(sim.slots[0].stats.canKick)
+
+        sim.board.addGroundItem(itemSeq = 500, row = 3, col = 2, itemType = redDevilType, nowMs = 0L)
+        val eatenType = sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = 500, itemType = redDevilType)
+        assertEquals(redDevilType, eatenType)
+
+        assertEquals(initSpeed0 + 3, sim.slots[0].stats.speedLevel, "吃 RedDevil 应仅 +3 移速（对齐 p=(4,3,3,3)）")
+        assertTrue(sim.slots[0].stats.canKick, "吃 RedDevil 应赋予踢泡能力")
+        assertEquals(initBomb0, sim.slots[0].stats.bombCapacity, "吃 RedDevil 不应改动放泡上限")
+        assertEquals(initPower0, sim.slots[0].stats.bombPower, "吃 RedDevil 不应改动水泡威力")
+
+        // 截断验证：slot 1 (init=5, max=7) +3 应截断在 7
+        sim.board.addGroundItem(itemSeq = 501, row = 6, col = 6, itemType = redDevilType, nowMs = 0L)
+        sim.eatGroundItem(slotId = 1, row = 6, col = 6, itemSeq = 501, itemType = redDevilType)
+        assertEquals(sim.slots[1].stats.maxSpeedLevel, sim.slots[1].stats.speedLevel, "RedDevil +3 超过上限时应截断至 maxSpeedLevel")
+        assertTrue(sim.slots[1].stats.canKick)
+    }
+
+    @Test
+    fun `eating GreenDevil and MoonWalk does not alter permanent stats while Skate maxes speed`() {
+        val greenDevilType = BattleAttrCatalog.findItemType("Item/ItemGreenDevil")
+        val moonWalkType = BattleAttrCatalog.findItemType("Item/ItemMoonWalk")
+        val skateType = BattleAttrCatalog.findItemType("Skate")
+        assertTrue(greenDevilType >= 0 && moonWalkType >= 0 && skateType >= 0)
 
         val sim = BattleSimulation(
             width = 7,
@@ -1603,22 +1646,102 @@ class BattleSimulationTest {
         sim.reset(
             initialTiles = openGrid(7, 7),
             slotSpecs = listOf(
-                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 80, spawnPosY = 159), // (row=3, col=2)
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 1, spawnPosX = 80, spawnPosY = 159),
                 SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 240, spawnPosY = 279),
             ),
         )
-        val initStats = sim.slots[0].stats
-        assertTrue(initStats.speedLevel < initStats.maxSpeedLevel)
-        assertFalse(initStats.canKick)
+        val baseSpeed = sim.slots[0].stats.speedLevel
+        val baseBomb = sim.slots[0].stats.bombCapacity
+        val basePower = sim.slots[0].stats.bombPower
 
-        sim.board.addGroundItem(itemSeq = 500, row = 3, col = 2, itemType = redDevilType, nowMs = 0L)
-        val eatenType = sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = 500, itemType = redDevilType)
-        assertEquals(redDevilType, eatenType)
+        for ((seq, itemType) in listOf(511 to greenDevilType, 512 to moonWalkType)) {
+            sim.board.addGroundItem(itemSeq = seq, row = 3, col = 2, itemType = itemType, nowMs = 0L)
+            sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = seq, itemType = itemType)
+            assertEquals(baseSpeed, sim.slots[0].stats.speedLevel, "itemType=$itemType 不应改动永久移速")
+            assertEquals(baseBomb, sim.slots[0].stats.bombCapacity, "itemType=$itemType 不应改动放泡上限")
+            assertEquals(basePower, sim.slots[0].stats.bombPower, "itemType=$itemType 不应改动水泡威力")
+        }
 
-        assertEquals(initStats.maxSpeedLevel, sim.slots[0].stats.speedLevel, "吃 RedDevil 应将移速拉满至角色上限")
-        assertTrue(sim.slots[0].stats.canKick, "吃 RedDevil 应赋予踢泡能力")
-        assertEquals(1, sim.slots[0].stats.bombCapacity, "吃 RedDevil 不应改动放泡上限")
-        assertEquals(1, sim.slots[0].stats.bombPower, "吃 RedDevil 不应改动水泡威力")
+        sim.board.addGroundItem(itemSeq = 513, row = 3, col = 2, itemType = skateType, nowMs = 0L)
+        sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = 513, itemType = skateType)
+        assertEquals(sim.slots[0].stats.maxSpeedLevel, sim.slots[0].stats.speedLevel, "Skate (p0=15) 应将移速拉满至 maxSpeedLevel")
+    }
+
+    @Test
+    fun `eating SuperMan temporarily maxes speed bomb capacity and power for 4320ms then reverts`() {
+        val superManType = BattleAttrCatalog.findItemType("Item/ItemSuperMan")
+        val turtleType = BattleAttrCatalog.findItemType("Item/ItemTurtle0")
+        assertTrue(superManType >= 0, "ItemAttr.bin 应包含 Item/ItemSuperMan")
+        assertTrue(turtleType >= 0, "ItemAttr.bin 应包含 Item/ItemTurtle0")
+
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, bombFuseMs = 10_000L),
+        )
+        sim.reset(
+            initialTiles = openGrid(9, 7),
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 1, spawnPosX = 80, spawnPosY = 159), // (3, 2)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = false, spawnPosX = 320, spawnPosY = 279),
+            ),
+        )
+        val s0 = sim.slots[0]
+        val baseSpeed = s0.stats.speedLevel
+        val baseBomb = s0.stats.bombCapacity
+        val basePower = s0.stats.bombPower
+        assertTrue(baseSpeed < s0.stats.maxSpeedLevel)
+        assertTrue(baseBomb < s0.stats.maxBombCapacity)
+        assertTrue(basePower < s0.stats.maxBombPower)
+
+        // 拾取超人：永久底值不变，有效属性临时拉满 4320ms
+        sim.board.addGroundItem(itemSeq = 520, row = 3, col = 2, itemType = superManType, nowMs = 0L)
+        sim.eatGroundItem(slotId = 0, row = 3, col = 2, itemSeq = 520, itemType = superManType)
+        assertTrue(sim.isSupermanActive(0))
+        assertEquals(SimConfig.DEFAULT_SUPERMAN_DURATION_MS, s0.supermanUntilMs)
+        assertEquals(baseSpeed, s0.stats.speedLevel, "超人不应改写永久移速底值")
+        assertEquals(baseBomb, s0.stats.bombCapacity, "超人不应改写永久放泡量底值")
+        assertEquals(basePower, s0.stats.bombPower, "超人不应改写永久威力底值")
+
+        val obs = sim.observationView(0)
+        assertEquals(s0.stats.maxSpeedLevel, obs.slotSpeedLevel(0), "超人期间有效移速应为 maxSpeedLevel")
+        assertEquals(baseSpeed, obs.slotBaseSpeedLevel(0), "slotBaseSpeedLevel 仍应保持底值")
+        assertEquals(s0.stats.maxBombCapacity, obs.slotBombCapacity(0), "超人期间有效水泡量应为 maxBombCapacity")
+        assertEquals(s0.stats.maxBombPower, obs.slotBombPower(0), "超人期间有效威力应为 maxBombPower")
+
+        // 实测运动步进按 maxSpeedLevel 移动（1 个 30ms tick = maxSpeedLevel px）
+        val startX = s0.posX
+        s0.intentMove = BotMoveDirection.RIGHT
+        sim.step(SimConfig.CLIENT_TICK_MS)
+        assertEquals(startX + s0.stats.maxSpeedLevel, s0.posX, "超人期间单 tick 步进应等于 maxSpeedLevel")
+
+        // 实测放泡威力等于 maxBombPower
+        val bombId = sim.tryPlaceBotBomb(0)
+        assertTrue(bombId >= 0)
+        assertEquals(s0.stats.maxBombPower, sim.findBombById(bombId)?.power, "超人期间放出的水泡威力应为 maxBombPower")
+
+        // 骑乘坐骑时，超人期间移速仍按坐骑速度（对齐 CA.exe sub_464545）
+        sim.setRiding(0, true, turtleType)
+        val turtleSpeed = BattleAttrCatalog.shipSpecForItem(turtleType)!!.speedLevel
+        assertEquals(turtleSpeed, obs.slotSpeedLevel(0), "骑乘坐骑时超人不应覆盖坐骑移速")
+        assertEquals(s0.stats.maxBombPower, obs.slotBombPower(0), "骑乘坐骑时超人仍保持满威力")
+        sim.setRiding(0, false)
+
+        // 推进至 4320ms 到期后自动恢复原属性
+        s0.intentMove = BotMoveDirection.NONE
+        while (sim.nowMs < SimConfig.DEFAULT_SUPERMAN_DURATION_MS) {
+            sim.step(SimConfig.CLIENT_TICK_MS)
+        }
+        assertFalse(sim.isSupermanActive(0), "4320ms 到期后超人状态应自动结束")
+        assertEquals(baseSpeed, obs.slotSpeedLevel(0), "到期后有效移速应恢复底值")
+        assertEquals(baseBomb, obs.slotBombCapacity(0), "到期后有效水泡量应恢复底值")
+        assertEquals(basePower, obs.slotBombPower(0), "到期后有效威力应恢复底值")
+
+        // 被泡困住时立即清除超人状态（对齐 CA.exe CGOBomber_TrapInBubble）
+        sim.applyItemToSlot(0, superManType)
+        assertTrue(sim.isSupermanActive(0))
+        assertTrue(sim.trapActor(0))
+        assertFalse(sim.isSupermanActive(0), "进入水泡受困态应立即清除超人计时器")
     }
 
     @Test

@@ -351,7 +351,9 @@ object BattleAttrCatalog {
                 5 -> BattleItemCategory.PUNCH
                 6 -> BattleItemCategory.MAX_POWER
                 11 -> BattleItemCategory.SUPERMAN
-                12 -> BattleItemCategory.MAX_SPEED
+                // 10 = Item/ItemMoonWalk, 12 = Item/ItemGreenDevil：暂不实现效果，按 OTHER 忽略
+                // 15 = Skate（CA.exe sub_65F4C0 case 15 -> sub_45E3D6）：永久满速
+                15 -> BattleItemCategory.MAX_SPEED
                 else -> if (name.contains("Lucci", ignoreCase = true)) BattleItemCategory.LUCCI else BattleItemCategory.OTHER
             }
         }

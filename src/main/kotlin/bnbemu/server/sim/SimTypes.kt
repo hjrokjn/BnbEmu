@@ -84,6 +84,8 @@ data class SimConfig(
     val enableDeathItemDrop: Boolean = true,
     /** 阵亡时每件已吃道具爆落的百分比概率（`0..100`；EN `ItemAttr.bin` 默认 `60`）。 */
     val deathDropPercent: Int = DEFAULT_DEATH_DROP_PERCENT,
+    /** 超人道具（`Item/ItemSuperMan`, `p0=11`）临时满属性持续时长（ms，对齐 CA.exe `sub_460C0A` `144` 帧 × 30ms = 4320ms）。 */
+    val supermanDurationMs: Long = DEFAULT_SUPERMAN_DURATION_MS,
 ) {
     init {
         require(bombKickDelayMs > 0L) { "bombKickDelayMs must be > 0, got $bombKickDelayMs" }
@@ -104,6 +106,8 @@ data class SimConfig(
         const val DEFAULT_DART_COOLDOWN_MS = 250L
         const val DEFAULT_SHIELD_DURATION_MS = BattleAttrCatalog.DEFAULT_SHIELD_DURATION_MS
         const val DEFAULT_SHIELD_FLASH_MS = BattleAttrCatalog.DEFAULT_SHIELD_FLASH_MS
+        /** 超人道具（`Item/ItemSuperMan`, `p0=11`）临时满属性持续时长（144 帧 × 30ms = 4320ms）。 */
+        const val DEFAULT_SUPERMAN_DURATION_MS = 144L * CLIENT_TICK_MS
         const val DEFAULT_BOX_PUSH_HOLD_MS = 180L
         /** 踢泡与坦克发泡共享的起手队列延时（3 帧 × 30ms = 90ms，短于推箱 180ms）。 */
         const val DEFAULT_BOMB_KICK_DELAY_MS = 90L
@@ -260,6 +264,8 @@ data class ActorBattleStats(
     /** 单口袋主动道具剩余使用次数（对齐 CA.exe `CBomber+8208`：`d2` = 飞镖3/弹簧3/盾2/针1）。 */
     var activeItemCount: Int = 0,
     var vehicleItemType: Int = -1,
+    /** 超人道具（`Item/ItemSuperMan`）临时满属性状态标志（由 [SimSlotState.supermanUntilMs] 与仿真时钟托管过期）。 */
+    var isSuperman: Boolean = false,
 ) {
     val activeItemKind: ActiveItemKind
         get() = if (activeItemType >= 0 && activeItemCount > 0) {
@@ -289,12 +295,17 @@ data class ActorBattleStats(
     val activeShipSpec: ShipSpec?
         get() = if (vehicleItemType >= 0) BattleAttrCatalog.shipSpecForItem(vehicleItemType) else null
 
-    /** 实时有效水泡容量：骑乘坦克时临时提升至角色允许的最大值 [maxBombCapacity]，下马后自动恢复为 [bombCapacity]。 */
+    /** 实时有效水泡容量：骑乘坦克或超人期间临时提升至角色允许的最大值 [maxBombCapacity]，结束后自动恢复为 [bombCapacity]。 */
     val effectiveBombCapacity: Int
-        get() = if (activeShipSpec?.isTank == true) maxBombCapacity else bombCapacity
+        get() = if (activeShipSpec?.isTank == true || isSuperman) maxBombCapacity else bombCapacity
 
+    /** 实时有效水泡威力：超人期间临时提升至角色允许的最大值 [maxBombPower]，到期后自动恢复为 [bombPower]。 */
+    val effectiveBombPower: Int
+        get() = if (isSuperman) maxBombPower else bombPower
+
+    /** 实时有效移速档位：骑乘时优先坐骑移速，未骑乘且超人期间临时拉满至 [maxSpeedLevel]，否则为 [speedLevel]。 */
     val effectiveSpeedLevel: Int
-        get() = activeShipSpec?.speedLevel ?: speedLevel
+        get() = activeShipSpec?.speedLevel ?: if (isSuperman) maxSpeedLevel else speedLevel
 
     val speedPxPerSec: Long
         get() = BattleAttrCatalog.speedLevelToPxPerSec(effectiveSpeedLevel)
@@ -334,6 +345,7 @@ data class ActorBattleStats(
         canPunch = false
         clearActiveItem()
         vehicleItemType = -1
+        isSuperman = false
     }
 
     fun applyItem(itemType: Int) {
@@ -354,12 +366,13 @@ data class ActorBattleStats(
             BattleItemCategory.KICK -> canKick = true
             BattleItemCategory.PUNCH -> canPunch = true
             BattleItemCategory.SUPERMAN -> {
-                bombCapacity = maxBombCapacity
-                bombPower = maxBombPower
-                speedLevel = maxSpeedLevel
+                // 对齐 CA.exe sub_65F4C0 case 11 -> sub_460C0A：不改永久底值；
+                // 144 帧 (4.32s) 临时满移速/满水泡量/满威力由 SimSlotState.supermanUntilMs 与 BattleSimulation 托管。
             }
             BattleItemCategory.RED_DEVIL -> {
-                speedLevel = maxSpeedLevel
+                // 对齐 ItemAttr.bin RedDevil (idx=76, action=1, p=(4,3,3,3)) 与 CA.exe sub_65F4C0 4 槽顺序执行：
+                // 1 次踢泡 (p0=4) + 3 次移速 +1 (p1=p2=p3=3)，受角色 maxSpeedLevel 截断。
+                speedLevel = (speedLevel + 3).coerceAtMost(maxSpeedLevel)
                 canKick = true
             }
             BattleItemCategory.VEHICLE -> vehicleItemType = itemType
@@ -418,6 +431,14 @@ class SimSlotState(val slotId: Int) {
     var shieldFlashMs: Long = SimConfig.DEFAULT_SHIELD_FLASH_MS
     /** 本次护盾是否已触发过一次受击缩盾/闪烁（避免同护盾在火焰窗口内重复广播 op 146 state=10）。 */
     var shieldHitTriggered: Boolean = false
+    /**
+     * 超人道具（`Item/ItemSuperMan`, `p0=11`）临时满属性截止时刻（ms，对齐 CA.exe `CGOBomber+1520` = 144 帧 = 4320ms）。
+     * `nowMs < supermanUntilMs` 期间临时生效：
+     * - 未骑乘坐骑时移速 = [ActorBattleStats.maxSpeedLevel]（`sub_464545`）；
+     * - 水泡容量 = [ActorBattleStats.maxBombCapacity]（`sub_44BB9D`）；
+     * - 水泡威力 = [ActorBattleStats.maxBombPower]（`sub_44BC9A`）。
+     */
+    var supermanUntilMs: Long = 0L
     /** 弹簧鞋空中跳跃截止时刻（ms；`springDstRow >= 0 && nowMs < springJumpUntilMs` 为跳跃滞空态）。 */
     var springJumpUntilMs: Long = 0L
     var springDstRow: Int = -1
@@ -449,6 +470,9 @@ class SimSlotState(val slotId: Int) {
 
     val isRiding: Boolean
         get() = stats.isRiding
+
+    val isSuperman: Boolean
+        get() = stats.isSuperman
 
     val vehicleItemType: Int
         get() = stats.vehicleItemType
@@ -536,6 +560,20 @@ class SimSlotState(val slotId: Int) {
         shieldHitTriggered = false
     }
 
+    fun activateSuperman(nowMs: Long, durationMs: Long) {
+        supermanUntilMs = nowMs + durationMs
+        stats.isSuperman = true
+    }
+
+    fun clearSuperman() {
+        supermanUntilMs = 0L
+        stats.isSuperman = false
+    }
+
+    fun clearTimedBuffs() {
+        clearSuperman()
+    }
+
     fun clearPendingKick() {
         pendingKickBombId = -1
         pendingKickRow = -1
@@ -558,6 +596,7 @@ class SimSlotState(val slotId: Int) {
         releaseAnimLockUntilMs = 0L
         rideAnimLockUntilMs = 0L
         clearShield()
+        clearTimedBuffs()
         clearSpringJump()
         lastDartAtMs = Long.MIN_VALUE / 4
         posX = 0

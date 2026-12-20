@@ -1655,12 +1655,11 @@ class TacticalBotBrain(
                 }
             }
             BattleItemCategory.MAX_POWER -> if (obs.selfBombPower < obs.selfMaxBombPower) 2550 else 0
-            BattleItemCategory.SUPERMAN -> {
+            BattleItemCategory.SUPERMAN ->
                 if (obs.selfBombCapacity < obs.selfMaxBombCapacity ||
                     obs.selfBombPower < obs.selfMaxBombPower ||
-                    obs.selfSpeedLevel < obs.selfMaxSpeedLevel
-                ) 3200 else 0
-            }
+                    (!obs.selfIsRiding && obs.selfSpeedLevel < obs.selfMaxSpeedLevel)
+                ) 650 else 0
             BattleItemCategory.RED_DEVIL -> when {
                 obs.selfSpeedLevel < obs.selfMaxSpeedLevel && !obs.selfCanKick -> 2950
                 obs.selfSpeedLevel < obs.selfMaxSpeedLevel -> 2700
