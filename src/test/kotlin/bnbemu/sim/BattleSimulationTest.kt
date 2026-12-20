@@ -2198,4 +2198,69 @@ class BattleSimulationTest {
         sim.advanceBombsAt(sim.nowMs + sim.config.bombKickDelayMs, sink)
         assertEquals(listOf(5 to 3), launched, "投射物掩码封闭的实心 BARBED_WIRE 变体应直接挡在 (5, 3)")
     }
+
+    @Test
+    fun `pending tank bomb during dwell delay is immune to chain detonation and still launches`() {
+        val grid = Array(9 * 7) { InitialCellTile(TileKind.EMPTY) }
+        val sim = BattleSimulation(
+            width = 9,
+            height = 7,
+            config = SimConfig(enableAutoOutcome = false, bombFuseMs = 2_800L),
+        )
+        sim.reset(
+            initialTiles = grid,
+            slotSpecs = listOf(
+                SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159), // (3, 1)
+                SimSlotSpec(slotId = 1, teamId = 1, isSimulated = true, spawnPosX = 0, spawnPosY = 39),
+            ),
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = 36) // Tank
+
+        val explodedIds = mutableListOf<Int>()
+        val launchedIds = mutableListOf<Int>()
+        val sink = object : BattleEventSink {
+            override fun onBombExploded(bombId: Int, ownerSlotId: Int, row: Int, col: Int, power: Int) {
+                explodedIds += bombId
+            }
+
+            override fun onBombLaunched(
+                slotId: Int,
+                bombId: Int,
+                originRow: Int,
+                originCol: Int,
+                landingRow: Int,
+                landingCol: Int,
+                launchDirIndex: Int,
+                power: Int,
+            ) {
+                launchedIds += bombId
+            }
+        }
+
+        // 在 (2, 1) 放一颗即将引爆的普通水泡，其向下水柱会覆盖炮口格 (3, 1)，同时保持右侧发射通道畅通
+        val triggerBombId = sim.placeBotBomb(1, row = 2, col = 1, power = 3, sink = sink)
+        assertTrue(triggerBombId >= 0)
+        val triggerExpireMs = (0 until sim.activeBombCount)
+            .map { sim.activeBombAt(it) }
+            .first { it.id == triggerBombId }
+            .expireAtMs
+
+        // 在 triggerBomb 引爆前 30ms 发射坦克炮泡，使 triggerBomb 引爆时炮泡正处于 90ms 驻留期
+        sim.advanceBombsAt(triggerExpireMs - 30L, sink)
+        val tankBombId = sim.tryLaunchTankBomb(0, BotMoveDirection.RIGHT, sink)
+        assertTrue(tankBombId >= 0)
+
+        // triggerBomb 在驻留期内引爆：水柱扫过 (3, 1)，但驻留期坦克炮泡不得被连锁引爆
+        sim.advanceBombsAt(triggerExpireMs, sink)
+        assertEquals(listOf(triggerBombId), explodedIds, "仅触发泡应引爆，驻留期坦克炮泡不应被连锁引爆")
+        assertTrue(
+            (0 until sim.activeBombCount)
+                .map { sim.activeBombAt(it) }
+                .any { it.id == tankBombId && it.pendingLaunchAtMs > 0L },
+        )
+
+        // 驻留期满后，该坦克炮泡应照常起飞滑行
+        sim.advanceBombsAt(triggerExpireMs - 30L + sim.config.bombKickDelayMs, sink)
+        assertEquals(listOf(tankBombId), launchedIds, "驻留期满后坦克炮泡应正常发射")
+    }
 }

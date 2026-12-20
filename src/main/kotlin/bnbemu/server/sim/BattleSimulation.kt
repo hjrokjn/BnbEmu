@@ -531,6 +531,22 @@ class BattleSimulation(
             while (tail < chainIds.size) {
                 val hitIdx = bombIndexAtCell[cell]
                 if (hitIdx < 0) break
+                if (bombPool[hitIdx].pendingLaunchAtMs > 0L) {
+                    // 驻留期坦克炮泡不可被连锁引爆（对齐原版 CA.exe CGameMsgCache 延迟期间盘面尚无实体）；
+                    // 若同格碰巧叠有其他非驻留水泡，仍按线性扫描将其引爆。
+                    val row = cell / width
+                    val col = cell % width
+                    var idx = 0
+                    while (idx < activeBombCount && tail < chainIds.size) {
+                        val b = bombPool[idx]
+                        if (b.active && b.gridRow == row && b.gridCol == col && b.pendingLaunchAtMs <= 0L) {
+                            tail = enqueueBombForDetonation(idx, tail, sink)
+                        } else {
+                            idx++
+                        }
+                    }
+                    break
+                }
                 tail = enqueueBombForDetonation(hitIdx, tail, sink)
             }
         }
