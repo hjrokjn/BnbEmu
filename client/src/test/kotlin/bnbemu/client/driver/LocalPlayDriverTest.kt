@@ -5,6 +5,7 @@ import bnbemu.client.assets.ShipAnimTable
 import bnbemu.client.assets.TileAnimTable
 import bnbemu.client.bridge.PresentationBridge
 import bnbemu.client.bridge.VisualEffect
+import bnbemu.client.render.BattleRenderer
 import bnbemu.domain.CharacterType
 import bnbemu.server.bot.BotMoveDirection
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -679,6 +680,56 @@ class LocalPlayDriverTest {
         val openVertRow = if (exitDir == BotMoveDirection.UP) tr - 1 else tr + 1
         assertTrue((openVertRow to tc) in flameCoords, "Vertical flame should exit ArmyTent")
         assertTrue(board.isCellOnFlame(openVertRow, tc, sim.nowMs), "SimBoard should ignite vertical cell")
+    }
+
+    @Test
+    fun `PASSABLE_HIDE actor visibility matches CA sub_4650FE asymmetric top vs bottom thresholds`() {
+        val driver = LocalPlayDriver(mapName = "Camp03", botCount = 1, botBrainId = "dummy", fixedSeed = 42)
+        val sim = driver.sim
+        val board = sim.board
+
+        // 在 Camp03 上找一个上下两格都不是隐藏块的 ArmyTent，便于单独验证上方/下方进入阈值
+        var tentCell: Pair<Int, Int>? = null
+        outer@ for (r in 1 until sim.height - 1) {
+            for (c in 0 until sim.width) {
+                if (board.isHideTileAt(r, c) && !board.isHideTileAt(r - 1, c) && !board.isHideTileAt(r + 1, c)) {
+                    tentCell = r to c
+                    break@outer
+                }
+            }
+        }
+        val (tr, tc) = requireNotNull(tentCell) { "Camp03 should contain an isolated ArmyTent" }
+        val x = (tc * 40).toFloat()
+
+        // 从上方格中心 (40*tr - 1) 向下进入：下移 1px 到 40*tr 脚底格立即落入帐篷，立刻隐藏
+        assertFalse(
+            BattleRenderer.isActorHiddenInPassable(board, x, (tr * 40 - 1).toFloat()),
+            "Actor centered in cell above tent should still be visible",
+        )
+        assertTrue(
+            BattleRenderer.isActorHiddenInPassable(board, x, (tr * 40).toFloat()),
+            "Entering tent from above must hide immediately at posY = 40*row (1px below upper cell center)",
+        )
+
+        // 从下方格中心 (40*(tr+1) + 39) 向上进入：需上移 25px 至 40*(tr+1) + 14（centerY = posY - 15 落入帐篷）才隐藏
+        assertFalse(
+            BattleRenderer.isActorHiddenInPassable(board, x, ((tr + 1) * 40 + 39).toFloat()),
+            "Actor centered in cell below tent should be visible",
+        )
+        assertFalse(
+            BattleRenderer.isActorHiddenInPassable(board, x, ((tr + 1) * 40 + 15).toFloat()),
+            "Entering tent from below should remain visible at posY = 40*(row+1) + 15",
+        )
+        assertTrue(
+            BattleRenderer.isActorHiddenInPassable(board, x, ((tr + 1) * 40 + 14).toFloat()),
+            "Entering tent from below must hide at posY = 40*(row+1) + 14 (25px above lower cell center)",
+        )
+
+        // 弹簧跳起期间（sub_45B7C3）位于帐篷格上空也不应隐藏
+        assertFalse(
+            BattleRenderer.isActorHiddenInPassable(board, x, (tr * 40 + 39).toFloat(), isSpringJumping = true),
+            "Spring-jumping actor above tent must remain visible",
+        )
     }
 
     @Test

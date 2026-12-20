@@ -418,7 +418,9 @@ class BattleRenderer : Disposable {
             for (slotId in 0 until MAX_SESSION_SLOTS) {
                 val s = sim.slots[slotId]
                 if (!s.hasSeat || !s.isAlive) continue
-                if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
+                val localX = bridge.interpPosX(slotId, alpha)
+                val localY = bridge.interpPosY(slotId, alpha)
+                if (isActorHiddenInPassable(sim.board, localX, localY, s.isSpringJumping(sim.nowMs))) continue
                 val rideCount = shipRideCount(s.isRiding, s.rideAnimLockUntilMs, sim.nowMs, alpha)
                 val shadowShipSpec = when {
                     s.isTrapped -> null
@@ -441,13 +443,14 @@ class BattleRenderer : Disposable {
                 } else {
                     actorShadow
                 } ?: continue
-                val px = boardX + bridge.interpPosX(slotId, alpha)
-                val py = boardY + bridge.interpPosY(slotId, alpha)
+                val px = boardX + localX
+                val py = boardY + localY
                 drawSpriteFrame(shadow, px, py)
             }
             if (actorShadow != null) {
                 for (fx in bridge.effects) {
                     if (fx !is VisualEffect.ActorDie) continue
+                    if (isActorHiddenInPassable(sim.board, fx.posX, fx.posY)) continue
                     // 死亡动画闪烁空帧（帧 13）期间同步隐藏脚底阴影
                     if (sprites.actorDieFrames(fx.slotId, fx.bomberId, fx.elapsedMs) == null) continue
                     drawSpriteFrame(actorShadow, boardX + fx.posX, boardY + fx.posY)
@@ -580,11 +583,14 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
-            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
-            val px = boardX + bridge.interpPosX(slotId, alpha)
-            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val localX = bridge.interpPosX(slotId, alpha)
+            val localY = bridge.interpPosY(slotId, alpha)
+            val jumping = s.isSpringJumping(sim.nowMs)
+            if (isActorHiddenInPassable(sim.board, localX, localY, jumping)) continue
+            val px = boardX + localX
+            val py = boardY + localY
             val rideLift = if (s.isRiding) NAME_TAG_RIDE_LIFT else 0f
-            val jumpLift = if (s.isSpringJumping(sim.nowMs)) 16f else 0f
+            val jumpLift = if (jumping) 16f else 0f
             val trapBobY = if (s.isTrapped) trappedSwayBob(bridge.trappedElapsedMs(slotId)).second else 0f
             val centerX = px + cellPx * 0.5f
             val baseOffsetY = if (useSprites) NAME_TAG_OFFSET_Y else 48f
@@ -748,10 +754,12 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
-            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
-            val px = boardX + bridge.interpPosX(slotId, alpha)
-            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val localX = bridge.interpPosX(slotId, alpha)
+            val localY = bridge.interpPosY(slotId, alpha)
             val jumping = s.isSpringJumping(sim.nowMs)
+            if (isActorHiddenInPassable(sim.board, localX, localY, jumping)) continue
+            val px = boardX + localX
+            val py = boardY + localY
             val jumpLift = if (jumping) 16f else 0f
             val invuln = s.isRescueInvulnActive(sim.nowMs) || sim.nowMs < s.dismountInvulnUntilMs
             val blinkAlpha = if (invuln && ((animTimeSec * 16f).toInt() and 1) == 0) 0.45f else 1f
@@ -864,6 +872,7 @@ class BattleRenderer : Disposable {
         for (fx in bridge.effects) {
             when (fx) {
                 is VisualEffect.ActorDie -> {
+                    if (isActorHiddenInPassable(sim.board, fx.posX, fx.posY)) continue
                     val layers = sprites.actorDieFrames(fx.slotId, fx.bomberId, fx.elapsedMs) ?: continue
                     val px = boardX + fx.posX
                     val py = boardY + fx.posY
@@ -900,9 +909,6 @@ class BattleRenderer : Disposable {
             }
         }
     }
-
-    private fun isActorHiddenInPassable(sim: BattleSimulation, gridRow: Int, gridCol: Int): Boolean =
-        sim.board.isHideTileAt(gridRow, gridCol)
 
     private fun isBombHiddenInPassable(sim: BattleSimulation, localAnchorX: Float, localAnchorY: Float): Boolean {
         val col = floor((localAnchorX + cellPx * 0.5f) / cellPx).toInt()
@@ -1062,10 +1068,12 @@ class BattleRenderer : Disposable {
         for (slotId in 0 until MAX_SESSION_SLOTS) {
             val s = sim.slots[slotId]
             if (!s.hasSeat || !s.isAlive) continue
-            if (isActorHiddenInPassable(sim, s.gridRow, s.gridCol)) continue
-            val px = boardX + bridge.interpPosX(slotId, alpha)
-            val py = boardY + bridge.interpPosY(slotId, alpha)
+            val localX = bridge.interpPosX(slotId, alpha)
+            val localY = bridge.interpPosY(slotId, alpha)
             val jumping = s.isSpringJumping(sim.nowMs)
+            if (isActorHiddenInPassable(sim.board, localX, localY, jumping)) continue
+            val px = boardX + localX
+            val py = boardY + localY
             val jumpLift = if (jumping) 16f else 0f
             sortQueue += SortItem(sortRow = sortRowOf(py), layer = 3, sortY = py, tieBreaker = slotId) {
                 drawPlaceholderActor(
@@ -1536,6 +1544,31 @@ class BattleRenderer : Disposable {
             shipRideCount >= 0f -> true
             shipRideCount <= -10f -> ((-shipRideCount).toInt() % 8) >= 4
             else -> false
+        }
+
+        /**
+         * 对齐原版 `CA.exe sub_4650FE`（由 `sub_4651A4` / `CGOBomber_Render` / `sub_45F66E` 阴影判定共用）：
+         * - 弹簧跳起（`sub_45B7C3`）期间不隐藏；
+         * - 同时检查角色中心格 `CGOBomber_GetGridPos` (`(posX + 20) / 40`, `(posY - 15) / 40`)
+         *   与脚底锚点格 `sub_45FA63` (`(posX + 20) / 40`, `posY / 40`)，
+         *   两格任一存在有效且 `passHidesOccupants == true`（`*(TileInfo + 19) == 0`）的 `PASSABLE_HIDE` 方块即隐藏。
+         * - 由此自然复刻原版上下进入帐篷/草丛的不对称隐藏距离：
+         *   - 从上方格中心 `40*r - 1` 向下进入第 `r` 行帐篷，仅下移 1px 至 `40*r` 即隐藏；
+         *   - 从下方格中心 `40*(r+1) + 39` 向上进入第 `r` 行帐篷，需上移 25px 至 `40*(r+1) + 14` 才隐藏。
+         */
+        internal fun isActorHiddenInPassable(
+            board: SimBoard,
+            localPosX: Float,
+            localPosY: Float,
+            isSpringJumping: Boolean = false,
+        ): Boolean {
+            if (isSpringJumping) return false
+            val px = floor(localPosX).toInt()
+            val py = floor(localPosY).toInt()
+            val col = Math.floorDiv(px + 20, SimConfig.CELL_PX)
+            val centerRow = Math.floorDiv(py - 15, SimConfig.CELL_PX)
+            val footRow = Math.floorDiv(py, SimConfig.CELL_PX)
+            return board.isHideTileAt(centerRow, col) || board.isHideTileAt(footRow, col)
         }
     }
 }
