@@ -322,6 +322,92 @@ class LocalPlayDriverTest {
     }
 
     @Test
+    fun `tank riding hold-to-repeat is rate-limited to 200ms by default without throttling non-tank mounts or manual taps`() {
+        val tankItemType = bnbemu.data.BattleAttrCatalog.findItemType("Tank")
+        assertTrue(tankItemType >= 0, "Expected Tank item type in catalog")
+
+        val driver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 7,
+            dtMs = 30L,
+            bombRepeatDelayMs = 250L,
+        )
+        assertEquals(200L, driver.tankBombRepeatIntervalMs)
+
+        // 空旷棋盘 + P0 骑乘坦克面朝右，验证每次触发都能真实入队/发射且遵循 200ms 频率上限
+        val sim = driver.sim
+        sim.reset(
+            initialTiles = Array(sim.height * sim.width) { bnbemu.data.InitialCellTile(bnbemu.data.TileKind.EMPTY) },
+            slotSpecs = listOf(
+                bnbemu.server.sim.SimSlotSpec(slotId = 0, teamId = 0, bomberId = 0, spawnPosX = 40, spawnPosY = 159),
+                bnbemu.server.sim.SimSlotSpec(slotId = 1, teamId = 1, bomberId = 1, isSimulated = false, spawnPosX = 40, spawnPosY = 39),
+            ),
+        )
+        sim.setRiding(0, riding = true, vehicleItemType = tankItemType)
+        sim.slots[0].lastMoveDir = BotMoveDirection.RIGHT
+
+        driver.setPlaceBombHeld(true)
+        val firedTicks = mutableListOf<Int>()
+        for (tick in 1..22) {
+            driver.stepOneTick()
+            if (driver.currentSegmentSummary.contains("+BOMB")) {
+                firedTicks += tick
+            }
+        }
+        // tick 1 (0ms) 首次按下触发；tick 10 (270ms >= 250ms) 首次连发；之后每 6 tick (200ms) 触发一次：tick 16 (450ms), tick 22 (630ms)
+        assertEquals(listOf(1, 10, 16, 22), firedTicks, "tank hold-repeat should fire at 0ms, 270ms, 450ms, 630ms")
+        assertEquals(4, sim.activeBombCountForSlot(0), "each rate-limited trigger should spawn one tank bomb")
+
+        // 松开再立刻点按（手动连点）：不受 200ms 长按连发限频阻塞，按下即触发
+        driver.setPlaceBombHeld(false)
+        driver.stepOneTick()
+        driver.setPlaceBombHeld(true)
+        driver.stepOneTick()
+        assertTrue(driver.currentSegmentSummary.contains("+BOMB"), "manual re-press must fire immediately in tank mode")
+
+        // 当初始延迟小于 200ms（如 0ms）时，首枪后的首次连发同样受 200ms 间隔限制
+        val zeroDelayDriver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 7,
+            dtMs = 30L,
+            bombRepeatDelayMs = 0L,
+        )
+        zeroDelayDriver.sim.setRiding(0, riding = true, vehicleItemType = tankItemType)
+        zeroDelayDriver.setPlaceBombHeld(true)
+        val zeroDelayTicks = mutableListOf<Int>()
+        for (tick in 1..13) {
+            zeroDelayDriver.stepOneTick()
+            if (zeroDelayDriver.currentSegmentSummary.contains("+BOMB")) {
+                zeroDelayTicks += tick
+            }
+        }
+        assertEquals(listOf(1, 7, 13), zeroDelayTicks, "0ms delay should still space tank repeat fires by 200ms (6 ticks)")
+
+        // 非坦克载具（如飞艇）不受坦克连发限频影响，达到初始延迟后保持每 tick 尝试放泡
+        val airshipDriver = LocalPlayDriver(
+            mapName = "Patrit14",
+            botCount = 1,
+            botBrainId = "dummy",
+            fixedSeed = 7,
+            dtMs = 30L,
+            bombRepeatDelayMs = 0L,
+        )
+        airshipDriver.sim.setRiding(0, riding = true, vehicleItemType = 25)
+        airshipDriver.setPlaceBombHeld(true)
+        for (tick in 1..4) {
+            airshipDriver.stepOneTick()
+            assertTrue(
+                airshipDriver.currentSegmentSummary.contains("+BOMB"),
+                "non-tank mount should not be throttled by tank repeat interval (tick=$tick)",
+            )
+        }
+    }
+
+    @Test
     fun `riding move holds idle frame 0 for 6 ticks before playing mount animation and resets on turn`() {
         val shipTable = ShipAnimTable.load(NexonBinSpriteRepository.resolveFxRoot())
         assertNotNull(shipTable)
